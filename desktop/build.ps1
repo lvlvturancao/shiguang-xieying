@@ -50,9 +50,9 @@ if (Test-Path $rcedit) {
   & $rcedit (Join-Path $dist '拾光撷影.exe') `
     --set-icon (Join-Path $assets '拾光撷影.ico') `
     --set-version-string 'ProductName' '拾光撷影' `
-    --set-version-string 'FileDescription' '拾光撷影 · 照片人物分类' `
+    --set-version-string 'FileDescription' '拾光撷影 · 本地图片视频管理与智能分类' `
     --set-version-string 'CompanyName' '拾光撷影' `
-    --set-file-version '1.0.0' --set-product-version '1.0.0'
+    --set-file-version '0.0.1' --set-product-version '0.0.1'
 }
 
 $desktopPath = [Environment]::GetFolderPath('Desktop')

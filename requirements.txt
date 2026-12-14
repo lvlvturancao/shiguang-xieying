@@ -1,0 +1,11 @@
+# 拾光撷影 运行时依赖（Python 3.12 x64 上验证）
+# 安装：pip install -r requirements.txt
+# 也可直接使用发行包自带的 work\python-deps（把该目录加入 PYTHONPATH 即可）
+
+onnxruntime==1.32.0
+opencv-contrib-python-headless==5.0.0.93   # 提供 cv2.FaceDetectorYN
+numpy>=2.0,<3
+Pillow==13.0.0
+pillow-heif==1.9.0                          # HEIC / HEIF
+rawpy>=0.27                                 # CR2 / CR3 / NEF / ARW / DNG 预览
+tokenizers==0.23.3                          # CLIP 文本分词
