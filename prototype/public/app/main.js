@@ -1,12 +1,12 @@
 (() => {
   'use strict';
   const $ = id => document.getElementById(id);
-  const SETTINGS_KE: = 'shiguang-xieying.settings.v1';
+  const SETTINGS_KEY = 'shiguang-xieying.settings.v1';
   const SETTINGS_DEFAULTS = { detailTab: 'photos', sortPerson: 'media-desc', faceFilter: 0, showIgnored: false, sortFolder: 'count', dirFolder: 'desc', mediaType: 'all', transferScope: 'photos', transferScopeTouched: false, transferMode: 'move', transferKeepName: true, transferTarget: '', browseView: 'grid', browseSort: 'name', browseDir: 'asc', detailView: 'grid', detailSort: 'date', detailDir: 'desc', detailFSort: 'count', detailFDir: 'desc', browseDensity: 'normal', detailDensity: 'normal', peopleView: 'grid', peopleType: 'all', peopleDensity: 'normal', toolsOpen: true, browseSearchScope: 'dir', listColWidths: {}, layoutLeft: 258, layoutRight: 320, collapseLeft: false, collapseRight: false, theme: 'system', smartView: 'grid', smartDensity: 'normal', smartSort: 'date', smartDir: 'desc' };
-  let settings = (() => { try { return { ...SETTINGS_DEFAULTS, ...(JSON.parse(localStorage.getItem(SETTINGS_KE:) || '{}') || {}) }; } catch { return { ...SETTINGS_DEFAULTS }; } })();
+  let settings = (() => { try { return { ...SETTINGS_DEFAULTS, ...(JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}') || {}) }; } catch { return { ...SETTINGS_DEFAULTS }; } })();
   function saveSettings(patch) {
     if (patch) Object.assign(settings, patch);
-    try { localStorage.setItem(SETTINGS_KE:, JSON.stringify(settings)); } catch { /* 存储不可用时仅本次生效 */ }
+    try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch { /* 存储不可用时仅本次生效 */ }
     try { fetch('/api/ui-settings', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(settings), keepalive: true }).catch(() => {}); } catch { /* 后端不可用时以本地存储为准 */ }
   }
   /* ---------- 外观主题：浅色 / 深色 / 跟随系统 ---------- */
@@ -156,8 +156,8 @@
   let peopleView = pickOne(settings.peopleView, ['grid', 'list', 'wall'], 'grid'), peopleType = pickOne(settings.peopleType, ['all', 'image', 'video'], 'all'), peopleDensity = pickOne(settings.peopleDensity, ['compact', 'normal', 'comfy'], 'normal');
   let toolsOpen = settings.toolsOpen !== false;
   // 智能分类：与人物分类并列的独立视图，只按图片内容归类，不做人物区分。
-  const CATEGOR:_KE:S = ['landscape', 'plant', 'food', 'animal', 'digital', 'selfie', 'receipt', 'card', 'qrcode', 'other'];
-  const CATEGOR:_LABELS = { landscape: '风景', plant: '植物', food: '美食', animal: '动物', digital: '数码', selfie: '自拍', receipt: '票据', card: '卡证', qrcode: '二维码', other: '其他' };
+  const CATEGORY_KEYS = ['landscape', 'plant', 'food', 'animal', 'digital', 'selfie', 'receipt', 'card', 'qrcode', 'other'];
+  const CATEGORY_LABELS = { landscape: '风景', plant: '植物', food: '美食', animal: '动物', digital: '数码', selfie: '自拍', receipt: '票据', card: '卡证', qrcode: '二维码', other: '其他' };
   let smartData = null, smartCategory = null, smartLoading = false, smartJobId = null, smartProgress = null;
   // 重复清理：不预扫描，点按钮才分析；keeps 记录每组用户指定的保留项，skips 记录被用户取消勾选的文件
   let dupeData = null, dupeJobId = null, dupeProgress = null, dupeKeeps = new Map(), dupeSkips = new Set(), dupeForced = new Set(), dupeLimit = 30, dupeType = 'all';
@@ -174,7 +174,7 @@
   let organizationDialogState = null;
   let mergeSuggestions = [], mergeSuggestLoading = false, mergeSuggestLoadedFor = '', mergeSuggestExpanded = false, suggestWeakOpen = false;
   let suggestPair = null, suggestPairFaces = null;
-  const SUGGEST_SKIP_KE: = 'shiguang-xieying.suggestion-skip.v1';
+  const SUGGEST_SKIP_KEY = 'shiguang-xieying.suggestion-skip.v1';
 
   const esc = value => String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
   const pathQuery = value => encodeURIComponent(String(value || ''));
@@ -245,7 +245,7 @@
     $('crumbFolder').textContent = personDetail && person
       ? `人物：${person.name || '待确认人物'}`
       : view === 'smart'
-        ? (smartCategory ? `智能分类：${CATEGOR:_LABELS[smartCategory] || '其他'}` : '智能分类')
+        ? (smartCategory ? `智能分类：${CATEGORY_LABELS[smartCategory] || '其他'}` : '智能分类')
         : activeFolder ? `文件夹：${activeFolder}` : (view === 'people' ? '人物候选' : '全部媒体');
     $('crumbFolder').dataset.detail = personDetail ? '1' : '';
   }
@@ -744,7 +744,7 @@
     || [...(db.sources || [])].filter(item => item.kind !== 'organized-category').at(-1)
     || null;
   const browseSourceId = () => (view === 'browse' ? (browseSourceObj()?.id || activeSource) : activeSource);
-  const fmtDate = value => { const date = new Date(value || 0); if (!value || Number.isNaN(date.getTime())) return ''; const pad = n => String(n).padStart(2, '0'); return `${date.getFull:ear()}/${pad(date.getMonth() + 1)}/${pad(date.getDate())}`; };
+  const fmtDate = value => { const date = new Date(value || 0); if (!value || Number.isNaN(date.getTime())) return ''; const pad = n => String(n).padStart(2, '0'); return `${date.getFullYear()}/${pad(date.getMonth() + 1)}/${pad(date.getDate())}`; };
   const fmtSize = bytes => {
     const n = Number(bytes) || 0;
     if (n <= 0) return '0 B';
@@ -1389,9 +1389,9 @@
     if (!count) return '';
     const ids = (previews[key] || []).slice(0, 3);
     const images = ids.map(id => { const asset = assetById(id); return asset ? `<img loading="lazy" src="${esc(mediaUrl('thumbnail', asset))}" alt="">` : ''; }).join('');
-    return `<article class="cat-card" data-smartcat="${key}" title="查看「${CATEGOR:_LABELS[key]}」">
+    return `<article class="cat-card" data-smartcat="${key}" title="查看「${CATEGORY_LABELS[key]}」">
       <div class="cat-cover" data-n="${Math.max(1, ids.length)}">${images || '<span class="ph">暂无预览</span>'}</div>
-      <div class="cat-body"><b>${CATEGOR:_LABELS[key]}</b><span>${count.toLocaleString()} 张</span></div>
+      <div class="cat-body"><b>${CATEGORY_LABELS[key]}</b><span>${count.toLocaleString()} 张</span></div>
     </article>`;
   }
   /* ===== 重复文件清理 ===== */
@@ -1717,7 +1717,7 @@
     const classifiedText = partial
       ? `已分类 ${total.toLocaleString()} / ${(data?.imageTotal ?? 0).toLocaleString()} 张 · 上次中断，可继续分类`
       : `已分类 ${total.toLocaleString()} 张图片`;
-    const cards = CATEGOR:_KE:S.map(key => smartCategoryCard(key, counts, previews)).join('');
+    const cards = CATEGORY_KEYS.map(key => smartCategoryCard(key, counts, previews)).join('');
     content.className = '';
     content.innerHTML = `<div class="cat-wrap">
       <div class="cat-status" id="smartStatus">
@@ -1758,7 +1758,7 @@
   }
   function renderSmartCategory(content, data) {
     const assets = smartCategoryAssets();
-    const label = CATEGOR:_LABELS[smartCategory] || '其他';
+    const label = CATEGORY_LABELS[smartCategory] || '其他';
     if (!assets.length) { content.className = ''; content.innerHTML = `<div class="empty">「${label}」下暂时没有图片。</div>`; return; }
     if (smartView === 'list') {
       content.className = '';
@@ -1829,7 +1829,7 @@
       if (smartCategory) {
         const arrow = smartDir === 'asc' ? '↑' : '↓';
         bar.innerHTML = `<div class="cb-group"><button class="btn" type="button" data-smart-back>← 返回类别</button></div>
-          <div class="cb-group"><span class="cb-label">当前类别</span><span>${esc(CATEGOR:_LABELS[smartCategory] || '其他')}</span></div>
+          <div class="cb-group"><span class="cb-label">当前类别</span><span>${esc(CATEGORY_LABELS[smartCategory] || '其他')}</span></div>
           <button class="cb-toggle" type="button" data-tools-toggle aria-expanded="${toolsOpen}" title="${toolsOpen ? '收起视图与排序' : '展开视图与排序'}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 15l6-6 6 6"/></svg></button>${toolsOpen ? `
           <div class="cb-group"><span class="cb-label">视图</span><div class="seg"><button type="button" data-sview="grid" class="${smartView === 'grid' ? 'active' : ''}">网格</button><button type="button" data-sview="list" class="${smartView === 'list' ? 'active' : ''}">列表</button><button type="button" data-sview="wall" class="${smartView === 'wall' ? 'active' : ''}">瀑布流</button></div></div>${densitySegHtml('sdensity', smartDensity, smartView === 'list')}
           <div class="cb-group"><span class="cb-label">排序</span><select id="smartSort"><option value="date" ${smartSort === 'date' ? 'selected' : ''}>日期</option><option value="name" ${smartSort === 'name' ? 'selected' : ''}>名称</option><option value="size" ${smartSort === 'size' ? 'selected' : ''}>大小</option></select><button class="btn" id="smartDirBtn" title="切换正序 / 倒序">${arrow} ${smartDir === 'asc' ? '正序' : '倒序'}</button></div>` : ''}
@@ -2203,11 +2203,11 @@
   const isUntitledPerson = person => { const n = String(person?.name || '').trim(); return !n || n.startsWith('待确认人物'); };
   const suggestionKey = (a, b) => [a, b].map(String).sort().join('|');
   function suggestionSkipped() {
-    try { return new Set(JSON.parse(localStorage.getItem(SUGGEST_SKIP_KE:) || '[]')); } catch { return new Set(); }
+    try { return new Set(JSON.parse(localStorage.getItem(SUGGEST_SKIP_KEY) || '[]')); } catch { return new Set(); }
   }
   function skipSuggestionPair(key) {
     const set = suggestionSkipped(); set.add(key);
-    try { localStorage.setItem(SUGGEST_SKIP_KE:, JSON.stringify([...set].slice(-800))); } catch { /* 忽略 */ }
+    try { localStorage.setItem(SUGGEST_SKIP_KEY, JSON.stringify([...set].slice(-800))); } catch { /* 忽略 */ }
     mergeSuggestions = mergeSuggestions.filter(pair => suggestionKey(pair.a.id, pair.b.id) !== key);
     if (view === 'people' && !personDetail) renderPeople();
   }
@@ -2823,7 +2823,7 @@
       const assetId = el.dataset.dpentry;
       event.preventDefault();
       if (!personSel.has(`a:${assetId}`)) { personSel.clear(); personSel.add(`a:${assetId}`); updatePersonSelection(); }
-      showPersonMenu(event.clientX, event.client:, assetId);
+      showPersonMenu(event.clientX, event.clientY, assetId);
       return;
     }
     if (view !== 'browse') return;
@@ -2837,7 +2837,7 @@
       if (!entry) return;
       event.preventDefault();
       if (!browseSel.has(entry.id)) { browseSel.clear(); browseSel.add(entry.id); updateBrowseSelection(); }
-      showBrowseMenu(event.clientX, event.client:, entry);
+      showBrowseMenu(event.clientX, event.clientY, entry);
       return;
     }
     if (inTree) {
@@ -2846,13 +2846,13 @@
         event.preventDefault();
         const rel = treeNode.dataset.treePath;
         if (browsePath !== rel) { browseSel.clear(); }
-        showTreeMenu(event.clientX, event.client:, rel);
+        showTreeMenu(event.clientX, event.clientY, rel);
         return;
       }
     }
     if (!inContent) return;
     event.preventDefault();
-    showBrowseMenu(event.clientX, event.client:, null);
+    showBrowseMenu(event.clientX, event.clientY, null);
   });
   document.addEventListener('keydown', event => {
     if ((event.ctrlKey || event.metaKey) && !event.altKey && (event.key === '[' || event.key === ']') && !(event.target instanceof Element && event.target.closest('input, textarea, select, [contenteditable="true"]'))) {
@@ -3002,12 +3002,12 @@
     const box = document.createElement('div');
     box.style.cssText = 'position:fixed;border:1px solid var(--src);background:rgba(var(--src-rgb),.08);border-radius:3px;pointer-events:none;z-index:70';
     document.body.appendChild(box);
-    const startX = event.clientX, start: = event.client:;
+    const startX = event.clientX, startY = event.clientY;
     bandState = { box, base: new Set(event.shiftKey ? browseSel : []) };
     const move = e => {
       if (!bandState) return;
-      const left = Math.min(startX, e.clientX), top = Math.min(start:, e.client:);
-      const w = Math.abs(e.clientX - startX), h = Math.abs(e.client: - start:);
+      const left = Math.min(startX, e.clientX), top = Math.min(startY, e.clientY);
+      const w = Math.abs(e.clientX - startX), h = Math.abs(e.clientY - startY);
       Object.assign(box.style, { left: `${left}px`, top: `${top}px`, width: `${w}px`, height: `${h}px` });
       const next = new Set(bandState.base);
       document.querySelectorAll('#content [data-bentry]').forEach(cell => {
@@ -3111,7 +3111,7 @@
     if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
     setDragHot(target.el);
     const badge = $('dragBadge');
-    if (badge) { badge.style.left = `${event.clientX + 14}px`; badge.style.top = `${event.client: + 14}px`; }
+    if (badge) { badge.style.left = `${event.clientX + 14}px`; badge.style.top = `${event.clientY + 14}px`; }
     const treeNode = target.el.classList && target.el.classList.contains('tnode') ? target.el : null;
     const rel = treeNode ? treeNode.dataset.treePath : null;
     const nodeData = rel ? buildDirIndex().map.get(rel) : null;
@@ -3484,5 +3484,5 @@
     if (card) { const asset = assetById(card.dataset.id); if (asset) openAsset(asset.path); }
   });
   bindThemeUi();
-  Promise.all([fetch('/api/inference/status').then(readJson).then(status => { $('modelStatus').textContent = status.modelLoaded ? `模型已加载：${status.provider || '本地 OpenCV'}` : `模型未加载：${status.reason || '请检查模型文件和 Python 依赖'}`; }), fetch('/api/ui-settings').then(readJson).then(remote => { if (remote && typeof remote === 'object' && Object.keys(remote).length) { Object.assign(settings, remote); applyRuntimeSettings(); applyLayoutWidths(); try { localStorage.setItem(SETTINGS_KE:, JSON.stringify(settings)); } catch { /* 忽略 */ } if ((db.assets || []).length) render(); } }).catch(() => {}), fetch('/api/index').then(readJson).then(index => { db = {...db, ...index}; $('includeFolder').checked = !!db.settings?.includeFolderOnMatch; if (!activeSource && db.sources?.length) { const ordered = [...db.sources].sort((a, b) => String(a.scannedAt || '').localeCompare(String(b.scannedAt || ''))); activeSource = ordered.at(-1).id; } showLatestRecognitionRun(db.assets?.length ? `已恢复 ${db.sources.length} 个文件源，共 ${db.assets.length} 项媒体；当前默认使用最近扫描文件源` : '请先添加文件源'); render(); restoreJobs(); })]).catch(error => setStatus(`读取索引失败：${error.message}`, 'error'));
+  Promise.all([fetch('/api/inference/status').then(readJson).then(status => { $('modelStatus').textContent = status.modelLoaded ? `模型已加载：${status.provider || '本地 OpenCV'}` : `模型未加载：${status.reason || '请检查模型文件和 Python 依赖'}`; }), fetch('/api/ui-settings').then(readJson).then(remote => { if (remote && typeof remote === 'object' && Object.keys(remote).length) { Object.assign(settings, remote); applyRuntimeSettings(); applyLayoutWidths(); try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch { /* 忽略 */ } if ((db.assets || []).length) render(); } }).catch(() => {}), fetch('/api/index').then(readJson).then(index => { db = {...db, ...index}; $('includeFolder').checked = !!db.settings?.includeFolderOnMatch; if (!activeSource && db.sources?.length) { const ordered = [...db.sources].sort((a, b) => String(a.scannedAt || '').localeCompare(String(b.scannedAt || ''))); activeSource = ordered.at(-1).id; } showLatestRecognitionRun(db.assets?.length ? `已恢复 ${db.sources.length} 个文件源，共 ${db.assets.length} 项媒体；当前默认使用最近扫描文件源` : '请先添加文件源'); render(); restoreJobs(); })]).catch(error => setStatus(`读取索引失败：${error.message}`, 'error'));
 })();
