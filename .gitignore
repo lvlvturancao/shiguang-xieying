@@ -1,0 +1,28 @@
+# 运行时数据：真实媒体路径、人物聚类、缩略图缓存，不入库
+prototype/data/
+prototype/__pycache__/
+
+# 开发中间产物与真实验收素材（含真人照片、原始索引备份）
+work/
+output/
+_shots/
+
+# 模型权重与打包产物（体积大，按 README 指引自行下载/构建）
+models/
+dist/
+desktop/_download/
+desktop/_shots/
+desktop/assets/rcedit.exe
+
+# 依赖与系统杂项
+node_modules/
+*.log
+*.log.*
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# 本地备份文件
+*.bak
+*.bak-*
+*.before-split.bak

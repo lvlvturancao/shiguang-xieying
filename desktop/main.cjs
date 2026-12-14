@@ -1,0 +1,215 @@
+// 拾光撷影 桌面壳：启动本地服务 + 独立应用窗口
+const { app, BrowserWindow, dialog, shell, Menu } = require('electron');
+const { spawn } = require('node:child_process');
+const path = require('node:path');
+const fs = require('node:fs');
+const net = require('node:net');
+
+const APP_NAME = '拾光撷影';
+const PORT = Number(process.env.SGY_PORT || 4173);
+const HOST = '127.0.0.1';
+
+const appRoot = __dirname;                                   // resources/app
+const serverScript = path.join(appRoot, 'prototype', 'server.mjs');
+const workDir = path.join(appRoot, 'work');
+const logFile = path.join(workDir, 'desktop.log');
+
+let mainWindow = null;
+let serverProcess = null;
+let shuttingDown = false;
+
+try { fs.mkdirSync(workDir, { recursive: true }); } catch {}
+
+// 绿色化：Electron 自身的缓存/配置留在程序目录，不写系统盘用户目录
+try { app.setPath('userData', path.join(appRoot, '..', '..', 'userdata')); } catch {}
+
+function log(message) {
+  const line = `[${new Date().toISOString()}] ${message}\n`;
+  try { fs.appendFileSync(logFile, line); } catch {}
+}
+
+function canConnect(port, timeoutMs = 800) {
+  return new Promise((resolve) => {
+    const socket = net.connect({ host: HOST, port });
+    const done = (ok) => { socket.destroy(); resolve(ok); };
+    socket.setTimeout(timeoutMs);
+    socket.once('connect', () => done(true));
+    socket.once('timeout', () => done(false));
+    socket.once('error', () => done(false));
+  });
+}
+
+async function waitForServer(timeoutMs = 60000) {
+  const started = Date.now();
+  while (Date.now() - started < timeoutMs) {
+    if (await canConnect(PORT)) return true;
+    if (serverProcess && serverProcess.exitCode !== null) return false;
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  return false;
+}
+
+function pipeToLog(stream, tag) {
+  stream.setEncoding('utf8');
+  stream.on('data', (chunk) => {
+    for (const line of String(chunk).split(/\r?\n/)) if (line.trim()) log(`${tag} ${line}`);
+  });
+}
+
+function startServer() {
+  log(`starting server: ${serverScript}`);
+  serverProcess = spawn(process.execPath, [serverScript], {
+    cwd: path.join(appRoot, 'prototype'),
+    env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', PORT: String(PORT) },
+    windowsHide: true,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  pipeToLog(serverProcess.stdout, '[server]');
+  pipeToLog(serverProcess.stderr, '[server:err]');
+  serverProcess.on('exit', (code, signal) => log(`server exited code=${code} signal=${signal}`));
+  serverProcess.on('error', (error) => log(`server spawn error: ${error.message}`));
+}
+
+function killServer() {
+  if (!serverProcess || serverProcess.exitCode !== null) return;
+  const pid = serverProcess.pid;
+  log(`killing server tree pid=${pid}`);
+  try {
+    if (process.platform === 'win32') {
+      spawn('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+    } else {
+      serverProcess.kill('SIGTERM');
+    }
+  } catch (error) {
+    log(`kill failed: ${error.message}`);
+  }
+}
+
+function showBootError(reason) {
+  const html = `<!doctype html><meta charset="utf-8"><title>${APP_NAME}</title>
+<style>body{margin:0;height:100vh;display:flex;align-items:center;justify-content:center;font-family:"Microsoft YaHei UI",system-ui;background:#f4f6fb;color:#1e293b}
+.box{max-width:560px;padding:32px 36px;background:#fff;border-radius:16px;box-shadow:0 10px 40px rgba(30,41,59,.10)}
+h1{font-size:18px;margin:0 0 12px}p{font-size:13px;line-height:1.8;color:#475569;margin:6px 0}
+code{background:#f1f5f9;padding:2px 6px;border-radius:5px;font-size:12px;color:#334155;word-break:break-all}</style>
+<div class="box"><h1>服务没有启动起来</h1>
+<p>${reason}</p><p>日志文件：<code>${logFile}</code></p>
+<p>常见原因：端口 ${PORT} 被其它程序占用，或 Python 识别环境缺失（首次在新电脑运行需要 Python 3.12 + work/python-deps）。</p></div>`;
+  if (mainWindow) mainWindow.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(html));
+}
+
+async function probeOwnService() {
+  try {
+    const res = await fetch(`http://${HOST}:${PORT}/api/inference/status`, { signal: AbortSignal.timeout(2500) });
+    if (!res.ok) return false;
+    const data = await res.json();
+    return Boolean(data && (data.provider || data.python));
+  } catch {
+    return false;
+  }
+}
+
+async function boot() {
+  const occupied = await canConnect(PORT);
+  if (occupied) {
+    if (!(await probeOwnService())) {
+      log(`port ${PORT} occupied by another program`);
+      showBootError(`端口 ${PORT} 已被其它程序占用，无法启动。请关闭占用该端口的程序后重试。`);
+      return;
+    }
+    log(`port ${PORT} already serving this app, reusing`);
+  } else {
+    startServer();
+  }
+  const ready = await waitForServer();
+  if (!ready) {
+    log('server not ready in time');
+    showBootError('本地服务在 60 秒内没有就绪。');
+    return;
+  }
+  mainWindow.loadURL(`http://${HOST}:${PORT}/`).catch((error) => log(`load failed: ${error.message}`));
+}
+
+// 自检模式：SGY_SHOT=<png 路径> 时，窗口加载完成后截图保存并退出，用于无人值守验证渲染。
+async function selfCheckShot() {
+  const target = process.env.SGY_SHOT;
+  if (!target) return;
+  mainWindow.webContents.once('did-finish-load', async () => {
+    await new Promise((r) => setTimeout(r, 2500));
+    try {
+      const image = await mainWindow.webContents.capturePage();
+      fs.writeFileSync(target, image.toPNG());
+      log(`self-check screenshot saved: ${target}`);
+    } catch (error) {
+      log(`self-check screenshot failed: ${error.message}`);
+    }
+    setTimeout(() => app.quit(), 300);
+  });
+}
+
+function firstPaintBackground() {
+  let theme = 'system';
+  try {
+    const saved = JSON.parse(fs.readFileSync(path.join(appRoot, 'prototype', 'data', 'ui-settings.json'), 'utf8'));
+    if (saved && typeof saved.theme === 'string') theme = saved.theme;
+  } catch { /* 无设置文件时跟随系统 */ }
+  const { nativeTheme } = require('electron');
+  const dark = theme === 'dark' || (theme !== 'light' && nativeTheme.shouldUseDarkColors);
+  return dark ? '#111216' : '#f4f1ea';
+}
+
+function createWindow() {
+  mainWindow = new BrowserWindow({
+    width: 1440,
+    height: 920,
+    minWidth: 1024,
+    minHeight: 680,
+    title: APP_NAME,
+    backgroundColor: firstPaintBackground(),
+    show: false,
+    autoHideMenuBar: true,
+    icon: path.join(appRoot, 'icon.png'),
+    webPreferences: { contextIsolation: true, nodeIntegration: false, spellcheck: false },
+  });
+  Menu.setApplicationMenu(null);
+  mainWindow.once('ready-to-show', () => mainWindow.show());
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:/i.test(url) && !url.includes(`${HOST}:${PORT}`)) shell.openExternal(url);
+    return { action: 'deny' };
+  });
+  mainWindow.on('closed', () => { mainWindow = null; });
+  selfCheckShot();
+  boot().catch((error) => { log(`boot error: ${error.stack || error.message}`); showBootError(error.message); });
+}
+
+const gotLock = app.requestSingleInstanceLock();
+if (!gotLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.focus();
+    }
+  });
+
+  app.setAppUserModelId('com.shiguang.xieying');
+
+  app.whenReady().then(() => {
+    if (!fs.existsSync(serverScript)) {
+      dialog.showErrorBox(APP_NAME, `找不到服务脚本：${serverScript}`);
+      app.quit();
+      return;
+    }
+    createWindow();
+  });
+
+  app.on('window-all-closed', () => { app.quit(); });
+
+  app.on('before-quit', () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    killServer();
+  });
+
+  process.on('exit', killServer);
+}

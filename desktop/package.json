@@ -1,0 +1,8 @@
+{
+  "name": "shiguang-xieying",
+  "productName": "拾光撷影",
+  "version": "1.0.0",
+  "private": true,
+  "description": "拾光撷影 · 本地照片人物分类工作台",
+  "main": "main.cjs"
+}

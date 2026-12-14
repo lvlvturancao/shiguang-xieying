@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>拾光撷影 · 界面重构原型</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%232563eb'/%3E%3Ccircle cx='16' cy='13' r='5.5' fill='%23fff'/%3E%3Cpath d='M7 27c1.6-5.2 5-7.8 9-7.8s7.4 2.6 9 7.8z' fill='%23fff'/%3E%3C/svg%3E">
+<style>
+:root{
+  --navy0:#0e1a2b; --navy1:#16263d; --navy2:#0d1830;
+  --bg:#edf0f5; --panel:#ffffff; --ink:#0f172a; --ink2:#64748b; --line:#e2e8f0;
+  --src:#2563eb; --src-bg:#eff6ff; --person:#059669; --person-bg:#ecfdf5; --file:#d97706; --file-bg:#fffbeb; --danger:#dc2626;
+  --r:12px; --shadow:0 1px 2px rgba(15,23,42,.05),0 1px 3px rgba(15,23,42,.07); --shadow-lift:0 10px 28px rgba(15,23,42,.14);
+}
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:-apple-system,"Segoe UI","Microsoft YaHei","PingFang SC",sans-serif;background:var(--bg);color:var(--ink);min-height:100vh;-webkit-font-smoothing:antialiased}
+button{font-family:inherit;font-size:13px;border:none;cursor:pointer;border-radius:8px;transition:background .15s,transform .1s}
+button:focus-visible{outline:2px solid var(--src);outline-offset:2px}
+button:active{transform:scale(.97)}
+img{display:block}
+/* ===== 顶栏 ===== */
+.topbar{display:flex;align-items:center;gap:20px;padding:0 22px;height:56px;background:#fff;color:var(--ink);position:sticky;top:0;z-index:20;border-bottom:1px solid var(--line);box-shadow:0 1px 3px rgba(15,23,42,.06)}
+.brand{display:flex;align-items:center;gap:9px;font-weight:700;font-size:15px;letter-spacing:.3px;color:var(--ink)}
+.brand svg{width:22px;height:22px;filter:drop-shadow(0 1px 2px rgba(37,99,235,.35))}
+.crumb{display:flex;align-items:center;gap:7px;font-size:13px;color:var(--ink2);flex-wrap:wrap}
+.crumb b{color:var(--ink);font-weight:600}
+.crumb .sep{opacity:.4}
+.recog{margin-left:auto;display:flex;align-items:center;gap:8px;font-size:12px;background:#f1f5f9;border:1px solid var(--line);padding:5px 12px;border-radius:20px;color:var(--ink2)}
+.recog .dot{width:7px;height:7px;border-radius:50%;background:var(--src)}
+.recog.running .dot{background:var(--danger);animation:pulse 1.1s infinite}
+@keyframes pulse{50%{opacity:.3}}
+.btn{padding:7px 13px;background:#f1f5f9;color:var(--ink);border:1px solid var(--line)}
+.btn:hover{background:#e2e8f0}
+.btn.primary{background:var(--src);color:#fff;border-color:var(--src);box-shadow:0 1px 2px rgba(37,99,235,.3)}
+.btn.primary:hover{background:#1d4ed8}
+.btn.danger{background:#fef2f2;color:var(--danger);border:1px solid #fecaca}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+/* ===== 布局 ===== */
+.layout{display:grid;grid-template-columns:258px 1fr;min-height:calc(100vh - 56px)}
+/* ===== 左栏（浅色） ===== */
+.sidebar{background:#fff;border-right:1px solid var(--line);padding:16px 14px;display:flex;flex-direction:column;gap:11px}
+.sidebar-head{display:flex;align-items:center;justify-content:space-between;font-size:11px;color:var(--ink2);font-weight:700;letter-spacing:.5px;padding:0 4px 2px}
+.source-card{border:1px solid var(--line);border-radius:var(--r);padding:12px;background:#f8fafc;box-shadow:var(--shadow);transition:background .15s,border-color .15s}
+.source-card:hover{background:#f1f5f9}
+.source-card.active{border-color:var(--src);background:var(--src-bg);box-shadow:0 0 0 1px var(--src) inset}
+.source-top{display:flex;align-items:center;gap:10px}
+.source-ico{width:36px;height:36px;border-radius:10px;background:linear-gradient(135deg,#dbeafe,#eff6ff);display:flex;align-items:center;justify-content:center;color:var(--src);flex:none}
+.source-ico svg{width:19px;height:19px}
+.source-ico.org{background:linear-gradient(135deg,#d1fae5,#ecfdf5);color:var(--person)}
+.source-name{font-size:13px;font-weight:600;line-height:1.25;color:var(--ink)}
+.source-name .count{font-weight:400;color:var(--ink2);font-size:11px;margin-left:5px}
+.source-path{font-size:11px;color:var(--ink2);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;direction:rtl;text-align:left}
+.source-actions{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px;padding-top:10px;border-top:1px solid #eef2f7}
+.source-actions button{font-size:12px;padding:4px 9px;background:#fff;border:1px solid var(--line);color:var(--ink2)}
+.source-actions button:hover{color:var(--src);background:#fff;border-color:#bfdbfe}
+.add{display:flex;align-items:center;justify-content:center;gap:7px;padding:11px;border:1px dashed #cbd5e1;background:transparent;color:var(--ink2);font-size:13px;border-radius:var(--r)}
+.add:hover{color:var(--src);border-color:var(--src);background:var(--src-bg)}
+.add svg{width:15px;height:15px}
+/* ===== 层级徽标（主区） ===== */
+.badge{display:inline-flex;align-items:center;gap:5px;font-size:10px;font-weight:700;padding:2px 8px;border-radius:20px;letter-spacing:.3px;vertical-align:middle}
+.badge::before{content:'';width:5px;height:5px;border-radius:50%}
+.badge.src{color:var(--src);background:var(--src-bg)}
+.badge.src::before{background:var(--src)}
+.badge.person{color:var(--person);background:var(--person-bg)}
+.badge.person::before{background:var(--person)}
+.badge.file{color:var(--file);background:var(--file-bg)}
+.badge.file::before{background:var(--file)}
+/* ===== 主区 ===== */
+.main{padding:18px 22px 28px;display:flex;flex-direction:column;gap:14px;min-width:0}
+.tabs{display:flex;gap:3px;background:#fff;border:1px solid var(--line);border-radius:10px;padding:4px;width:fit-content;box-shadow:var(--shadow)}
+.tabs button{padding:7px 22px;border-radius:7px;background:transparent;color:var(--ink2);font-size:13px;font-weight:500}
+.tabs button:hover{color:var(--ink);background:#f1f5f9}
+.tabs button.active{background:var(--src);color:#fff;font-weight:600;box-shadow:0 1px 3px rgba(37,99,235,.35)}
+/* 上下文操作条 */
+.context-bar{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);padding:11px 16px;display:flex;align-items:center;gap:14px;flex-wrap:wrap;box-shadow:var(--shadow)}
+.cb-group{display:flex;align-items:center;gap:8px;padding-right:14px;border-right:1px solid var(--line)}
+.cb-group:last-child{border-right:none}
+.cb-label{font-size:12px;color:var(--ink2);font-weight:600}
+.seg{display:flex;background:#f1f5f9;border-radius:8px;padding:2px;gap:2px}
+.seg button{font-size:12px;padding:5px 13px;border-radius:6px;background:transparent;color:var(--ink2);font-weight:500}
+.seg button.active{background:#fff;color:var(--ink);box-shadow:var(--shadow);font-weight:600}
+select{font-size:12px;padding:6px 9px;border:1px solid var(--line);border-radius:8px;background:#fff;color:var(--ink);font-family:inherit}
+/* 内容网格 */
+.content{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:16px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);overflow:hidden;box-shadow:var(--shadow);cursor:pointer;transition:transform .16s,box-shadow .16s,border-color .16s}
+.card:hover{transform:translateY(-3px);box-shadow:var(--shadow-lift)}
+.card.selected{border-color:var(--src);box-shadow:0 0 0 1.5px var(--src) inset}
+.thumb{position:relative;aspect-ratio:4/3;overflow:hidden;background:#dfe5ee}
+.thumb img{width:100%;height:100%;object-fit:cover;transition:transform .35s}
+.card:hover .thumb img{transform:scale(1.05)}
+.thumb .check{position:absolute;top:10px;left:10px;width:17px;height:17px;accent-color:var(--src);z-index:3}
+.thumb .type-tag{position:absolute;top:10px;right:10px;font-size:10px;font-weight:600;background:rgba(10,15,25,.72);color:#fff;padding:3px 9px;border-radius:20px;backdrop-filter:blur(2px);z-index:3}
+.thumb .dur{position:absolute;bottom:8px;right:10px;font-size:10px;color:rgba(255,255,255,.95);background:rgba(10,15,25,.55);padding:1px 6px;border-radius:4px;z-index:3}
+.hover-acts{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;gap:9px;background:rgba(8,14,25,.45);opacity:0;transition:opacity .18s;z-index:2}
+.card:hover .hover-acts{opacity:1}
+.ha{background:rgba(255,255,255,.95);color:var(--ink);font-size:12px;padding:7px 16px;border-radius:8px;font-weight:600;box-shadow:0 2px 8px rgba(0,0,0,.25)}
+.ha:hover{background:#fff;transform:translateY(-1px)}
+.meta{padding:10px 13px 12px}
+.meta .name{font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.meta .sub{font-size:11px;color:var(--ink2);margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+/* 人物卡片 */
+.person-card .thumb{aspect-ratio:1/1}
+.person-avatar{position:relative;aspect-ratio:1/1;overflow:hidden;background:#dfe5ee}
+.person-avatar img{width:100%;height:100%;object-fit:cover}
+.person-avatar .faces{position:absolute;bottom:8px;left:10px;font-size:10px;font-weight:600;background:rgba(10,15,25,.72);color:#fff;padding:3px 9px;border-radius:20px;backdrop-filter:blur(2px)}
+/* 文件夹卡片 */
+.folder-card .thumb{background:linear-gradient(135deg,#fffbeb,#fef3c7);display:flex;align-items:center;justify-content:center}
+.folder-card .thumb svg{width:40px;height:40px;color:var(--file)}
+/* 空态 */
+.empty{grid-column:1/-1;background:var(--panel);border:1px dashed var(--line);border-radius:var(--r);padding:48px;text-align:center;color:var(--ink2);font-size:13px}
+/* toast */
+.toast{position:fixed;bottom:26px;left:50%;transform:translateX(-50%) translateY(16px);background:#0f172a;color:#fff;font-size:13px;padding:10px 20px;border-radius:10px;opacity:0;pointer-events:none;transition:.25s;z-index:50;box-shadow:0 10px 30px rgba(0,0,0,.25)}
+.toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+/* 响应式 */
+@media(max-width:780px){.layout{grid-template-columns:1fr}.sidebar{border-right:none;border-bottom:1px solid var(--line);flex-direction:row;overflow-x:auto;padding:10px}.sidebar-head,.source-path{display:none}.source-card{min-width:215px}.crumb{display:none}.content{grid-template-columns:repeat(auto-fill,minmax(150px,1fr))}}
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><svg viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#2563eb"/><circle cx="16" cy="13" r="5.5" fill="#fff"/><path d="M7 27c1.6-5.2 5-7.8 9-7.8s7.4 2.6 9 7.8z" fill="#fff"/></svg>拾光撷影</div>
+  <div class="crumb">当前范围：<b id="crumbSource">演示目录</b><span class="sep">/</span><span id="crumbFolder">全部媒体</span></div>
+  <div class="recog" id="recogBox"><span class="dot"></span><span id="recogText">识别空闲</span></div>
+</header>
+<div class="layout">
+  <aside class="sidebar">
+    <div class="sidebar-head">数据源 <span class="badge src">来源级</span></div>
+    <div class="source-card active" id="src1">
+      <div class="source-top"><div class="source-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 5h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1z"/><circle cx="9" cy="9" r="1.6"/><path d="M3 15l5-4 4 3 4-3 5 4"/></svg></div><div><div class="source-name">演示目录<span class="count">703 项 · 248 视频</span></div><div class="source-path">\\NAS\演示库\活动</div></div></div>
+      <div class="source-actions"><button data-act="recognize">识别此来源</button><button data-act="rescan">重新扫描</button><button data-act="remove">移除</button></div>
+    </div>
+    <div class="source-card" id="src2">
+      <div class="source-top"><div class="source-ico org"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 5h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1z"/><circle cx="9" cy="9" r="1.6"/><path d="M3 15l5-4 4 3 4-3 5 4"/></svg></div><div><div class="source-name">家庭相册<span class="count">412 项</span></div><div class="source-path">\\NAS\演示库\家庭相册</div></div></div>
+      <div class="source-actions"><button data-act="recognize">识别此来源</button><button data-act="rescan">重新扫描</button><button data-act="remove">移除</button></div>
+    </div>
+    <button class="add" data-act="add-source"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg>添加文件夹</button>
+  </aside>
+  <main class="main">
+    <nav class="tabs">
+      <button data-view="media" class="active">媒体</button>
+      <button data-view="people">人物分类</button>
+      <button data-view="folders">文件夹</button>
+    </nav>
+    <section class="context-bar" id="contextBar"></section>
+    <section class="content" id="content"></section>
+  </main>
+</div>
+<div class="toast" id="toast"></div>
+<script>
+const $ = s => document.querySelector(s);
+const toast = msg => { const t = $('#toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(toast._h); toast._h = setTimeout(() => t.classList.remove('show'), 1900); };
+const state = { view: 'media', type: 'all', selected: new Set(), filter: 0, recognizing: false };
+const mediaItems = [
+  { name: 'MVI_7448.MP4', type: 'video', folder: '根目录', img: 'assets/media1.jpg', dur: '02:34' },
+  { name: 'MVI_6903.MP4', type: 'video', folder: '根目录', img: 'assets/media2.jpg', dur: '01:12' },
+  { name: 'IMG_000001.JPG', type: 'image', folder: '展台A', img: 'assets/media3.jpg' },
+  { name: 'IMG_000002.JPG', type: 'image', folder: '展台A', img: 'assets/media4.jpg' },
+  { name: 'IMG_000003.CR3', type: 'image', folder: '展台B', img: 'assets/media5.jpg' },
+  { name: 'IMG_000004.JPG', type: 'image', folder: '展台B', img: 'assets/media6.jpg' },
+  { name: 'IMG_000005.JPG', type: 'image', folder: '外场', img: 'assets/media2.jpg' },
+  { name: 'IMG_000006.CR3', type: 'image', folder: '外场', img: 'assets/media3.jpg' }
+];
+const peopleItems = [
+  { name: '小珺', faces: 47, media: 37, img: 'assets/person1.jpg', exported: true },
+  { name: '弯弯弯', faces: 23, media: 12, img: 'assets/person2.jpg', exported: true },
+  { name: '待确认人物 6', faces: 8, media: 6, img: 'assets/person3.jpg', exported: false },
+  { name: '待确认人物 21', faces: 5, media: 5, img: 'assets/person4.jpg', exported: false },
+  { name: '待确认人物 82', faces: 3, media: 3, img: 'assets/person5.jpg', exported: false },
+  { name: '待确认人物 112', faces: 1, media: 1, img: 'assets/person6.jpg', exported: false },
+  { name: '待确认人物 170', faces: 1, media: 1, img: 'assets/person2.jpg', exported: false }
+];
+const folderItems = [
+  { name: '展台A', count: 96, tag: 'folder' }, { name: '展台B', count: 204, tag: 'folder' }, { name: '外场', count: 88, tag: 'folder' },
+  { name: '小珺', count: 37, tag: 'person-folder' }, { name: '弯弯弯', count: 12, tag: 'person-folder' }, { name: '待确认人物 6', count: 6, tag: 'person-folder' }
+];
+function renderContext() {
+  const bar = $('#contextBar');
+  if (state.view === 'media') {
+    bar.innerHTML = `
+      <div class="cb-group"><span class="cb-label">媒体类型筛选</span><div class="seg">${['all','image','video'].map(t => `<button class="${state.type === t ? 'active' : ''}" data-type="${t}">${t === 'all' ? '全部' : t === 'image' ? '图片' : '视频'}</button>`).join('')}</div><span class="badge file">文件级</span></div>
+      <div class="cb-group"><span class="cb-label">已勾选 ${state.selected.size} 项</span><button class="btn primary" data-act="export" ${state.selected.size ? '' : 'disabled'}>导出所选</button></div>`;
+  } else if (state.view === 'people') {
+    bar.innerHTML = `
+      <div class="cb-group"><span class="cb-label">排序</span><select id="sortSel"><option value="media-desc">按媒体数 多→少</option><option value="media-asc">按媒体数 少→多</option><option value="faces-desc">按人脸数 多→少</option><option value="faces-asc">按人脸数 少→多</option></select></div>
+      <div class="cb-group"><span class="cb-label">过滤路人</span><select id="filterSel"><option value="0">全部候选</option><option value="2">隐藏 1 张人脸</option><option value="3">隐藏 2 张以内</option></select></div>
+      <div class="cb-group"><button class="btn" data-act="ignore">忽略过滤掉的候选</button><button class="btn primary" data-act="organizeAll">一键整理当前来源</button><span class="badge person">人物级</span></div>`;
+  } else {
+    bar.innerHTML = `
+      <div class="cb-group"><span class="cb-label">目录层级</span><span>演示目录 › 根目录</span></div>
+      <div class="cb-group"><button class="btn" data-act="scanFolder">扫描此文件夹</button><span class="badge src">来源级</span></div>`;
+  }
+}
+
+function renderContent() {
+  const c = $('#content');
+  $('#crumbFolder').textContent = state.view === 'folders' ? '文件夹浏览' : (state.view === 'people' ? '人物候选' : '全部媒体');
+  if (state.view === 'media') {
+    const list = mediaItems.filter(m => state.type === 'all' || m.type === state.type);
+    c.innerHTML = list.length ? list.map(m => `<article class="card ${state.selected.has(m.name) ? 'selected' : ''}"><div class="thumb"><input type="checkbox" class="check" ${state.selected.has(m.name) ? 'checked' : ''}><span class="type-tag">${m.type === 'video' ? '视频' : '图片'}</span><img src="${m.img}" alt="${m.name}" loading="lazy">${m.dur ? `<span class="dur">${m.dur}</span>` : ''}<div class="hover-acts"><button class="ha" data-act="preview-item">预览</button><button class="ha" data-act="export-item">导出</button></div></div><div class="meta"><div class="name">${m.name}</div><div class="sub">${m.folder} · ${m.type === 'video' ? '视频' : '图片'}</div></div></article>`).join('') : '<div class="empty">当前筛选条件下没有媒体</div>';
+  } else if (state.view === 'people') {
+    const list = peopleItems.filter(p => state.filter === 0 || p.faces >= state.filter);
+    c.innerHTML = list.length ? list.map(p => `<article class="card person-card"><div class="person-avatar"><img src="${p.img}" alt="${p.name}" loading="lazy"><span class="faces">${p.faces} 张人脸</span></div><div class="meta"><div class="name">${p.name}${p.exported ? ' <span class="badge person">已导出</span>' : ''}</div><div class="sub">${p.media} 个媒体</div></div></article>`).join('') : '<div class="empty">过滤条件下没有符合的候选</div>';
+  } else {
+    c.innerHTML = folderItems.map(f => `<article class="card folder-card"><div class="thumb"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3 6a1 1 0 0 1 1-1h5l2 2h9a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"/></svg></div><div class="meta"><div class="name">${f.name}${f.tag === 'person-folder' ? ' <span class="badge person">人物目录</span>' : ''}</div><div class="sub">${f.count} 项媒体</div></div></article>`).join('');
+  }
+}
+
+function render() { renderContext(); renderContent(); }
+
+document.addEventListener('click', e => {
+  const tab = e.target.closest('.tabs button');
+  if (tab) { state.view = tab.dataset.view; document.querySelectorAll('.tabs button').forEach(b => b.classList.toggle('active', b === tab)); render(); return; }
+  const typeBtn = e.target.closest('.seg button[data-type]');
+  if (typeBtn) { state.type = typeBtn.dataset.type; render(); return; }
+  const actBtn = e.target.closest('[data-act]');
+  if (actBtn) {
+    const act = actBtn.dataset.act;
+    if (act === 'export') { if (state.selected.size) toast(`原型演示：将导出 ${state.selected.size} 个文件`); return; }
+    if (act === 'recognize') {
+      state.recognizing = true; const box = $('#recogBox'); box.classList.add('running'); $('#recogText').textContent = '识别中 6/248';
+      if (!$('#cancelRecog')) { const b = document.createElement('button'); b.className = 'btn danger'; b.id = 'cancelRecog'; b.style.cssText = 'padding:3px 10px;font-size:12px'; b.textContent = '取消'; b.dataset.act = 'cancelRecog'; box.appendChild(b); }
+      toast('原型演示：开始识别当前来源（按媒体筛选类型）'); return;
+    }
+    if (act === 'cancelRecog') { state.recognizing = false; const box = $('#recogBox'); box.classList.remove('running'); $('#recogText').textContent = '识别空闲'; const b = $('#cancelRecog'); if (b) b.remove(); toast('原型演示：识别已取消'); return; }
+    if (act === 'organizeAll') { toast('原型演示：将全部未忽略人物按分类名整理，已导出且文件夹存在的跳过'); return; }
+    if (act === 'ignore') { toast('原型演示：将忽略过滤阈值下的低人脸数候选'); return; }
+    if (act === 'preview-item') { toast('原型演示：预览该媒体'); return; }
+    if (act === 'export-item') { toast('原型演示：导出该文件'); return; }
+    toast(`原型演示：${actBtn.textContent.trim()}`);
+    return;
+  }
+  const card = e.target.closest('.card'); if (card && state.view === 'media' && !e.target.closest('.check')) { toast('原型演示：单击预览'); return; }
+});
+
+document.addEventListener('change', e => {
+  if (e.target.matches('.check')) {
+    const card = e.target.closest('.card');
+    const name = card.querySelector('.name').textContent;
+    if (e.target.checked) { state.selected.add(name); card.classList.add('selected'); }
+    else { state.selected.delete(name); card.classList.remove('selected'); }
+    renderContext();
+    return;
+  }
+  if (e.target.id === 'sortSel') { state.sort = e.target.value; toast('原型演示：按' + e.target.selectedOptions[0].textContent + '排序'); renderContent(); return; }
+  if (e.target.id === 'filterSel') { state.filter = Number(e.target.value); renderContent(); return; }
+});
+
+render();
+</script>
+</body>
+</html>

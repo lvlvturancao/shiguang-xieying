@@ -1,0 +1,237 @@
+import { existsSync } from 'node:fs';
+import fs from 'node:fs';
+import { spawn, execFileSync } from 'node:child_process';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const prototypeRoot = path.dirname(fileURLToPath(import.meta.url));
+const projectRoot = path.resolve(prototypeRoot, '..');
+const dependencyRoot = path.join(projectRoot, 'work', 'python-deps');
+const modelsRoot = path.join(projectRoot, 'models');
+const cacheFile = path.join(projectRoot, 'work', 'recognition-cache.json');
+const bundledPython = path.join(process.env.USERPROFILE || '', '.cache', 'codex-runtimes', 'codex-primary-runtime', 'dependencies', 'python', 'python.exe');
+const systemPython = path.join(process.env.LOCALAPPDATA || '', 'Programs', 'Python', 'Python312', 'python.exe');
+const qualityFilter = {
+  minFaceSidePx: Number(process.env.FACE_MIN_SIDE_PX || 48),
+  minFaceSideRatio: Number(process.env.FACE_MIN_SIDE_RATIO || 0.025),
+  minSharpness: Number(process.env.FACE_MIN_SHARPNESS || 12),
+};
+// 常驻识别 worker 数量：受 CPU 核数约束，但 RAW/视频解码与推理都吃 CPU，封顶 4 路。
+const WORKER_COUNT = Math.min(4, Math.max(1, os.cpus().length || 4));
+const CACHE_MAX_BYTES = 60 * 1024 * 1024;
+const CACHE_MAX_ENTRIES = 20000;
+// 视频抽样帧数：12 帧在长视频上步长过大，容易错过正脸；16 帧覆盖率更好且成本可控。
+const VIDEO_FRAMES = 16;
+// 检测口径版本号：Python 端视频置信度调整后递增，让旧缓存失效。
+const pipelineVersion = 'video-conf-0.7-16f';
+
+function pythonEnvironment() {
+  const current = process.env.PYTHONPATH ? `${dependencyRoot}${path.delimiter}${process.env.PYTHONPATH}` : dependencyRoot;
+  return { ...process.env, PYTHONPATH: current, FACE_MODELS_DIR: modelsRoot };
+}
+
+function resolvePython() {
+  const candidates = [process.env.PYTHON, bundledPython, systemPython];
+  for (const candidate of candidates) {
+    if (candidate && path.isAbsolute(candidate) && existsSync(candidate)) return candidate;
+  }
+  // 打包后运行的进程可能拿不到用户级环境变量（甚至 USERPROFILE 指向别处），
+  // 因此再扫一遍常见安装目录与 PATH/py 启动器，避免直接落到裸 'python' 上抛 ENOENT。
+  const roots = [process.env.LOCALAPPDATA, process.env.ProgramFiles, process.env['ProgramFiles(x86)'], 'C:\\']
+    .filter(Boolean)
+    .flatMap((base) => {
+      const found = [];
+      const scans = [
+        path.join(base, 'Programs', 'Python'),
+        path.join(base, 'Python'),
+        base,
+      ];
+      for (const dir of scans) {
+        try {
+          for (const name of fs.readdirSync(dir)) {
+            if (!/^Python3/i.test(name)) continue;
+            const exe = path.join(dir, name, 'python.exe');
+            if (existsSync(exe)) found.push(exe);
+          }
+        } catch { /* 目录不存在，跳过 */ }
+      }
+      return found;
+    })
+    .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+  if (roots.length) return roots[0];
+  for (const command of ['where.exe', 'py']) {
+    try {
+      const args = command === 'py' ? ['-0p'] : ['python.exe'];
+      const out = execFileSync(command, args, { encoding: 'utf8', windowsHide: true, timeout: 4000 });
+      const hit = String(out).split(/\r?\n/).map((line) => line.trim()).find((line) => /python\.exe$/i.test(line));
+      if (hit && existsSync(hit)) return hit;
+    } catch { /* 该探测方式不可用 */ }
+  }
+  // 仅在没有可用绝对路径时才回退到 PATH，状态接口仍会明确暴露这个回退值。
+  return process.env.PYTHON || 'python';
+}
+
+export class LocalInferenceProvider {
+  constructor() {
+    this.name = 'opencv5-yunet-sface';
+    this.python = resolvePython();
+    this.script = path.join(prototypeRoot, 'face_pipeline.py');
+    this.models = modelsRoot;
+    this.dependencies = dependencyRoot;
+    this.workerCount = WORKER_COUNT;
+    this._workers = [];
+    this._seq = 0;
+    this._cache = new Map();
+    this._cacheDirty = false;
+    this._saveTimer = null;
+    this._loadCache();
+    process.on('exit', () => this._flushCacheSync());
+  }
+
+  status() {
+    const yunet = existsSync(path.join(this.models, 'yunet.onnx'));
+    const sface = existsSync(path.join(this.models, 'sface.onnx'));
+    return {
+      provider: this.name,
+      modelLoaded: yunet && sface,
+      identityClustering: yunet && sface,
+      capabilities: ['face-detection', 'face-embedding', 'cosine-clustering', 'face-quality-filter', 'cr3-raw', 'cr3-preview', 'video-keyframes'],
+      qualityFilter,
+      workerCount: WORKER_COUNT,
+      cache: { entries: this._cache.size, file: cacheFile },
+      models: { yunet, sface },
+      python: this.python,
+      dependencies: this.dependencies,
+      reason: yunet && sface ? 'YuNet + SFace 已加载，使用本地相似度聚类' : '缺少 models/yunet.onnx 或 models/sface.onnx',
+    };
+  }
+
+  // ---- 文件级结果缓存：key 含文件 stat 与质量过滤参数，任何一项变化都视为新任务 ----
+
+  _cacheKey(file, options) {
+    let stat = null;
+    try { stat = fs.statSync(file); } catch { return null; }
+    // 图片保持原有键格式不变（历史缓存可继续用于人物代表向量）；
+    // 视频键带检测口径版本号，口径调整后旧视频结果自然失效。
+    const isVideo = /\.(mp4|mov|mkv|avi|webm|m4v)$/i.test(file);
+    if (isVideo) return JSON.stringify(['video', pipelineVersion, file, stat.size, stat.mtimeMs, options.maxVideoFrames || VIDEO_FRAMES, qualityFilter]);
+    // 图片不涉及抽帧，键里的帧数位固定为历史值 12，保证已有缓存继续可读。
+    return JSON.stringify([file, stat.size, stat.mtimeMs, 12, qualityFilter]);
+  }
+
+  _loadCache() {
+    try {
+      const raw = fs.readFileSync(cacheFile, 'utf8');
+      const parsed = JSON.parse(raw);
+      if (parsed && Array.isArray(parsed.entries)) {
+        for (const [key, value] of parsed.entries) this._cache.set(key, value);
+      }
+    } catch {
+      // 无缓存文件或损坏时忽略，从零开始。
+    }
+  }
+
+  _trimCache() {
+    if (this._cache.size <= CACHE_MAX_ENTRIES) return;
+    const entries = [...this._cache.entries()];
+    this._cache = new Map(entries.slice(-CACHE_MAX_ENTRIES));
+  }
+
+  _scheduleCacheSave() {
+    this._cacheDirty = true;
+    if (this._saveTimer) return;
+    this._saveTimer = setTimeout(() => {
+      this._saveTimer = null;
+      if (!this._cacheDirty) return;
+      this._cacheDirty = false;
+      this._trimCache();
+      const payload = JSON.stringify({ entries: [...this._cache.entries()] });
+      if (payload.length > CACHE_MAX_BYTES) {
+        this._cache = new Map([...this._cache.entries()].slice(-CACHE_MAX_ENTRIES));
+        const trimmed = JSON.stringify({ entries: [...this._cache.entries()] });
+        try { fs.writeFileSync(cacheFile, trimmed, 'utf8'); } catch { /* 磁盘失败不致命 */ }
+        return;
+      }
+      try { fs.writeFileSync(cacheFile, payload, 'utf8'); } catch { /* 磁盘失败不致命 */ }
+    }, 800);
+  }
+
+  _flushCacheSync() {
+    if (!this._cacheDirty || this._cache.size === 0) return;
+    try {
+      this._trimCache();
+      fs.writeFileSync(cacheFile, JSON.stringify({ entries: [...this._cache.entries()] }), 'utf8');
+    } catch { /* 退出时写盘失败可忽略 */ }
+  }
+
+  // ---- 常驻 Python worker 池：每 worker 加载一次模型，通过 stdin/stdout JSON 行收发任务 ----
+
+  _startWorkers() {
+    if (this._workers.length) return;
+    for (let i = 0; i < WORKER_COUNT; i++) {
+      const proc = spawn(this.python, [this.script, '--worker'], { windowsHide: true, env: pythonEnvironment() });
+      const worker = { id: i, proc, pending: new Map(), buf: '' };
+      worker.proc.stdout.on('data', (chunk) => {
+        worker.buf += chunk.toString('utf8');
+        let idx;
+        while ((idx = worker.buf.indexOf('\n')) >= 0) {
+          const line = worker.buf.slice(0, idx);
+          worker.buf = worker.buf.slice(idx + 1);
+          if (!line.trim()) continue;
+          let msg;
+          try { msg = JSON.parse(line); } catch { continue; }
+          const entry = worker.pending.get(msg.id);
+          if (!entry) continue;
+          worker.pending.delete(msg.id);
+          if (entry.key && msg.result && msg.result.state === 'ok') {
+            this._cache.set(entry.key, msg.result);
+            this._scheduleCacheSave();
+          }
+          entry.resolve(msg.result);
+        }
+      });
+      worker.proc.stderr.on('data', () => { /* worker 诊断输出保留到默认 stderr，不阻塞 */ });
+      worker.proc.on('close', () => {
+        const failed = [...worker.pending.entries()];
+        worker.pending.clear();
+        for (const [, entry] of failed) entry.resolve({ state: 'error', faces: [], error: '识别 worker 意外退出' });
+        const index = this._workers.indexOf(worker);
+        if (index >= 0) this._workers.splice(index, 1);
+      });
+      this._workers.push(worker);
+    }
+  }
+
+  _pickWorker() {
+    let best = this._workers[0];
+    for (const worker of this._workers) {
+      if (worker.pending.size < best.pending.size) best = worker;
+    }
+    return best;
+  }
+
+  // 只读缓存：用于复用历史识别得到的人脸向量，不触发重新推理。
+  cachedAsset(file, options = {}) {
+    const key = this._cacheKey(file, options);
+    if (!key) return null;
+    return this._cache.get(key) || null;
+  }
+
+  analyzeAsset(file, options = {}) {
+    const key = this._cacheKey(file, options);
+    if (key) {
+      const cached = this._cache.get(key);
+      if (cached) return Promise.resolve(cached);
+    }
+    this._startWorkers();
+    const worker = this._pickWorker();
+    const id = ++this._seq;
+    return new Promise((resolve) => {
+      worker.pending.set(id, { resolve, key });
+      worker.proc.stdin.write(JSON.stringify({ id, path: file, maxVideoFrames: options.maxVideoFrames || VIDEO_FRAMES }) + '\n');
+    });
+  }
+}
+
+export { projectRoot, prototypeRoot, dependencyRoot, modelsRoot, pythonEnvironment };

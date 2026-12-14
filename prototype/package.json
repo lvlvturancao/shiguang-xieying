@@ -1,0 +1,11 @@
+{
+  "name": "shiguang-xieying",
+  "version": "1.2.0",
+  "private": true,
+  "type": "module",
+  "description": "拾光撷影 · 本地媒体归类工作台",
+  "scripts": {
+    "start": "node server.mjs",
+    "verify": "node ../work/_t/verify-all.mjs"
+  }
+}

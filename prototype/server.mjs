@@ -1,0 +1,3287 @@
+import http from 'node:http';
+import fs from 'node:fs/promises';
+import fsSync from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { Transform } from 'node:stream';
+import { gzipSync } from 'node:zlib';
+import { pipeline } from 'node:stream/promises';
+import { fileURLToPath } from 'node:url';
+import { spawn, execFile, execFileSync } from 'node:child_process';
+import { LocalInferenceProvider, pythonEnvironment, prototypeRoot } from './inference-provider.mjs';
+import { clusterFaces } from './face-cluster.mjs';
+import { pruneCacheDir } from './cache-prune.mjs';
+
+const root = path.dirname(fileURLToPath(import.meta.url));
+const dataFile = path.join(root, 'data', 'index.json');
+const uiSettingsFile = path.join(root, 'data', 'ui-settings.json');
+const uiSettingKeys = ['detailTab', 'sortPerson', 'faceFilter', 'showIgnored', 'sortFolder', 'dirFolder', 'mediaType', 'transferScope', 'transferScopeTouched', 'transferMode', 'transferKeepName', 'transferTarget', 'browseView', 'browseSort', 'browseDir', 'detailView', 'detailSort', 'detailDir', 'detailFSort', 'detailFDir', 'browseDensity', 'detailDensity', 'peopleView', 'peopleType', 'peopleDensity', 'toolsOpen', 'browseSearchScope', 'listColWidths', 'layoutLeft', 'layoutRight', 'collapseLeft', 'collapseRight', 'theme', 'smartView', 'smartDensity', 'smartSort', 'smartDir'];
+const port = Number(process.env.PORT || 4173);
+const inference = new LocalInferenceProvider();
+const jobs = new Map();
+// 目录列举缓存：同一目录在 15 秒内重复展开/刷新直接命中，避免反复走 SMB 往返；任何写操作后清空。
+const folderListCache = new Map();
+const FOLDER_LIST_TTL_MS = 15000;
+const imageExt = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif', '.heic', '.heif', '.avif', '.tif', '.tiff', '.bmp', '.cr2', '.cr3', '.nef', '.arw', '.dng', '.raf', '.rw2', '.orf', '.pef', '.srw']);
+const rawExt = new Set(['.cr2', '.cr3', '.nef', '.arw', '.dng', '.raf', '.rw2', '.orf', '.pef', '.srw']);
+const videoExt = new Set(['.mp4', '.mov', '.mkv', '.avi', '.webm', '.m4v', '.wmv', '.m2ts', '.mts', '.ts', '.mpg', '.mpeg', '.flv', '.3gp', '.vob', '.rmvb', '.rm']);
+const previewTypes = { '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp', '.gif': 'image/gif', '.bmp': 'image/bmp', '.heic': 'image/heic', '.avif': 'image/avif', '.tif': 'image/tiff', '.tiff': 'image/tiff', '.mp4': 'video/mp4', '.mov': 'video/quicktime', '.webm': 'video/webm', '.m4v': 'video/mp4', '.wmv': 'video/x-ms-wmv' };
+
+let dbCache = null;
+let lastAssetCount = -1;
+let lastSourceKey = '';
+async function loadDb() {
+  if (dbCache) return dbCache;
+  try {
+    const db = JSON.parse(await fs.readFile(dataFile, 'utf8'));
+    dbCache = { sources: [], assets: [], folders: [], people: [], ignoredPeople: [], organizationFolders: [], organizationMoves: [], settings: { includeFolderOnMatch: false }, ...db, ignoredPeople: Array.isArray(db.ignoredPeople) ? db.ignoredPeople : [], organizationFolders: Array.isArray(db.organizationFolders) ? db.organizationFolders : [], organizationMoves: Array.isArray(db.organizationMoves) ? db.organizationMoves : [], settings: { includeFolderOnMatch: false, ...(db.settings || {}) } };
+    return dbCache;
+  } catch {
+    try {
+      const backup = JSON.parse(await fs.readFile(`${dataFile}.bak`, 'utf8'));
+      if (Array.isArray(backup.assets) && backup.assets.length) {
+        console.error('索引文件无法解析，已回退到上次保存的备份');
+        dbCache = { sources: [], assets: [], folders: [], people: [], ignoredPeople: [], organizationFolders: [], organizationMoves: [], settings: { includeFolderOnMatch: false }, ...backup, ignoredPeople: Array.isArray(backup.ignoredPeople) ? backup.ignoredPeople : [], organizationFolders: Array.isArray(backup.organizationFolders) ? backup.organizationFolders : [], organizationMoves: Array.isArray(backup.organizationMoves) ? backup.organizationMoves : [], settings: { includeFolderOnMatch: false, ...(backup.settings || {}) } };
+        return dbCache;
+      }
+    } catch { /* 没有可用备份 */ }
+    dbCache = { sources: [], assets: [], folders: [], people: [], ignoredPeople: [], organizationFolders: [], organizationMoves: [], settings: { includeFolderOnMatch: false } };
+    return dbCache;
+  }
+}
+// 写盘串行化：并发操作共用同一个临时文件，必须排队，避免两次写入交叉覆盖。
+let writeQueue = Promise.resolve();
+let lastBackupAt = 0;
+let writesSinceBackup = 0;
+const BACKUP_INTERVAL_MS = 10 * 60 * 1000;
+const BACKUP_EVERY_WRITES = 40;
+// 写盘节流：识别一张图就整份重写十几 MB 索引，5000 张素材等于写几十 GB。
+// 这里把 400ms 内的多次保存合并成一次，返回值仍在真正落盘后 resolve，调用方的语义不变。
+const SAVE_THROTTLE_MS = 400;
+let pendingDbSave = null;
+function saveDb(db) {
+  return new Promise((resolve, reject) => {
+    if (!pendingDbSave) {
+      const state = { db, waiters: [], timer: null };
+      state.timer = setTimeout(() => { flushDbSave(state).catch(() => {}); }, SAVE_THROTTLE_MS);
+      if (state.timer.unref) state.timer.unref();
+      pendingDbSave = state;
+    }
+    pendingDbSave.db = db;
+    pendingDbSave.waiters.push({ resolve, reject });
+  });
+}
+async function flushDbSave(state) {
+  if (pendingDbSave === state) pendingDbSave = null;
+  if (state.timer) clearTimeout(state.timer);
+  try {
+    writeQueue = writeQueue.then(() => saveDbNow(state.db), () => saveDbNow(state.db));
+    await writeQueue;
+    for (const waiter of state.waiters) waiter.resolve();
+  } catch (error) {
+    for (const waiter of state.waiters) waiter.reject(error);
+  }
+}
+// 进程退出前把还没落盘的索引同步写掉，避免最后 400ms 的操作丢失。
+process.on('beforeExit', () => {
+  if (!pendingDbSave) return;
+  const state = pendingDbSave;
+  pendingDbSave = null;
+  try { fsSync.writeFileSync(dataFile, JSON.stringify(state.db), 'utf8'); } catch { /* 退出阶段尽力而为 */ }
+  for (const waiter of state.waiters) waiter.resolve();
+});
+async function saveDbNow(db) {
+  await fs.mkdir(path.dirname(dataFile), { recursive: true });
+  const tmpFile = `${dataFile}.tmp`;
+  const now = Date.now();
+  // 备份改为节流：首次保存、每 40 次写入或距上次超过 10 分钟才复制一份，避免每次操作都多写 17MB。
+  if (writesSinceBackup === 0 || writesSinceBackup >= BACKUP_EVERY_WRITES || now - lastBackupAt > BACKUP_INTERVAL_MS) {
+    try { await fs.copyFile(dataFile, `${dataFile}.bak`); } catch { /* 首次保存时没有旧索引 */ }
+    lastBackupAt = now; writesSinceBackup = 0;
+  }
+  writesSinceBackup += 1;
+  // 先写临时文件再原子替换，避免写盘中断后索引变成半截 JSON 导致下次启动读到空库；不缩进，体积小约三成。
+  await fs.writeFile(tmpFile, JSON.stringify(db), 'utf8');
+  await fs.rename(tmpFile, dataFile);
+  dbCache = db; dbRevision += 1;
+  // 索引变了，目录列举缓存必须整批作废，避免树里继续显示已删除或已改名的目录。
+  folderListCache.clear();
+  // 素材数量变了（删除、新增、重新扫描）就安排一次分类结果对齐；移动走的路径由读取接口和定时兜底覆盖。
+  if (db.assets.length !== lastAssetCount) { lastAssetCount = db.assets.length; scheduleCategoriesPrune(); }
+  // 记下这是应用自己写的，监听器在静默期内不重复触发自动扫描。
+  localWriteAt = Date.now();
+  // 文件源增删后重新绑定监听（这里只比较轻量的 id+路径字符串）。
+  const sourceKey = (db.sources || []).map((source) => `${source.id}:${source.path}:${source.kind || ''}`).join('|');
+  if (sourceKey !== lastSourceKey) { lastSourceKey = sourceKey; watchSourceRoots(db); }
+}
+
+let dbRevision = 0;
+let indexCache = { rev: -1, json: null, gzip: null };
+// 人物分组的 hits/centroid 只有后端合并与相似度计算需要，单个分组最大近 1.3MB；
+// 前端只用展示字段，所以接口统一输出投影，避免每次把 12MB 索引推给页面。
+function slimPersonRecord(person) {
+  if (!person || typeof person !== 'object') return person;
+  const { hits, centroid, ...rest } = person;
+  return rest;
+}
+function publicDb(db) {
+  const { people, ignoredPeople, ...rest } = db || {};
+  return { ...rest, people: (people || []).map(slimPersonRecord), ignoredPeople: (ignoredPeople || []).map(slimPersonRecord) };
+}
+function indexPayloads(db) {
+  if (indexCache.rev !== dbRevision) {
+    const json = Buffer.from(JSON.stringify(publicDb(db)), 'utf8');
+    indexCache = { rev: dbRevision, json, gzip: null };
+  }
+  if (!indexCache.gzip) indexCache.gzip = gzipSync(indexCache.json);
+  return indexCache;
+}
+function id(value) { return crypto.createHash('sha1').update(String(value)).digest('hex').slice(0, 16); }
+function typeOf(file) { const ext = path.extname(file).toLowerCase(); return imageExt.has(ext) ? 'image' : videoExt.has(ext) ? 'video' : null; }
+function isWithin(candidate, parent) { const c = path.resolve(candidate).toLowerCase(); const p = path.resolve(parent).toLowerCase(); return c === p || c.startsWith(`${p}${path.sep}`); }
+async function walk(dir, base, out, excludedPaths = []) {
+  // 目录串行遍历、文件元数据并发读取：网络映射盘上逐个 stat 会有明显往返延迟，
+  // 串行时 5000 个文件要一分多钟，并发后通常降到十几秒。
+  const files = [];
+  async function collect(current) {
+    let entries;
+    try { entries = await fs.readdir(current, { withFileTypes: true }); } catch { return; }
+    const children = [];
+    for (const entry of entries) {
+      if (entry.name.startsWith('.') || entry.name === 'node_modules') continue;
+      const full = path.join(current, entry.name);
+      if (excludedPaths.some((excluded) => isWithin(full, excluded))) continue;
+      if (entry.isDirectory()) { children.push(full); continue; }
+      const kind = typeOf(full);
+      if (!kind) { out.unsupported += 1; continue; }
+      files.push({ full, name: entry.name, kind });
+    }
+    for (const child of children) await collect(child);
+  }
+  await collect(dir);
+  if (!files.length) return;
+  const results = new Array(files.length);
+  const concurrency = Math.min(24, files.length);
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < files.length) {
+      const index = cursor;
+      cursor += 1;
+      const item = files[index];
+      try {
+        const stat = await fs.stat(item.full);
+        const relativePath = path.relative(base, item.full);
+        results[index] = { id: id(item.full), path: item.full, relativePath, folder: path.dirname(relativePath) === '.' ? '.' : path.dirname(relativePath), fileName: item.name, type: item.kind, extension: path.extname(item.full).toLowerCase(), size: stat.size, modifiedAt: stat.mtime.toISOString() };
+      } catch { out.errors += 1; }
+    }
+  };
+  await Promise.all(Array.from({ length: concurrency }, worker));
+  for (const asset of results) {
+    if (!asset) continue;
+    out.assets.push(asset);
+    if (asset.type === 'image') out.images += 1; else out.videos += 1;
+    if (rawExt.has(asset.extension)) out.raw += 1;
+  }
+}
+// 扫描一个文件源并写回索引。手动“扫描”和文件监听触发的增量刷新共用这一段，
+// 避免两套实现算出不同的 counts / folders。
+async function scanSourceIntoDb(db, basePath) {
+  const base = path.resolve(basePath);
+  const stat = await fs.stat(base).catch(() => null);
+  if (!stat?.isDirectory()) throw new Error('路径不存在或不是文件夹');
+  const existing = (db.sources || []).find((item) => path.resolve(item.path).toLowerCase() === base.toLowerCase());
+  const sourceId = existing?.id || id(base);
+  const found = { assets: [], images: 0, videos: 0, raw: 0, unsupported: 0, errors: 0 };
+  await walk(base, base, found, existing?.excludedPaths || []);
+  const source = {
+    ...(existing || {}),
+    id: sourceId,
+    path: base,
+    label: existing?.label || path.basename(base),
+    scannedAt: new Date().toISOString(),
+    counts: { images: found.images, videos: found.videos, raw: found.raw, unsupported: found.unsupported, errors: found.errors },
+  };
+  db.sources = [...(db.sources || []).filter((item) => item.id !== sourceId), source];
+  db.assets = [...(db.assets || []).filter((asset) => asset.sourceId !== sourceId), ...found.assets.map((asset) => ({ ...asset, sourceId }))];
+  db.folders = [...new Map(db.assets.map((asset) => {
+    const key = `${asset.sourceId}|${asset.folder}`;
+    const sourceLabel = db.sources.find((item) => item.id === asset.sourceId)?.label || asset.sourceId;
+    const relativePath = asset.folder || '.';
+    return [key, { id: id(key), sourceId: asset.sourceId, relativePath, displayName: relativePath === '.' ? sourceLabel : path.basename(relativePath) }];
+  })).values()];
+  return source;
+}
+
+// ---------- 文件源变更监听 ----------
+// 外部往文件源里拷进或删掉文件后，索引不会自己更新，用户只能手动点扫描。
+// 这里监听各文件源根目录，变化 5 秒后后台重扫该源；监听不可用（例如个别网络盘）就静默降级，
+// 手动扫描照旧。应用自身刚写过文件时先让路，避免自己的整理操作又触发一次全量遍历。
+const sourceWatchers = new Map();
+const rescanTimers = new Map();
+// 等待自动刷新的源 → 变化的顶层子目录集合；含空字符串表示“根目录有变化，需要整源重扫”。
+const pendingRescans = new Map();
+const rescanRunning = new Set();
+let localWriteAt = 0;
+const WATCH_QUIET_MS = 15000;
+
+function sourceAssetsSignature(assets) {
+  let hash = 0;
+  for (const asset of assets) {
+    for (let index = 0; index < asset.path.length; index += 1) hash = (hash * 31 + asset.path.charCodeAt(index)) | 0;
+    hash = (hash * 31 + (asset.size || 0)) | 0;
+  }
+  return `${assets.length}:${hash}`;
+}
+
+function watchSourceRoots(db) {
+  const eligible = new Map();
+  for (const source of db.sources || []) {
+    if (source.kind && source.kind !== 'folder') continue;
+    if (!source.path) continue;
+    eligible.set(source.id, source.path);
+  }
+  for (const [sourceId, watcher] of [...sourceWatchers]) {
+    if (eligible.has(sourceId)) continue;
+    try { watcher.close(); } catch { /* 已关闭 */ }
+    sourceWatchers.delete(sourceId);
+    pendingRescans.delete(sourceId);
+  }
+  for (const [sourceId, sourcePath] of eligible) {
+    if (sourceWatchers.has(sourceId)) continue;
+    try {
+      const watcher = fsSync.watch(sourcePath, { recursive: true, persistent: false }, (_event, fileName) => {
+        const relative = fileName ? String(fileName) : '';
+        // 隐藏文件、Office 临时文件这类噪声不触发重扫。
+        if (relative && /(^|[\\/])(\.|~\$)/.test(relative)) return;
+        // 只记顶层子目录，后面就能只重扫那一块；根目录直接变化才退化为整源重扫。
+        const segments = relative.split(/[\\/]/).filter(Boolean);
+        const topDir = segments.length >= 2 ? segments[0] : '';
+        scheduleSourceRescan(sourceId, sourcePath, topDir);
+      });
+      watcher.on('error', () => {
+        try { watcher.close(); } catch { /* 已关闭 */ }
+        sourceWatchers.delete(sourceId);
+      });
+      sourceWatchers.set(sourceId, watcher);
+    } catch (error) {
+      apiLog(`  watch: 无法监听 ${sourceId}（${error.message}），该源仍需手动扫描\n`);
+    }
+  }
+}
+
+function scheduleSourceRescan(sourceId, sourcePath, topDir = '') {
+  let pending = pendingRescans.get(sourceId);
+  if (!pending) { pending = { dirs: new Set(), path: sourcePath }; pendingRescans.set(sourceId, pending); }
+  if (topDir) pending.dirs.add(topDir); else pending.dirs.clear(); // 根目录变化 → 整源
+  const running = rescanTimers.get(sourceId);
+  if (running) clearTimeout(running);
+  const timer = setTimeout(() => {
+    rescanTimers.delete(sourceId);
+    const entry = pendingRescans.get(sourceId);
+    pendingRescans.delete(sourceId);
+    runSourceRescan(sourceId, sourcePath, entry ? [...entry.dirs] : []).catch(() => {});
+  }, 5000);
+  if (timer.unref) timer.unref();
+  rescanTimers.set(sourceId, timer);
+}
+
+// 只重扫变化的顶层子目录：NAS 上一个源全量遍历要 27 秒，按子目录重扫通常两三秒就能完成。
+function scanSubdirIntoDb(db, sourcePath, sourceId, relDir) {
+  const absolute = path.join(sourcePath, relDir);
+  const prefix = path.join(...relDir.split(/[\\/]/));
+  db.assets = (db.assets || []).filter((asset) => !(asset.sourceId === sourceId && (asset.folder === prefix || asset.folder.startsWith(`${prefix}${path.sep}`))));
+  const folderStat = fsSync.statSync(absolute, { throwIfNoEntry: false });
+  if (!folderStat || !folderStat.isDirectory()) return; // 目录已被删掉，保持移除结果即可
+  const found = { assets: [], images: 0, videos: 0, raw: 0, unsupported: 0, errors: 0 };
+  return walk(absolute, sourcePath, found, []).then(() => {
+    db.assets.push(...found.assets.map((asset) => ({ ...asset, sourceId })));
+    const source = (db.sources || []).find((item) => item.id === sourceId);
+    if (source) {
+      const images = (db.assets || []).filter((asset) => asset.sourceId === sourceId && asset.type === 'image').length;
+      const videos = (db.assets || []).filter((asset) => asset.sourceId === sourceId && asset.type === 'video').length;
+      const raw = (db.assets || []).filter((asset) => asset.sourceId === sourceId && rawExt.has(asset.extension)).length;
+      source.counts = { ...(source.counts || {}), images, videos, raw };
+      source.scannedAt = new Date().toISOString();
+    }
+    rebuildFolders(db);
+  });
+}
+
+async function runSourceRescan(sourceId, sourcePath, changedDirs = []) {
+  // 应用自己刚写过盘时先让路，避免整理操作反手触发一次全量遍历；
+  // 但按子目录的增量重扫很便宜（两三秒），而且签名没变就不会落盘，所以不受静默期限制。
+  if (!changedDirs.length && Date.now() - localWriteAt < WATCH_QUIET_MS) { scheduleSourceRescan(sourceId, sourcePath, ''); return; }
+  if (rescanRunning.has(sourceId)) { scheduleSourceRescan(sourceId, sourcePath, ''); return; }
+  rescanRunning.add(sourceId);
+  try {
+    const fresh = await loadDb();
+    // 源可能在此期间被用户移除，此时不能再扫，否则会把已删除的文件源重新写回索引。
+    if (!(fresh.sources || []).some((source) => source.id === sourceId)) return;
+    const previous = (fresh.assets || []).filter((asset) => asset.sourceId === sourceId);
+    const beforeSignature = sourceAssetsSignature(previous);
+    const beforePaths = new Set(previous.map((asset) => asset.path));
+    let label;
+    if (changedDirs.length) {
+      for (const dir of changedDirs) await scanSubdirIntoDb(fresh, sourcePath, sourceId, dir);
+      label = changedDirs.join('、');
+    } else {
+      const source = await scanSourceIntoDb(fresh, sourcePath);
+      label = source.label || sourceId;
+    }
+    const current = (fresh.assets || []).filter((asset) => asset.sourceId === sourceId);
+    if (sourceAssetsSignature(current) === beforeSignature) return;
+    await saveDb(fresh);
+    apiLog(`  watch: ${label} 自动刷新 ${previous.length} → ${current.length}\n`);
+    // 新增的图片顺手补一次智能分类；人脸识别成本高，改为在人物视图手动触发。
+    scheduleIncrementalClassify(sourceId, current.filter((asset) => !beforePaths.has(asset.path)));
+  } catch (error) {
+    apiLog(`  watch: 自动刷新失败 ${error.message}\n`);
+  } finally {
+    rescanRunning.delete(sourceId);
+  }
+}
+function json(res, status, value) {
+  const raw = Buffer.from(JSON.stringify(value), 'utf8');
+  // 索引与目录数据随时会被文件操作改写，禁止浏览器缓存，否则界面会读到过期结果。
+  const headers = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store, max-age=0' };
+  if (raw.length > 4096 && res.acceptGzip) {
+    const body = gzipSync(raw);
+    res.writeHead(status, { ...headers, 'content-encoding': 'gzip', 'content-length': body.length });
+    return res.end(body);
+  }
+  res.writeHead(status, { ...headers, 'content-length': raw.length });
+  return res.end(raw);
+}
+async function body(req) { let value = ''; for await (const chunk of req) value += chunk; return value ? JSON.parse(value) : {}; }
+// 请求日志改为内存缓冲批量落盘：原来每个请求一次 appendFile，等于给每次交互加一次磁盘 IO。
+// 日志按 5MB 轮转保留一份，长期使用不会无限增长。
+const apiLogFile = path.join(root, '..', 'work', 'api-log.jsonl');
+const API_LOG_MAX_BYTES = 5 * 1024 * 1024;
+let apiLogBuffer = [];
+let apiLogTimer = null;
+let apiLogFlushCount = 0;
+function rotateApiLogIfNeeded() {
+  if (apiLogFlushCount % 100 !== 0) return;
+  fs.stat(apiLogFile).then((info) => {
+    if (info.size < API_LOG_MAX_BYTES) return;
+    return fs.rename(apiLogFile, `${apiLogFile}.1`).catch(() => {});
+  }).catch(() => {});
+}
+function flushApiLog() {
+  if (apiLogTimer) { clearTimeout(apiLogTimer); apiLogTimer = null; }
+  if (!apiLogBuffer.length) return;
+  const chunk = apiLogBuffer.join('');
+  apiLogBuffer = [];
+  apiLogFlushCount += 1;
+  rotateApiLogIfNeeded();
+  fs.appendFile(apiLogFile, chunk).catch(() => {});
+}
+function apiLog(line) {
+  apiLogBuffer.push(String(line));
+  if (apiLogBuffer.length >= 200) { flushApiLog(); return; }
+  if (!apiLogTimer) apiLogTimer = setTimeout(flushApiLog, 500);
+}
+process.on('exit', flushApiLog);
+
+function pickFolder(description, initialPath) {
+  // 返回 { path, code }：code 0=已选择 1=取消 2=选择器异常 null=超时，前端据此给出不同提示。
+  return new Promise((resolve) => {
+    const outFile = path.join(root, 'data', 'picker-result', `${crypto.randomUUID()}.txt`);
+    fs.mkdir(path.dirname(outFile), { recursive: true }).catch(() => {});
+    const args = [outFile, description];
+    if (initialPath && typeof initialPath === 'string' && initialPath.trim()) args.push(initialPath.trim());
+    const child = spawn(path.join(root, 'bin', 'FolderPicker.exe'), args, { windowsHide: true, stdio: 'ignore' });
+    const logLine = (m) => apiLog(`  ${m}\n`);
+    child.on('spawn', () => logLine(`pickFolder spawned pid=${child.pid}`));
+    child.on('error', (e) => { logLine(`pickFolder spawn ERROR: ${e.code} ${e.message}`); done({ path: null, code: 'spawn-error' }); });
+    const timer = setTimeout(() => { child.kill(); done({ path: null, code: 'timeout' }); }, 10 * 60 * 1000);
+    const done = (value) => { clearTimeout(timer); resolve(value); };
+    child.on('close', async (code, signal) => {
+      logLine(`pickFolder close code=${code} signal=${signal}`);
+      let selected = null;
+      try { selected = (await fs.readFile(outFile, 'utf8')).trim() || null; } catch { selected = null; }
+      fs.unlink(outFile).catch(() => {});
+      done({ path: selected, code });
+    });
+  });
+}
+function cosine(a, b) { let dot = 0; let na = 0; let nb = 0; for (let i = 0; i < a.length; i += 1) { dot += a[i] * b[i]; na += a[i] * a[i]; nb += b[i] * b[i]; } return dot / (Math.sqrt(na * nb) || 1); }
+function assetFor(db, file) {
+  if (!file || typeof file !== 'string') return null;
+  const candidate = path.resolve(file);
+  return (db.assets || []).find((asset) => path.resolve(asset.path) === candidate) || null;
+}
+function selectedSourceId(db, requested) {
+  if (requested) {
+    // 指定的文件源若已被移除，不能回退到别的文件源，否则会在错误的文件源上执行操作。
+    return db.sources.some((source) => source.id === requested) ? requested : null;
+  }
+  return db.sources.at(-1)?.id || null;
+}
+function cachePath(kind, key) { return path.join(root, 'data', kind, `${id(key)}.jpg`); }
+
+function rebuildFolders(db) {
+  // 文件操作后重新按当前索引生成目录列表，避免目录卡片残留已删除或旧路径。
+  db.folders = [...new Map((db.assets || []).map((asset) => {
+    const key = `${asset.sourceId}|${asset.folder || '.'}`;
+    const sourceLabel = db.sources.find((item) => item.id === asset.sourceId)?.label || asset.sourceId;
+    const relativePath = asset.folder || '.';
+    return [key, { id: id(key), sourceId: asset.sourceId, relativePath, displayName: relativePath === '.' ? sourceLabel : path.basename(relativePath) }];
+  })).values()];
+  return db.folders;
+}
+
+function updatePersonAssetReferences(db, oldAssetId, newAsset, oldPath) {
+  const nextPeople = [];
+  for (const person of db.people || []) {
+    const oldHits = Array.isArray(person.hits) ? person.hits : [];
+    const hits = oldHits.map((hit) => {
+      if (hit.assetId !== oldAssetId) return hit;
+      return { ...hit, assetId: newAsset.id, path: newAsset.path, folder: newAsset.folder, sourceId: newAsset.sourceId };
+    });
+    const assetIds = [...new Set((person.assetIds || []).map((assetId) => assetId === oldAssetId ? newAsset.id : assetId))];
+    const representativeChanged = person.representativeAssetId === oldAssetId || person.representativePath === oldPath;
+    nextPeople.push({
+      ...person,
+      assetIds,
+      hits,
+      sourceIds: [...new Set([...(person.sourceIds || []), newAsset.sourceId])],
+      representativeAssetId: representativeChanged ? newAsset.id : person.representativeAssetId,
+      representativePath: representativeChanged ? newAsset.path : person.representativePath,
+    });
+  }
+  db.people = nextPeople;
+}
+
+function updateAssetPathReferences(db, oldAsset, updatedAsset) {
+  for (const person of [...(db.people || []), ...(db.ignoredPeople || [])]) {
+    const referenced = (person.assetIds || []).includes(oldAsset.id)
+      || (person.hits || []).some((hit) => hit.assetId === oldAsset.id)
+      || person.representativeAssetId === oldAsset.id
+      || person.representativePath === oldAsset.path;
+    if (!referenced) continue;
+    person.hits = (person.hits || []).map((hit) => hit.assetId === oldAsset.id ? { ...hit, assetId: updatedAsset.id, path: updatedAsset.path, sourceId: updatedAsset.sourceId, folder: updatedAsset.folder } : hit);
+    person.assetIds = [...new Set((person.assetIds || []).map((assetId) => assetId === oldAsset.id ? updatedAsset.id : assetId))];
+    if (person.representativeAssetId === oldAsset.id || person.representativePath === oldAsset.path) {
+      person.representativeAssetId = updatedAsset.id;
+      person.representativePath = updatedAsset.path;
+    }
+    person.sourceIds = [...new Set([...(person.sourceIds || []), updatedAsset.sourceId])];
+  }
+}
+
+function folderBindingId(personId, targetRoot) {
+  return id(`${personId}|${path.resolve(targetRoot).toLowerCase()}`);
+}
+
+function categoryForAsset(db, assetId) {
+  return (db.people || []).filter((person) => (person.assetIds || []).includes(assetId)).map((person) => ({ id: person.id, name: person.name || '待确认人物' }));
+}
+
+function sourceHasActiveJob(sourceId) {
+  return Boolean(activeJobForSource(sourceId));
+}
+
+async function moveFileAcrossVolumes(sourcePath, targetPath) {
+  try {
+    await fs.rename(sourcePath, targetPath);
+    return;
+  } catch (error) {
+    if (error.code !== 'EXDEV') throw error;
+  }
+  const tempPath = `${targetPath}.${crypto.randomUUID()}.moving`;
+  const hash = crypto.createHash('sha256');
+  try {
+    const sourceStat = await fs.stat(sourcePath);
+    const checksum = new Transform({ transform(chunk, encoding, callback) { hash.update(chunk); callback(null, chunk); } });
+    await pipeline(fsSync.createReadStream(sourcePath), checksum, fsSync.createWriteStream(tempPath, { flags: 'wx' }));
+    const copiedStat = await fs.stat(tempPath);
+    if (copiedStat.size !== sourceStat.size) throw new Error('跨磁盘复制后的文件大小不一致');
+    const sourceHash = hash.digest('hex');
+    const targetHash = crypto.createHash('sha256');
+    for await (const chunk of fsSync.createReadStream(tempPath)) targetHash.update(chunk);
+    if (targetHash.digest('hex') !== sourceHash) throw new Error('跨磁盘复制校验失败');
+    await fs.rename(tempPath, targetPath);
+    await fs.unlink(sourcePath);
+  } catch (error) {
+    await fs.unlink(tempPath).catch(() => {});
+    // 原文件还在时，清掉本次复制出的目标，避免留下两份状态不明的文件。
+    if (await fs.access(sourcePath).then(() => true, () => false)) await fs.unlink(targetPath).catch(() => {});
+    throw error;
+  }
+}
+
+function ensureManagedCategorySource(db, binding, person) {
+  let source = db.sources.find((item) => item.id === binding.sourceId) || db.sources.find((item) => path.resolve(item.path).toLowerCase() === path.resolve(binding.folderPath).toLowerCase());
+  if (!source) {
+    source = { id: binding.sourceId, path: binding.folderPath, label: person.name || '人物分类', kind: 'organized-category', categoryId: person.id, createdAt: new Date().toISOString(), scannedAt: null, counts: { images: 0, videos: 0, raw: 0, unsupported: 0, errors: 0 }, excludedPaths: [] };
+    db.sources.push(source);
+  }
+  source.path = binding.folderPath;
+  source.label = person.name || '人物分类';
+  source.kind = 'organized-category';
+  source.categoryId = person.id;
+  binding.sourceId = source.id;
+  return source;
+}
+
+function addSourceExclusions(db, movedFromSourceId, folderPath) {
+  for (const source of db.sources || []) {
+    if (source.kind === 'organized-category') continue;
+    if (!isWithin(folderPath, source.path)) continue;
+    source.excludedPaths = [...new Set([...(source.excludedPaths || []), path.resolve(folderPath)])];
+  }
+}
+
+function adjustSourceCounts(source, asset, direction) {
+  source.counts ||= { images: 0, videos: 0, raw: 0, unsupported: 0, errors: 0 };
+  const typeKey = asset.type === 'video' ? 'videos' : 'images';
+  source.counts[typeKey] = Math.max(0, Number(source.counts[typeKey] || 0) + direction);
+  if (rawExt.has(String(asset.extension || path.extname(asset.path)).toLowerCase())) source.counts.raw = Math.max(0, Number(source.counts.raw || 0) + direction);
+}
+
+function replaceAssetInDb(db, oldAsset, updatedAsset) {
+  db.assets = (db.assets || []).map((asset) => asset.id === oldAsset.id ? updatedAsset : asset);
+  updateAssetPathReferences(db, oldAsset, updatedAsset);
+  rebuildFolders(db);
+  refreshRecognitionRunAfterAssetChange(db, oldAsset.sourceId);
+  refreshRecognitionRunAfterAssetChange(db, updatedAsset.sourceId);
+}
+
+async function inspectOrganizationRequest(db, value) {
+  const assetIds = [...new Set((value.assetIds || []).map(String))];
+  if (!assetIds.length) return { error: '请先选择要整理的媒体', status: 400 };
+  if (assetIds.length > 500) return { error: '单次最多整理 500 个媒体，请分批操作', status: 400 };
+  if (typeof value.targetRoot !== 'string' || !value.targetRoot || !path.isAbsolute(value.targetRoot)) return { error: '请选择有效的目标根目录', status: 400 };
+  const targetRoot = path.resolve(value.targetRoot);
+  const targetStat = await fs.stat(targetRoot).catch(() => null);
+  if (!targetStat?.isDirectory()) return { error: '目标根目录不存在或不是文件夹', status: 400 };
+  const assignments = value.assignments && typeof value.assignments === 'object' ? value.assignments : {};
+  const reusedCategories = new Set((value.reuseExisting || []).map(String));
+  const reservedTargets = new Set();
+  const items = [];
+  for (const assetId of assetIds) {
+    const asset = (db.assets || []).find((item) => item.id === assetId);
+    if (!asset) return { error: `媒体已不在索引中：${assetId}`, status: 404 };
+    const source = (db.sources || []).find((item) => item.id === asset.sourceId);
+    if (!source || !isWithin(asset.path, source.path)) return { error: `媒体文件源状态无效：${asset.fileName}`, status: 403 };
+    if (activeJobForSource(source.id)) return { error: `文件源正在识别人脸，请完成后再整理：${source.label || source.path}`, status: 409 };
+    const categories = categoryForAsset(db, asset.id);
+    if (!categories.length) return { error: `媒体没有可整理的人物分类：${asset.fileName}`, status: 400 };
+    const selectedCategoryId = assignments[asset.id] || (categories.length === 1 ? categories[0].id : null);
+    const selectedCategory = categories.find((item) => item.id === selectedCategoryId);
+    const requiresCategoryChoice = categories.length > 1 && !selectedCategory;
+    const category = selectedCategory || categories[0];
+    const nameError = validateWindowsFileName(category.name);
+    if (nameError) return { error: `人物分类“${category.name}”不能用作文件夹名称：${nameError}`, status: 400 };
+    const folderPath = value.flat ? targetRoot : path.resolve(targetRoot, category.name);
+    const binding = (db.organizationFolders || []).find((item) => item.personId === category.id && path.resolve(item.targetRoot).toLowerCase() === targetRoot.toLowerCase());
+    const folderExists = await fs.stat(folderPath).then((stat) => stat.isDirectory(), () => false);
+    const folderKnown = Boolean(binding && path.resolve(binding.folderPath).toLowerCase() === folderPath.toLowerCase());
+    const requiresFolderReuse = folderExists && !folderKnown && !reusedCategories.has(category.id) && !value.flat;
+    const targetPath = path.join(folderPath, asset.fileName);
+    const targetKey = targetPath.toLowerCase();
+    const duplicateInPlan = reservedTargets.has(targetKey);
+    reservedTargets.add(targetKey);
+    const fileConflict = path.resolve(asset.path).toLowerCase() === targetKey || duplicateInPlan || await fs.access(targetPath).then(() => true, () => false);
+    items.push({ assetId: asset.id, fileName: asset.fileName, type: asset.type, sourceId: source.id, sourcePath: asset.path, sourceLabel: source.label || source.path, categories, selectedCategoryId: requiresCategoryChoice ? null : category.id, requiresCategoryChoice, folderPath, targetPath, folderExists, folderKnown, requiresFolderReuse, fileConflict: Boolean(fileConflict), duplicateInPlan: Boolean(duplicateInPlan) });
+  }
+  return { targetRoot, items };
+}
+
+async function renameManagedCategoryFolders(db, personId, newName) {
+  const bindings = (db.organizationFolders || []).filter((item) => item.personId === personId);
+  if (!bindings.length) return [];
+  const nameError = validateWindowsFileName(newName);
+  if (nameError) throw new Error(`分类名称不能用作文件夹名称：${nameError}`);
+  const plans = bindings.map((binding) => ({ binding, oldPath: path.resolve(binding.folderPath), newPath: path.resolve(binding.targetRoot, newName), source: db.sources.find((item) => item.id === binding.sourceId) }));
+  for (const plan of plans) {
+    if (plan.source && plan.source.kind !== 'organized-category') throw new Error('关联的整理文件夹所属文件源状态无效');
+    if (plan.source && activeJobForSource(plan.source.id)) throw new Error('该人物整理目录正在识别，暂时不能重命名');
+    if (await fs.access(plan.oldPath).then(() => true, () => false) && plan.oldPath.toLowerCase() !== plan.newPath.toLowerCase() && await fs.access(plan.newPath).then(() => true, () => false)) throw new Error(`目标文件夹已存在：${plan.newPath}`);
+  }
+  const renamed = [];
+  try {
+    for (const plan of plans) {
+      if (plan.oldPath === plan.newPath) continue;
+      if (!(await fs.access(plan.oldPath).then(() => true, () => false))) continue;
+      if (plan.oldPath.toLowerCase() === plan.newPath.toLowerCase()) {
+        const tempPath = path.join(path.dirname(plan.oldPath), `.${path.basename(plan.oldPath)}.${crypto.randomUUID()}.renaming`);
+        await fs.rename(plan.oldPath, tempPath);
+        try { await fs.rename(tempPath, plan.newPath); }
+        catch (error) { await fs.rename(tempPath, plan.oldPath).catch(() => {}); throw error; }
+      } else await fs.rename(plan.oldPath, plan.newPath);
+      renamed.push(plan);
+    }
+  } catch (error) {
+    for (const plan of renamed.reverse()) await fs.rename(plan.newPath, plan.oldPath).catch(() => {});
+    throw error;
+  }
+  for (const plan of plans) {
+    const { oldPath, newPath } = plan;
+    plan.binding.folderPath = newPath;
+    plan.binding.name = newName;
+    if (plan.source) { plan.source.path = newPath; plan.source.label = newName; }
+    for (const asset of [...(db.assets || [])]) {
+      if (asset.sourceId !== plan.source.id || !isWithin(asset.path, oldPath)) continue;
+      const suffix = path.relative(oldPath, asset.path);
+      const updated = { ...asset, id: id(path.join(newPath, suffix)), path: path.join(newPath, suffix), relativePath: suffix, folder: path.dirname(suffix) === '.' ? '.' : path.dirname(suffix) };
+      db.assets = db.assets.map((item) => item.id === asset.id ? updated : item);
+      updateAssetPathReferences(db, asset, updated);
+    }
+    for (const operation of db.organizationMoves || []) for (const file of operation.files || []) {
+      if (file.targetPath && isWithin(file.targetPath, oldPath)) file.targetPath = path.join(newPath, path.relative(oldPath, file.targetPath));
+      if (file.oldAsset?.path && isWithin(file.oldAsset.path, oldPath)) file.oldAsset.path = path.join(newPath, path.relative(oldPath, file.oldAsset.path));
+    }
+    for (const source of db.sources || []) source.excludedPaths = (source.excludedPaths || []).map((excluded) => isWithin(excluded, oldPath) ? path.join(newPath, path.relative(oldPath, excluded)) : excluded);
+  }
+  rebuildFolders(db);
+  return plans.map((plan) => ({ sourceId: plan.source.id, folderPath: plan.newPath }));
+}
+
+function removePersonAssetReferences(db, removedAssetId) {
+  const nextPeople = [];
+  for (const person of db.people || []) {
+    const hits = (person.hits || []).filter((hit) => hit.assetId !== removedAssetId);
+    const assetIds = [...new Set((person.assetIds || []).filter((assetId) => assetId !== removedAssetId))];
+    if (!hits.length && !assetIds.length) continue;
+    const first = hits[0];
+    const folders = Array.isArray(person.folders) && person.folders.length
+      ? [...new Set(hits.map((hit) => hit.folder).filter(Boolean))]
+      : [];
+    nextPeople.push({
+      ...person,
+      hits,
+      faceCount: hits.length,
+      assetIds,
+      folders,
+      representativeAssetId: person.representativeAssetId === removedAssetId ? first?.assetId : person.representativeAssetId,
+      representativePath: person.representativeAssetId === removedAssetId ? first?.path : person.representativePath,
+      representativeBox: person.representativeAssetId === removedAssetId ? first?.box : person.representativeBox,
+      representativeFrameIndex: person.representativeAssetId === removedAssetId ? first?.frameIndex : person.representativeFrameIndex,
+    });
+  }
+  db.people = nextPeople;
+}
+
+function refreshRecognitionRunAfterAssetChange(db, sourceId) {
+  const run = db.recognitionRuns?.[sourceId];
+  if (!run) return;
+  const sourcePeople = (db.people || []).filter((person) => personBelongsToSource(person, sourceId, db.assets || []));
+  const faces = sourcePeople.reduce((sum, person) => sum + Number(person.faceCount || person.hits?.length || 0), 0);
+  const total = (db.assets || []).filter((asset) => asset.sourceId === sourceId).length;
+  db.recognitionRuns[sourceId] = {
+    ...run,
+    faces,
+    total,
+    processed: total,
+    peopleCount: sourcePeople.length,
+    // 文件发生变化后，历史模型结果仍可浏览，但提示用户下次识别会得到最新结果。
+    stale: true,
+    staleReason: '索引文件发生变化，建议重新执行人物识别',
+  };
+}
+
+function activeJobForSource(sourceId) {
+  return [...jobs.values()].find((job) => job.sourceId === sourceId && ['queued', 'running'].includes(job.status));
+}
+
+// 删除前停掉该文件源的识别任务：任务会被标记取消，下一轮循环退出，已完成的片段仍会保存。
+function cancelJobsForSource(sourceId) {
+  let cancelled = 0;
+  for (const job of jobs.values()) {
+    if (job.sourceId === sourceId && ['queued', 'running'].includes(job.status) && !job.cancelled) { job.cancelled = true; cancelled += 1; }
+  }
+  return cancelled;
+}
+
+// 网络盘（映射盘 DriveType=4 或 UNC 路径）没有 Windows 回收站，只能永久删除。
+async function isNetworkPath(target) {
+  if (/^[\\/]{2}/.test(String(target || ''))) return true;
+  const match = /^([A-Za-z]):/.exec(String(target || ''));
+  if (!match) return false;
+  try {
+    const types = await logicalDriveTypes();
+    const letter = String(match[1]).toUpperCase();
+    const type = types[`${letter}:`] ?? types[letter];
+    return Number(type) === 4;
+  } catch { return false; }
+}
+
+function validateWindowsFileName(name) {
+  if (typeof name !== 'string') return '新文件名不能为空';
+  const trimmed = name.trim();
+  if (!trimmed) return '新文件名不能为空';
+  if (trimmed === '.' || trimmed === '..') return '新文件名无效';
+  if (trimmed !== path.basename(trimmed) || /[\\/]/.test(trimmed)) return '只能修改文件名，不能包含路径';
+  if (/^[\x00-\x1f]/.test(trimmed) || /[<>:"|?*\x00-\x1f]/.test(trimmed)) return '文件名包含 Windows 不允许的字符';
+  if (/[ .]$/.test(trimmed)) return '文件名不能以空格或句点结尾';
+  if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i.test(trimmed)) return '文件名是 Windows 保留名称';
+  return null;
+}
+
+async function resolveIndexedAsset(db, value) {
+  const asset = value?.assetId ? (db.assets || []).find((item) => item.id === value.assetId) : assetFor(db, value?.path);
+  if (!asset) return { error: '文件不在已索引的文件源中', status: 403 };
+  const source = (db.sources || []).find((item) => item.id === asset.sourceId);
+  if (!source || !isWithin(asset.path, source.path)) return { error: '文件路径不在已索引的文件源目录内', status: 403 };
+  let stat;
+  try { stat = await fs.stat(asset.path); } catch { return { error: '文件已不存在，请先重新扫描文件源', status: 404 }; }
+  if (!stat.isFile()) return { error: '索引项不是文件', status: 400 };
+  return { asset, source, stat };
+}
+
+async function moveToRecycleBin(target) {
+  // 只调用 Windows 回收站接口；任何异常都直接失败，绝不退化为永久删除。
+  const command = '$p=[Environment]::GetEnvironmentVariable("RECYCLE_TARGET"); if(-not (Test-Path -LiteralPath $p -PathType Leaf)){throw "文件不存在"}; Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($p, [Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs, [Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin)';
+  await new Promise((resolve, reject) => {
+    const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command], { env: { ...process.env, RECYCLE_TARGET: target }, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
+    let errorText = '';
+    child.stderr.on('data', (chunk) => { errorText += chunk.toString('utf8'); });
+    child.on('error', reject);
+    child.on('close', (code) => code === 0 ? resolve() : reject(new Error(errorText.trim() || `移动到回收站失败，退出码 ${code}`)));
+  });
+}
+async function moveDirectoryToRecycleBin(target) {
+  // 目录版本：同样只调用 Windows 回收站接口，绝不退化为永久删除。
+  const command = '$p=[Environment]::GetEnvironmentVariable("RECYCLE_TARGET"); if(-not (Test-Path -LiteralPath $p -PathType Container)){throw "文件夹不存在"}; Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($p, [Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs, [Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin)';
+  await new Promise((resolve, reject) => {
+    const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command], { env: { ...process.env, RECYCLE_TARGET: target }, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
+    let errorText = '';
+    child.stderr.on('data', (chunk) => { errorText += chunk.toString('utf8'); });
+    child.on('error', reject);
+    child.on('close', (code) => code === 0 ? resolve() : reject(new Error(errorText.trim() || `移动到回收站失败，退出码 ${code}`)));
+  });
+}
+
+function reindexDirectoryRename(db, source, oldAbs, newAbs) {
+  // 目录改名后只改路径字段、保留 asset.id，人物分组引用不会因此断裂。
+  const oldKey = path.resolve(oldAbs).toLowerCase();
+  const oldPrefix = `${oldKey}${path.sep}`;
+  const changed = new Map();
+  for (const asset of db.assets || []) {
+    const assetKey = path.resolve(asset.path).toLowerCase();
+    if (assetKey !== oldKey && !assetKey.startsWith(oldPrefix)) continue;
+    const nextPath = newAbs + asset.path.slice(path.resolve(oldAbs).length);
+    const relativePath = path.relative(source.path, nextPath);
+    changed.set(asset.id, { ...asset, path: nextPath, relativePath, folder: path.dirname(relativePath) === '.' ? '.' : path.dirname(relativePath) });
+  }
+  if (!changed.size) return 0;
+  db.assets = (db.assets || []).map((asset) => changed.get(asset.id) || asset);
+  for (const person of [...(db.people || []), ...(db.ignoredPeople || [])]) {
+    person.hits = (person.hits || []).map((hit) => {
+      const next = changed.get(hit.assetId);
+      return next ? { ...hit, path: next.path, folder: next.folder } : hit;
+    });
+    const representative = changed.get(person.representativeAssetId);
+    if (representative) person.representativePath = representative.path;
+    else if (person.representativePath && isWithin(person.representativePath, oldAbs)) {
+      const abs = path.resolve(person.representativePath);
+      person.representativePath = newAbs + abs.slice(path.resolve(oldAbs).length);
+    }
+  }
+  return changed.size;
+}
+
+function removePersonAssetReferencesBulk(db, removedIds) {
+  const removed = removedIds instanceof Set ? removedIds : new Set(removedIds || []);
+  if (!removed.size) return;
+  db.people = (db.people || []).map((person) => {
+    const hits = (person.hits || []).filter((hit) => !removed.has(hit.assetId));
+    const assetIds = (person.assetIds || []).filter((assetId) => !removed.has(assetId));
+    if (!hits.length && !assetIds.length) return null;
+    const first = hits[0];
+    const lostRepresentative = removed.has(person.representativeAssetId);
+    return {
+      ...person,
+      hits,
+      faceCount: hits.length,
+      assetIds,
+      folders: [...new Set(hits.map((hit) => hit.folder).filter(Boolean))],
+      representativeAssetId: lostRepresentative ? first?.assetId : person.representativeAssetId,
+      representativePath: lostRepresentative ? first?.path : person.representativePath,
+      representativeBox: lostRepresentative ? first?.box : person.representativeBox,
+      representativeFrameIndex: lostRepresentative ? first?.frameIndex : person.representativeFrameIndex,
+    };
+  }).filter(Boolean);
+}
+
+// 网络盘（SMB）删除目录后，Windows 客户端的目录列举缓存还会把名字返回一段时间，
+// 表现为“已经删掉了，目录树里还挂着，刷新也不消失”。删除/改名/移走后记下相对路径，
+// 列表接口在缓存自愈前主动过滤；一旦某次列举不再返回这个名字，就立即清掉标记。
+const recentlyDeletedDirs = new Map();const RECENT_DELETED_DIR_TTL = 120000;
+// 复核对目标目录是否仍真实存在：部分 NAS 会接受删除请求却保留目录。
+async function safeStatIsDirectory(target) {
+  try { const st = await fs.stat(target); return st.isDirectory(); } catch { return false; }
+}
+const deletedDirKey = (sourceId, rel) => `${sourceId}|${String(rel).toLowerCase()}`;
+function rememberDeletedDir(sourceId, rel) {
+  if (!sourceId || !rel || rel === '.') return;
+  recentlyDeletedDirs.set(deletedDirKey(sourceId, rel), Date.now());
+}
+function forgetDeletedDir(sourceId, rel) {
+  if (!sourceId || !rel) return;
+  recentlyDeletedDirs.delete(deletedDirKey(sourceId, rel));
+}
+function filterRecentlyDeletedDirs(sourceId, parentRel, dirs) {  const now = Date.now();
+  const parent = parentRel === '.' ? '' : parentRel;
+  return dirs.filter((dir) => {
+    const rel = parent ? `${parent}\\${dir.name}` : dir.name;
+    const key = deletedDirKey(sourceId, rel);
+    const at = recentlyDeletedDirs.get(key);
+    if (!at) return true;
+    if (now - at < RECENT_DELETED_DIR_TTL) return false;
+    recentlyDeletedDirs.delete(key);
+    return true;
+  });
+}
+
+let driveTypeCache = { at: 0, value: null };
+async function logicalDriveTypes() {
+  // 网络盘没有 Windows 回收站，删除接口需要据此给出强提示。
+  if (driveTypeCache.value && Date.now() - driveTypeCache.at < 60000) return driveTypeCache.value;
+  try {
+    const command = 'Get-CimInstance Win32_LogicalDisk | Select-Object DeviceID,DriveType | ConvertTo-Json -Compress';
+    const text = await new Promise((resolve, reject) => {
+      const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+      let out = ''; let err = '';
+      child.stdout.on('data', (chunk) => { out += chunk.toString('utf8'); });
+      child.stderr.on('data', (chunk) => { err += chunk.toString('utf8'); });
+      child.on('error', reject);
+      child.on('close', (code) => code === 0 ? resolve(out) : reject(new Error(err.trim() || `退出码 ${code}`)));
+    });
+    const parsed = JSON.parse(text || '[]');
+    const rows = Array.isArray(parsed) ? parsed : [parsed];
+    const map = {};
+    for (const row of rows) if (row && row.DeviceID) map[String(row.DeviceID).toUpperCase()] = Number(row.DriveType);
+    driveTypeCache = { at: Date.now(), value: map };
+    return map;
+  } catch { return {}; }
+}
+let faceEmbeddingIndex = null;
+function resolveSourceFolder(db, value) {
+  const source = (db.sources || []).find((item) => item.id === value?.sourceId);
+  if (!source) return { error: '文件源不存在', status: 404 };
+  const relative = String(value?.path || '.').replace(/^[\\/]+/, '');
+  const abs = relative === '.' || relative === '' ? path.resolve(source.path) : path.resolve(source.path, relative);
+  if (!isWithin(abs, source.path)) return { error: '文件夹不在文件源目录内', status: 403 };
+  return { source, abs, relative: path.relative(source.path, abs) || '.', root: path.resolve(source.path) === abs };
+}
+
+async function faceEmbeddingsByPath() {
+  if (faceEmbeddingIndex) return faceEmbeddingIndex;
+  faceEmbeddingIndex = new Map();
+  try {
+    const raw = await fs.readFile(path.join(root, '..', 'work', 'recognition-cache.json'), 'utf8');
+    const parsed = JSON.parse(raw);
+    for (const [key, value] of parsed.entries || []) {
+      if (!value || !Array.isArray(value.faces) || !value.faces.length) continue;
+      let filePath = '';
+      try { filePath = JSON.parse(key)[0] || ''; } catch { continue; }
+      if (!filePath) continue;
+      faceEmbeddingIndex.set(String(filePath).toLowerCase(), value.faces.map((face) => ({ box: (face.box || []).map((v) => Math.round(Number(v))).join(','), embedding: face.embedding })).filter((face) => Array.isArray(face.embedding) && face.embedding.length));
+    }
+  } catch { /* 缓存不可用时静默降级，只用质心分数 */ }
+  return faceEmbeddingIndex;
+}
+function personFaceVectors(index, person) {
+  const hits = [...(person.hits || [])].sort((x, y) => (Number(y.score) || 0) - (Number(x.score) || 0)).slice(0, 3);
+  const out = [];
+  for (const hit of hits) {
+    const faces = index.get(String(hit.path).toLowerCase());
+    if (!faces || !faces.length) continue;
+    const key = (hit.box || []).map((v) => Math.round(Number(v))).join(',');
+    const match = faces.find((face) => face.box === key) || (faces.length === 1 ? faces[0] : null);
+    if (match) out.push(match.embedding);
+  }
+  return out;
+}
+function facePairScore(va, vb) {
+  if (!va.length || !vb.length) return null;
+  const all = [];
+  for (const x of va) for (const y of vb) all.push(cosine(x, y));
+  all.sort((x, y) => y - x);
+  const top = all.slice(0, Math.min(3, all.length));
+  return top.reduce((sum, value) => sum + value, 0) / top.length;
+}
+function runPython(args, timeout = 120000) {
+  return new Promise((resolve, reject) => {
+    execFile(inference.python, args, { env: pythonEnvironment(), windowsHide: true, timeout }, (error, _stdout, stderr) => {
+      if (error) reject(new Error(String(stderr || '').trim() || error.message)); else resolve();
+    });
+  });
+}
+// ---------- 常驻预览进程池 ----------
+// 以前每张缩略图都 spawn 一个 Python 进程，仅解释器启动 + 导入 OpenCV 就要约 270ms，
+// 滚动浏览时大量小图排队会明显发卡。改成常驻进程 + 一行一条的 JSON 协议：
+// 解释器只启动一次，单张耗时降到约 150ms，且 HEIC 也在这里统一解码。
+const previewWorkerScript = path.join(prototypeRoot, 'preview_worker.py');
+class PreviewWorkerPool {
+  constructor(size) {
+    this.size = size;
+    this.slots = [];
+    this.queue = [];
+    this.sequence = 0;
+    this.disabled = false;
+  }
+
+  start() {
+    const child = spawn(inference.python, [previewWorkerScript], { env: pythonEnvironment(), windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    const slot = { child, buffer: Buffer.alloc(0), current: null };
+    child.stdout.on('data', (chunk) => {
+      slot.buffer = Buffer.concat([slot.buffer, chunk]);
+      let newline;
+      while ((newline = slot.buffer.indexOf(10)) >= 0) {
+        const line = slot.buffer.subarray(0, newline).toString('utf8').trim();
+        slot.buffer = slot.buffer.subarray(newline + 1);
+        if (!line) continue;
+        let reply = null;
+        try { reply = JSON.parse(line); } catch { continue; }
+        this.settle(slot, reply);
+      }
+    });
+    // 进程自身的 stderr 不往外抛，避免 Python 警告污染控制台；异常通过 exit 事件处理。
+    child.stderr.on('data', () => {});
+    child.stdin.on('error', () => {});
+    const retire = () => {
+      if (slot.current) { const task = slot.current; slot.current = null; task.reject(new Error('预览进程意外退出')); }
+      const index = this.slots.indexOf(slot);
+      if (index >= 0) this.slots.splice(index, 1);
+      this.pump();
+    };
+    child.on('exit', retire);
+    child.on('error', retire);
+    return slot;
+  }
+
+  settle(slot, reply) {
+    const task = slot.current;
+    if (!task || task.id !== reply.id) return;
+    slot.current = null;
+    if (reply.ok) task.resolve(); else task.reject(new Error(reply.error || '预览生成失败'));
+    this.pump();
+  }
+
+  pump() {
+    while (this.queue.length) {
+      let slot = this.slots.find((item) => !item.current);
+      if (!slot) {
+        if (this.slots.length >= this.size) return;
+        slot = this.start();
+        this.slots.push(slot);
+      }
+      const task = this.queue.shift();
+      slot.current = task;
+      const payload = JSON.stringify({ id: task.id, src: task.file, out: task.out, frame: task.frameIndex, maxSide: task.maxSide }) + '\n';
+      slot.child.stdin.write(payload, 'utf8');
+    }
+  }
+
+  run(file, out, frameIndex = 0, maxSide = 0) {
+    if (this.disabled) return Promise.reject(new Error('预览进程池已停用'));
+    return new Promise((resolve, reject) => {
+      const task = { id: `p${++this.sequence}`, file, out, frameIndex, maxSide, resolve, reject };
+      this.queue.push(task);
+      this.pump();
+    });
+  }
+
+  stop() {
+    this.disabled = true;
+    for (const slot of this.slots) { try { slot.child.kill(); } catch { /* 已退出 */ } }
+    this.slots = [];
+  }
+}
+const previewPool = new PreviewWorkerPool(Math.max(1, Number(process.env.SGY_PREVIEW_CONCURRENCY || 4)));
+process.on('exit', () => previewPool.stop());
+
+async function makePreview(file, out, frameIndex = 0, maxSide = 0) {
+  try {
+    await previewPool.run(file, out, frameIndex, maxSide);
+  } catch (error) {
+    // 只对“进程级故障”退回单次进程；单张图片解码失败直接抛出，避免同一张坏图再跑一遍。
+    const processLevel = /预览进程/.test(error.message) || /ENOENT|EPIPE/.test(error.message);
+    if (!processLevel) throw error;
+    await runPython([path.join(prototypeRoot, 'media_preview.py'), file, out, String(frameIndex), String(maxSide)]);
+  }
+}
+
+const previewConcurrency = Math.max(1, Number(process.env.SGY_PREVIEW_CONCURRENCY || 4));
+let previewRunning = 0;
+const previewWaiters = [];
+async function withPreviewSlot(task) {
+  if (previewRunning >= previewConcurrency) await new Promise(resolve => previewWaiters.push(resolve));
+  previewRunning += 1;
+  try { return await task(); } finally {
+    previewRunning -= 1;
+    const next = previewWaiters.shift();
+    if (next) next();
+  }
+}
+
+const previewPending = new Map();
+async function ensurePreview(asset, frameIndex = 0, maxSide = 0) {
+  const out = cachePath('thumbnails', `${asset.path}|${asset.modifiedAt}|${frameIndex}|${maxSide}`);
+  try { await fs.access(out); return out; } catch { /* 未缓存，进入生成队列 */ }
+  const pending = previewPending.get(out);
+  if (pending) return pending;
+  const task = (async () => {
+    try { await fs.access(out); return out; } catch { /* 仍无缓存 */ }
+    await fs.mkdir(path.dirname(out), { recursive: true });
+    const temp = `${out}.${process.pid}.${Date.now()}.tmp.jpg`;
+    try {
+      await makePreview(asset.path, temp, frameIndex, maxSide);
+      await fs.rename(temp, out);
+    } catch (error) {
+      await fs.rm(temp, { force: true }).catch(() => {});
+      throw error;
+    }
+    return out;
+  })();
+  previewPending.set(out, task);
+  try { return await task; } finally { previewPending.delete(out); }
+}
+// ---------- 缩略图缓存治理 ----------
+// 历史尺寸的预览会一直堆在 data/thumbnails 下，没有上限迟早吃掉几十 GB。
+// 超过容量上限就按修改时间淘汰最旧的，具体策略见 cache-prune.mjs。
+const PREVIEW_CACHE_LIMIT_MB = Math.max(128, Number(process.env.SGY_PREVIEW_CACHE_MB || 2048));
+const previewCacheDir = path.join(root, 'data', 'thumbnails');
+function prunePreviewCache(limitMb = PREVIEW_CACHE_LIMIT_MB) {
+  return pruneCacheDir({ dir: previewCacheDir, limitMb, log: (line) => apiLog(`  preview-cache: ${line}\n`) });
+}
+setInterval(() => { prunePreviewCache().catch(() => {}); }, 20 * 60 * 1000).unref();
+setTimeout(() => { prunePreviewCache().catch(() => {}); }, 60 * 1000).unref();
+// 分类结果与索引的兜底对齐：移动类操作不改变素材数量，只靠数量变化检测会漏。
+setInterval(() => { scheduleCategoriesPrune(); }, 10 * 60 * 1000).unref();
+
+// ---------- 智能分类（图片场景类别，CLIP 零样本） ----------
+// 与人物识别相互独立：人物识别回答“这是谁”，智能分类回答“这是什么类型”，同一条素材可同时属于一个人物和一个类别。
+const categoryKeys = ['landscape', 'plant', 'food', 'animal', 'digital', 'selfie', 'receipt', 'card', 'qrcode', 'other'];
+const categoryLabels = { landscape: '风景', plant: '植物', food: '美食', animal: '动物', digital: '数码', selfie: '自拍', receipt: '票据', card: '卡证', qrcode: '二维码', other: '其他' };
+const categoriesDir = path.join(root, 'data', 'categories');
+const categoryTaskDir = path.join(root, 'data', 'category-tasks');
+const CATEGORY_THREADS = Math.max(2, Math.min(12, Number(process.env.SGY_CATEGORY_THREADS || 8)));
+const CATEGORY_THRESHOLD = Number(process.env.SGY_CATEGORY_THRESHOLD || 0.3);
+const CLASSIFIER_FILE = path.join(prototypeRoot, 'classify_batch.py');
+// 分类器版本：脚本内容变化（换提示词、换阈值、换规则）后旧结果就该失效。
+// 用大小+修改时间做指纹，避免读文件、也避免把脚本内容写进结果文件。
+function classifierVersion() {
+  try {
+    const stat = fsSync.statSync(CLASSIFIER_FILE);
+    return `${stat.size}-${Math.round(stat.mtimeMs)}`;
+  } catch {
+    return 'unknown';
+  }
+}
+function categoryFile(sourceId) { return path.join(categoriesDir, `${sourceId}.json`); }
+async function readCategories(sourceId) {
+  try {
+    const raw = JSON.parse(await fs.readFile(categoryFile(sourceId), 'utf8'));
+    if (raw && raw.sourceId === sourceId && raw.items) return raw;
+  } catch { /* 尚未分类 */ }
+  return null;
+}
+async function writeCategories(data) {
+  await fs.mkdir(categoriesDir, { recursive: true });
+  const target = categoryFile(data.sourceId);
+  const tmp = `${target}.${process.pid}.tmp`;
+  await fs.writeFile(tmp, JSON.stringify(data), 'utf8');
+  await fs.rename(tmp, target);
+}
+// 文件被移动、删除或重新扫描后，分类结果里会留下指向已不存在素材的条目。
+// 计数本身是按现有素材现算的，但这些条目会让分类文件越滚越大、接口一直下发无效 id，
+// 所以写操作结束后按当前索引对齐一次；用 2 秒防抖，批量整理只落一次盘。
+let categoriesPruneTimer = null;
+function scheduleCategoriesPrune() {
+  if (categoriesPruneTimer) return;
+  categoriesPruneTimer = setTimeout(() => {
+    categoriesPruneTimer = null;
+    pruneCategories().catch(() => {});
+  }, 2000);
+  if (categoriesPruneTimer.unref) categoriesPruneTimer.unref();
+}
+async function pruneCategories() {
+  const alive = new Set((dbCache?.assets || []).map((asset) => asset.id));
+  let names;
+  try { names = await fs.readdir(categoriesDir); } catch { return 0; }
+  let prunedFiles = 0;
+  for (const name of names) {
+    if (!name.endsWith('.json')) continue;
+    const file = path.join(categoriesDir, name);
+    let data;
+    try { data = JSON.parse(await fs.readFile(file, 'utf8')); } catch { continue; }
+    if (!data || !data.items) continue;
+    let removed = 0;
+    for (const assetId of Object.keys(data.items)) {
+      if (alive.has(assetId)) continue;
+      delete data.items[assetId];
+      removed += 1;
+    }
+    if (!removed) continue;
+    await writeCategories(data);
+    prunedFiles += 1;
+    apiLog(`  categories: 清理失效条目 ${removed} 个 source=${data.sourceId}\n`);
+  }
+  return prunedFiles;
+}
+function categorySummary(data, assets) {
+  const items = data?.items || {};
+  const counts = Object.fromEntries(categoryKeys.map((key) => [key, 0]));
+  const previews = Object.fromEntries(categoryKeys.map((key) => [key, []]));  const byId = new Map(assets.map((asset) => [asset.id, asset]));
+  for (const [assetId, value] of Object.entries(items)) {
+    const asset = byId.get(assetId);
+    if (!asset) continue;
+    const key = categoryKeys.includes(value[0]) ? value[0] : 'other';
+    counts[key] += 1;
+    if (previews[key].length < 4) previews[key].push(assetId);
+  }
+  return { counts, previews };
+}
+async function runCategoryJob(job, assets, sourceId, options = {}) {
+  await fs.mkdir(categoryTaskDir, { recursive: true });
+  const taskFile = path.join(categoryTaskDir, `${job.id}.json`);
+  await fs.writeFile(taskFile, JSON.stringify({ paths: assets.map((asset) => asset.path), threshold: CATEGORY_THRESHOLD }), 'utf8');
+  const previous = await readCategories(sourceId);
+  const version = classifierVersion();
+  // 全量重跑从头计算（避免沿用旧模型/旧阈值的结果）；增量补跑则保留已有结果，只覆盖这次分析的图片。
+  // 分类器版本变了就说明旧结果不可信，连增量也不复用。
+  const reusable = previous && previous.version === version && (options.incremental || previous.partial);
+  const result = new Map(reusable ? Object.entries(previous.items || {}) : []);
+  job.status = 'running';
+  job.processed = 0;
+  job.message = `正在分析 ${assets.length} 张图片`;
+  const child = spawn(inference.python, [path.join(prototypeRoot, 'classify_batch.py'), taskFile, String(CATEGORY_THREADS)], { env: pythonEnvironment(), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  job.child = child;
+  let buffer = '';
+  let stderr = '';
+  let lastFlush = 0;
+  let writing = Promise.resolve();
+  // 边跑边落盘：让界面在长时间分类过程中能看到逐步累积的类别与数量，中断也不丢已完成部分
+  const flush = (final = false, partial = !final) => {
+    const now = Date.now();
+    if (!final && now - lastFlush < 4000) return writing;
+    lastFlush = now;
+    const snapshot = {
+      sourceId,
+      updatedAt: new Date().toISOString(),
+      threshold: CATEGORY_THRESHOLD,
+      version,
+      total: assets.length,
+      done: job.processed || 0,
+      errors: job.errors || 0,
+      partial,
+      items: Object.fromEntries(result),
+    };
+    writing = writing.then(() => writeCategories(snapshot)).catch(() => {});
+    return writing;
+  };
+  child.stderr.on('data', (chunk) => { stderr = (stderr + String(chunk)).slice(-2000); });
+  try {
+    await new Promise((resolve, reject) => {
+      child.stdout.on('data', (chunk) => {
+        buffer += String(chunk);
+        let index;
+        while ((index = buffer.indexOf('\n')) >= 0) {
+          const line = buffer.slice(0, index).trim();
+          buffer = buffer.slice(index + 1);
+          if (!line) continue;
+          let payload;
+          try { payload = JSON.parse(line); } catch { continue; }
+          if (payload.done) continue;
+          if (typeof payload.i !== 'number' || !assets[payload.i]) continue;
+          job.processed = (job.processed || 0) + 1;
+          if (payload.c) result.set(assets[payload.i].id, [payload.c, payload.s ?? null]);
+          else job.errors = (job.errors || 0) + 1;
+          if (job.processed % 20 === 0) job.message = `正在分析：${job.processed}/${job.total}`;
+          flush(false);
+        }
+      });
+      child.on('error', reject);
+      child.on('close', (code) => {
+        if (job.cancelled) return resolve();
+        if (code === 0) return resolve();
+        reject(new Error(stderr.trim() || `分类进程退出码 ${code}`));
+      });
+    });
+    if (job.cancelled) {
+      job.status = 'cancelled';
+      job.message = `已取消，保留已完成的 ${job.processed} 张`;
+      flush(true, true);
+      await writing;
+      job.finishedAt = new Date().toISOString();
+      apiLog(`  categories: cancelled source=${sourceId} processed=${job.processed}\n`);
+      return;
+    }
+    const payload = { sourceId, updatedAt: new Date().toISOString(), threshold: CATEGORY_THRESHOLD, version, total: assets.length, done: job.processed, errors: job.errors || 0, partial: false, items: Object.fromEntries(result) };
+    await flush(true);
+    await writing;
+    // 结果汇总要用全库的最新素材，不能依赖调用方作用域里的 db（后台自动补分类时并不存在该变量）。
+    const latest = await loadDb();
+    const summary = categorySummary(payload, (latest.assets || []).filter((asset) => asset.sourceId === sourceId && asset.type === 'image'));
+    job.status = 'completed';
+    job.message = `分类完成：${assets.length} 张图片`;
+    job.summary = { counts: summary.counts, total: assets.length, errors: job.errors || 0 };
+    job.finishedAt = new Date().toISOString();
+    apiLog(`  categories: done source=${sourceId} total=${assets.length} errors=${job.errors || 0}\n`);
+  } finally {
+    job.child = null;
+    fs.rm(taskFile, { force: true }).catch(() => {});
+  }
+}
+
+// 新增图片自动补分类：只跑增量，成本约每张几十毫秒；同一源已有分类任务时直接跳过，等这轮结束再说。
+const INCREMENTAL_CLASSIFY_MAX = 300;
+function scheduleIncrementalClassify(sourceId, assets) {
+  const images = (assets || []).filter((asset) => asset.type === 'image').slice(0, INCREMENTAL_CLASSIFY_MAX);
+  if (!images.length) return;
+  const busy = [...jobs.values()].some((item) => item.sourceId === sourceId && item.kind === 'category' && ['queued', 'running'].includes(item.status));
+  if (busy) return;
+  const jobId = id(`${sourceId}|category-inc|${Date.now()}|${Math.random()}`);
+  const job = { id: jobId, sourceId, kind: 'category', incremental: true, total: images.length, processed: 0, errors: 0, message: `自动补充分类 ${images.length} 张新图片`, status: 'queued', startedAt: new Date().toISOString() };
+  jobs.set(jobId, job);
+  apiLog(`  categories: 增量补分类 source=${sourceId} 新增 ${images.length} 张\n`);
+  runCategoryJob(job, images, sourceId, { incremental: true }).catch((error) => {
+    job.status = 'failed'; job.error = error.message; job.message = `自动补分类失败：${error.message}`; job.finishedAt = new Date().toISOString();
+    jobs.set(jobId, job);
+    apiLog(`  categories: 增量补分类失败 ${error.message}\n`);
+  });
+}
+
+// ---------- 重复文件清理（图片 + 视频） ----------
+const duplicatesDir = path.join(root, 'data', 'duplicates');
+function duplicateFile(sourceId) { return path.join(duplicatesDir, `${sourceId}.json`); }
+async function readDuplicates(sourceId) {
+  try {
+    const raw = JSON.parse(await fs.readFile(duplicateFile(sourceId), 'utf8'));
+    if (raw && raw.sourceId === sourceId) return raw;
+  } catch { /* 尚未扫描 */ }
+  return null;
+}
+const duplicatesWriteChain = new Map();
+function writeDuplicates(data) {
+  // 同一文件源的写入串行化，且临时文件名带随机后缀，避免两次写入互相覆盖成半截 JSON。
+  const sourceId = data.sourceId;
+  const previous = duplicatesWriteChain.get(sourceId) || Promise.resolve();
+  const next = previous.catch(() => {}).then(async () => {
+    await fs.mkdir(duplicatesDir, { recursive: true });
+    const target = duplicateFile(sourceId);
+    const tmp = `${target}.${process.pid}.${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}.tmp`;
+    await fs.writeFile(tmp, JSON.stringify(data), 'utf8');
+    await fs.rename(tmp, target);
+  });
+  duplicatesWriteChain.set(sourceId, next);
+  next.catch(() => {}).finally(() => { if (duplicatesWriteChain.get(sourceId) === next) duplicatesWriteChain.delete(sourceId); });
+  return next;
+}
+function duplicateJob(sourceId) {
+  return [...jobs.values()].find((item) => item.sourceId === sourceId && item.kind === 'duplicate' && ['queued', 'running'].includes(item.status)) || null;
+}
+async function runDuplicateJob(job, sourceId, assets, options = {}) {
+  await fs.mkdir(categoryTaskDir, { recursive: true });
+  const taskFile = path.join(categoryTaskDir, `${job.id}.json`);
+  const items = assets.map((asset) => {
+    const thumb = cachePath('thumbnails', `${asset.path}|${asset.modifiedAt}|0|0`);
+    return { id: asset.id, path: asset.path, type: asset.type, size: asset.size, modifiedAt: asset.modifiedAt, fileName: asset.fileName, relativePath: asset.relativePath || asset.folder || '', thumbPath: fsSync.existsSync(thumb) ? thumb : '' };
+  });
+  await fs.mkdir(duplicatesDir, { recursive: true });
+  await fs.writeFile(taskFile, JSON.stringify({ items, deep: !!options.deep, cachePath: path.join(duplicatesDir, `hashes-${sourceId}.json`) }), 'utf8');
+  job.status = 'running';
+  job.message = `正在比对 ${assets.length} 个图片与视频`;
+  const child = spawn(inference.python, [path.join(prototypeRoot, 'duplicate_scan.py'), taskFile], { env: pythonEnvironment(), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  job.child = child;
+  let buffer = '';
+  let stderr = '';
+  let result = null;
+  try {
+    await new Promise((resolve, reject) => {
+      child.stdout.on('data', (chunk) => {
+        buffer += String(chunk);
+        let index;
+        while ((index = buffer.indexOf('\n')) >= 0) {
+          const line = buffer.slice(0, index).trim();
+          buffer = buffer.slice(index + 1);
+          if (!line) continue;
+          let payload;
+          try { payload = JSON.parse(line); } catch { continue; }
+          if (typeof payload.p === 'number') {
+            job.processed = payload.p;
+            job.total = payload.t || job.total;
+            job.message = `正在分析：${payload.p}/${job.total}`;
+          }
+          if (payload.stage === 'exact') {
+            job.exactGroups = (payload.groups || []).length;
+            job.message = `已找到 ${job.exactGroups} 组完全相同的文件，继续找相似图片`;
+          }
+          if (payload.done) result = payload;
+        }
+      });
+      child.stderr.on('data', (chunk) => { stderr = (stderr + String(chunk)).slice(-2000); });
+      child.on('error', (error) => {
+        reject(error.code === 'ENOENT' ? new Error('没找到可用的 Python 运行环境，扫描无法启动') : error);
+      });
+      child.on('close', (code) => {
+        if (job.cancelled) return resolve();
+        if (code === 0 && result) return resolve();
+        reject(new Error(stderr.trim() || `扫描进程退出码 ${code}`));
+      });
+    });
+    if (job.cancelled) {
+      job.status = 'cancelled';
+      job.message = '已取消重复扫描';
+      job.finishedAt = new Date().toISOString();
+      apiLog(`  duplicates: cancelled source=${sourceId}\n`);
+      return;
+    }
+    const groups = result.groups || [];
+    const wasted = groups.reduce((sum, group) => sum + Number(group.wasted || 0), 0);
+    await writeDuplicates({ sourceId, updatedAt: new Date().toISOString(), total: assets.length, groups, wasted, deep: !!options.deep });
+    job.status = 'completed';
+    job.processed = job.total;
+    job.message = `扫描完成：${groups.length} 组重复`;
+    job.summary = { groups: groups.length, wasted };
+    job.finishedAt = new Date().toISOString();
+    apiLog(`  duplicates: done source=${sourceId} groups=${groups.length} wasted=${wasted}\n`);
+  } finally {
+    job.child = null;
+    fs.rm(taskFile, { force: true }).catch(() => {});
+  }
+}
+
+const dupeDeleteJobs = new Map();
+function dupeDeleteSnapshot(job) {
+  return {
+    id: job.id, status: job.status, sourceId: job.sourceId,
+    total: job.total, processed: job.processed, removed: job.removed,
+    failed: job.failed.length, message: job.message,
+    startedAt: job.startedAt, finishedAt: job.finishedAt || null,
+  };
+}
+async function runDuplicateDeleteJob(job, db, sourceId, targets) {
+  const source = (db.sources || []).find((item) => item.id === sourceId);
+  const failed = [];
+  const removed = [];
+  const counts = source?.counts || {};
+  const sourceNetwork = await isNetworkPath(source?.path || targets[0]?.path || '');
+  const verb = sourceNetwork ? '正在永久删除' : '正在移入回收站';
+  job.network = sourceNetwork;
+  job.status = 'running';
+  job.startedAt = job.startedAt || new Date().toISOString();
+  job.message = `${verb} 0/${job.total}`;
+  for (const asset of targets) {
+    try {
+      if (sourceNetwork) await fs.rm(asset.path, { force: false });
+      else await moveToRecycleBin(asset.path);
+    } catch (error) {
+      failed.push({ id: asset.id, error: error.message });
+      job.processed += 1;
+      job.failed = failed;
+      job.message = `${verb} ${job.processed}/${job.total}`;
+      continue;
+    }
+    removed.push(asset.id);
+    if (asset.type === 'image') counts.images = Math.max(0, Number(counts.images || 0) - 1);
+    if (asset.type === 'video') counts.videos = Math.max(0, Number(counts.videos || 0) - 1);
+    if (rawExt.has(asset.extension)) counts.raw = Math.max(0, Number(counts.raw || 0) - 1);
+    removePersonAssetReferences(db, asset.id);
+    job.processed += 1;
+    job.removed = removed.length;
+    job.failed = failed;
+    job.message = `${verb} ${job.processed}/${job.total}`;
+  }
+  if (source) source.counts = counts;
+  const removedSet = new Set(removed);
+  db.assets = (db.assets || []).filter((asset) => !removedSet.has(asset.id));
+  if (removed.length) {
+    rebuildFolders(db);
+    refreshRecognitionRunAfterAssetChange(db, sourceId);
+    job.message = '正在保存索引…';
+    await saveDb(db);
+    // 清理结果里同步剔除已删条目，避免再次打开时列出不存在的文件
+    const data = await readDuplicates(sourceId);
+    if (data) {
+      const groups = (data.groups || []).map((group) => ({ ...group, items: group.items.filter((item) => !removedSet.has(item.id)) }))
+        .filter((group) => group.items.length > 1)
+        .map((group) => ({ ...group, keepId: (group.items.find((item) => item.keep) || group.items[0]).id, wasted: group.items.filter((item) => !item.keep).reduce((sum, item) => sum + Number(item.size || 0), 0) }));
+      await writeDuplicates({ ...data, groups, wasted: groups.reduce((sum, group) => sum + group.wasted, 0), updatedAt: new Date().toISOString() });
+    }
+    scheduleCategoriesPrune();
+  }
+  job.status = 'completed';
+  job.removed = removed.length;
+  job.failed = failed;
+  job.message = `已清理 ${removed.length} 个文件${failed.length ? `，${failed.length} 个失败` : ''}`;
+  job.finishedAt = new Date().toISOString();
+  apiLog(`  duplicates: delete source=${sourceId} removed=${removed.length} failed=${failed.length}\n`);
+  // 只保留最近 20 条清理任务，避免长期运行后堆积
+  if (dupeDeleteJobs.size > 20) {
+    for (const [key, value] of dupeDeleteJobs) { if (dupeDeleteJobs.size <= 20) break; if (key !== job.id && value.status !== 'running') dupeDeleteJobs.delete(key); }
+  }
+}
+
+function streamFile(req, res, file, type) {
+  const stat = fsSync.statSync(file);
+  // 图片/视频按“体积+修改时间”生成 ETag，让浏览器复用已下载的缩略图，避免重复解码与传输。
+  const etag = `"${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`;
+  const cacheControl = 'public, max-age=86400';
+  const range = req.headers.range;
+  if (!range) {
+    // 只有整文件请求才用 304；带 Range 的视频请求必须返回 206。
+    if (req.headers['if-none-match'] === etag) { res.writeHead(304, { etag, 'cache-control': cacheControl }); return res.end(); }
+    res.writeHead(200, { 'content-type': type, 'content-length': stat.size, 'accept-ranges': 'bytes', etag, 'cache-control': cacheControl });
+    return fsSync.createReadStream(file).pipe(res);
+  }
+  const match = /bytes=(\d*)-(\d*)/.exec(range);
+  if (!match) { res.writeHead(416); return res.end(); }
+  const start = match[1] ? Number(match[1]) : Math.max(0, stat.size - Number(match[2] || 1));
+  const end = match[2] ? Number(match[2]) : stat.size - 1;
+  if (start >= stat.size || end < start) { res.writeHead(416, { 'content-range': `bytes */${stat.size}` }); return res.end(); }
+  res.writeHead(206, { 'content-type': type, 'content-length': end - start + 1, 'content-range': `bytes ${start}-${end}/${stat.size}`, 'accept-ranges': 'bytes', etag, 'cache-control': cacheControl });
+  return fsSync.createReadStream(file, { start, end }).pipe(res);
+}
+
+function jobSnapshot(job) {
+  return {
+    id: job.id,
+    status: job.status,
+    sourceId: job.sourceId,
+    total: job.total,
+    processed: job.processed,
+    completed: job.processed,
+    current: job.current || '',
+    faces: job.faces,
+    errors: job.errors,
+    filterStats: job.filterStats || emptyFilterStats(),
+    message: job.message,
+    // 任务轮询每 700ms 一次，people 只给前端展示用的精简字段，避免每次轮询回传 4MB 以上的人脸数据。
+    people: (job.people || []).map(slimPersonRecord),
+    error: job.error || null,
+    kind: job.kind || null,
+    incremental: Boolean(job.incremental),
+    summary: job.summary || null,
+    startedAt: job.startedAt,
+    finishedAt: job.finishedAt || null,
+  };
+}
+
+function emptyFilterStats() {
+  return { detected: 0, accepted: 0, filtered: 0, filteredSmall: 0, filteredBlurry: 0, filteredIgnored: 0, embeddingErrors: 0 };
+}
+
+function mergeFilterStats(target, source) {
+  for (const key of Object.keys(target)) target[key] += Number(source?.[key] || 0);
+  return target;
+}
+
+function personBelongsToSource(person, sourceId, assets) {
+  if (person.sourceId === sourceId || (person.sourceIds || []).includes(sourceId)) return true;
+  // 兼容媒体整理后跨文件源的人物，以及早期未记录 sourceId 的人物。
+  const assetIds = new Set(assets.filter((asset) => asset.sourceId === sourceId).map((asset) => asset.id));
+  return (person.assetIds || []).some((assetId) => assetIds.has(assetId));
+}
+
+function faceKey(face) {
+  return `${face.assetId}|${face.frameIndex ?? 0}|${(face.box || []).map((value) => Math.round(value)).join(',')}`;
+}
+
+// 忽略规则同时保存人脸位置键和分组中心向量。位置键能稳定覆盖同一批媒体的重复识别，
+// 中心向量则让新增媒体中同一个人也不会重新进入人物候选；没有向量的旧数据仍可按位置键工作。
+function ignoredFaceMatch(face, ignoredPeople) {
+  const key = faceKey(face);
+  for (const ignored of ignoredPeople || []) {
+    if (Array.isArray(ignored.faceKeys) && ignored.faceKeys.includes(key)) return true;
+    if (Array.isArray(ignored.centroid) && ignored.centroid.length === face.embedding?.length) {
+      if (cosine(face.embedding, ignored.centroid) >= 0.68) return true;
+    }
+  }
+  return false;
+}
+
+function ignoredPeopleForSource(db, sourceId) {
+  return (db.ignoredPeople || []).filter((person) => !person.sourceId || person.sourceId === sourceId);
+}
+
+// 单张照片被判定为误识别时，只摘出这张脸；这里保存它的位置键，供后续识别直接跳过。
+function excludedFaceKeySet(db) {
+  return new Set((db.excludedFaces || []).map((item) => item?.faceKey).filter(Boolean));
+}
+
+function retainPersonNames(people, previous) {
+  const named = previous.filter((person) => person.name && !/^待确认人物\s*\d+$/.test(person.name));
+  const used = new Set();
+  for (const person of people) {
+    const currentKeys = new Set((person.hits || []).map(faceKey));
+    let best = null; let bestScore = 0;
+    for (const old of named) {
+      if (used.has(old)) continue;
+      const representative = faceKey({ assetId: old.representativeAssetId, frameIndex: old.representativeFrameIndex, box: old.representativeBox });
+      const score = (currentKeys.has(representative) ? 1 : 0) + (old.hits || []).filter((hit) => currentKeys.has(faceKey(hit))).length;
+      if (score > bestScore) { best = old; bestScore = score; }
+    }
+    // 用同一张图的具体人脸区域匹配，避免多人合影中的名称互相覆盖。
+    if (best) { person.name = best.name; used.add(best); }
+  }
+}
+
+function recognitionSummary(job) {
+  return { faces: job.faces, total: job.total, processed: job.processed, filterStats: { ...job.filterStats }, peopleCount: job.people?.length || 0, finishedAt: job.finishedAt, status: job.status };
+}
+
+async function openWithSystem(target) {
+  // Windows 对目录不能直接把路径作为进程名启动，目录统一交给 Explorer，文件则交给系统默认关联程序。
+  const command = '[Console]::OutputEncoding=[Text.Encoding]::UTF8; $ErrorActionPreference="Stop"; try { $p=[Environment]::GetEnvironmentVariable("OPEN_FILE_PATH"); if(-not (Test-Path -LiteralPath $p)){throw "文件或文件夹不存在"}; $info=New-Object System.Diagnostics.ProcessStartInfo; if((Get-Item -LiteralPath $p).PSIsContainer){$info.FileName="explorer.exe"; $info.Arguments="`"$p`""}else{$info.FileName=$p}; $info.UseShellExecute=$true; [System.Diagnostics.Process]::Start($info) | Out-Null; exit 0 } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }';
+  return new Promise((resolve, reject) => {
+    const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command], { env: { ...process.env, OPEN_FILE_PATH: target }, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
+    let errorText = '';
+    child.stderr.on('data', (chunk) => { errorText += chunk.toString('utf8'); });
+    child.on('error', reject);
+    // 只等待系统接收启动请求，不等待图片查看器或播放器退出。
+    child.on('close', (code) => code === 0 ? resolve() : reject(new Error(errorText.trim() || `系统打开失败，退出码 ${code}`)));
+  });
+}
+
+async function revealWithSystem(target) {
+  // 交给资源管理器定位并选中目标，然后把该窗口提到前台（否则窗口可能只在任务栏出现）。
+  const command = '[Console]::OutputEncoding=[Text.Encoding]::UTF8; $ErrorActionPreference="Stop"; try { $p=[Environment]::GetEnvironmentVariable("OPEN_FILE_PATH"); if(-not (Test-Path -LiteralPath $p)){throw "文件或文件夹不存在"}; $parent=[System.IO.Path]::GetDirectoryName($p); if(-not $parent){$parent=$p}; $info=New-Object System.Diagnostics.ProcessStartInfo; $info.FileName="explorer.exe"; $info.Arguments="/select,`"$p`""; $info.UseShellExecute=$true; [System.Diagnostics.Process]::Start($info) | Out-Null; Start-Sleep -Milliseconds 800; try { Add-Type -Namespace Win32Native -Name Foreground -MemberDefinition \'[DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd); [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow); [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd); [DllImport("user32.dll")] public static extern void SwitchToThisWindow(IntPtr hWnd, bool fAltTab);\' -ErrorAction SilentlyContinue; $shell=New-Object -ComObject Shell.Application; $win=$shell.Windows() | Where-Object { try { $_.Document.Folder.Self.Path -eq $parent } catch { $false } } | Select-Object -Last 1; if($win){ $h=[IntPtr]$win.HWND; [Win32Native.Foreground]::ShowWindow($h,9) | Out-Null; [Win32Native.Foreground]::BringWindowToTop($h) | Out-Null; [Win32Native.Foreground]::SwitchToThisWindow($h,$true); [Win32Native.Foreground]::SetForegroundWindow($h) | Out-Null } } catch { }; exit 0 } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }';
+  return new Promise((resolve, reject) => {
+    const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command], { env: { ...process.env, OPEN_FILE_PATH: target }, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
+    let errorText = '';
+    child.stderr.on('data', (chunk) => { errorText += chunk.toString('utf8'); });
+    child.on('error', reject);
+    child.on('close', (code) => code === 0 ? resolve() : reject(new Error(errorText.trim() || `资源管理器定位失败，退出码 ${code}`)));
+  });
+}
+
+async function runRecognitionJob(job, candidates, includeFolders) {
+  job.status = 'running';
+  const facesByIndex = new Map();
+  const errors = [];
+  const limit = Math.max(1, inference.workerCount || 4);
+  let cursor = 0;
+  const processOne = async () => {
+    while (true) {
+      if (job.cancelled) break;
+      const index = cursor++;
+      if (index >= candidates.length) break;
+      const asset = candidates[index];
+      job.current = asset.fileName;
+      job.message = `正在识别 ${job.processed + 1} / ${job.total}：${asset.fileName}`;
+      const result = await inference.analyzeAsset(asset.path, { maxVideoFrames: 16 });
+      if (job.cancelled) break;
+      job.processed += 1;
+      if (result.state === 'ok') {
+        facesByIndex.set(index, { faces: result.faces || [], filterStats: result.filterStats });
+      } else {
+        errors.push({ assetId: asset.id, path: asset.path, error: result.error || result.state });
+        job.errors = errors.length;
+      }
+      // 每处理一项保留当前进度，浏览器可以在长任务期间持续显示真实状态。
+      if (job.processed % 5 === 0 || job.processed === job.total) jobs.set(job.id, job);
+    }
+  };
+  await Promise.all(Array.from({ length: limit }, () => processOne()));
+  // 按原候选顺序合并并发结果，保持聚类行为稳定。
+  const faces = [];
+  for (let index = 0; index < candidates.length; index++) {
+    const entry = facesByIndex.get(index);
+    if (!entry) continue;
+    const asset = candidates[index];
+    for (const face of entry.faces) {
+      faces.push({ assetId: asset.id, path: asset.path, sourceId: asset.sourceId, folder: asset.folder, ...face });
+    }
+    mergeFilterStats(job.filterStats, entry.filterStats);
+    job.faces = faces.length;
+  }
+  job.errors = errors.length;
+
+  const db = await loadDb();
+  if (!db.sources.some((source) => source.id === job.sourceId)) {
+    job.status = 'cancelled'; job.message = '文件源已移除，识别结果未保存'; job.finishedAt = new Date().toISOString(); jobs.set(job.id, job); return;
+  }
+  // 识别前先剔除用户明确忽略的人脸。忽略的人不会进入新的聚类，但原始媒体和索引仍保留。
+  // excludedFaces 是按素材排除的误识别人脸（人物还留着，只是这几张不该属于他），重跑识别时同样不能聚回来。
+  const ignored = ignoredPeopleForSource(db, job.sourceId);
+  const excludedKeys = excludedFaceKeySet(db);
+  const facesForGrouping = faces.filter((face) => !ignoredFaceMatch(face, ignored) && !excludedKeys.has(faceKey(face)));
+  const ignoredCount = faces.length - facesForGrouping.length;
+  if (ignoredCount > 0) {
+    job.filterStats.filteredIgnored = Number(job.filterStats.filteredIgnored || 0) + ignoredCount;
+    job.filterStats.filtered += ignoredCount;
+    job.filterStats.accepted = Math.max(0, Number(job.filterStats.accepted || 0) - ignoredCount);
+  }
+  job.faces = facesForGrouping.length;
+
+  const clustered = clusterFaces(facesForGrouping, {
+    threshold: Number(process.env.FACE_CLUSTER_THRESHOLD || 0.48),
+    mergeThreshold: Number(process.env.FACE_CLUSTER_MERGE || 0.52),
+    folderBonus: Number(process.env.FACE_CLUSTER_FOLDER_BONUS || 0.05),
+  });
+
+  const people = clustered.map((group, index) => ({
+    id: `${job.sourceId}-person-${index + 1}`,
+    name: `待确认人物 ${index + 1}`,
+    sourceId: job.sourceId,
+    faceCount: group.faces.length,
+    assetIds: [...new Set(group.faces.map((face) => face.assetId))],
+    folders: includeFolders ? [...new Set(group.faces.map((face) => face.folder))] : [],
+    hits: group.faces.map(({ embedding, ...face }) => face),
+    centroid: group.centroid,
+    representativeAssetId: group.faces[0]?.assetId,
+    representativePath: group.faces[0]?.path,
+    representativeBox: group.faces[0]?.box,
+    representativeFrameIndex: group.faces[0]?.frameIndex,
+  }));
+  const previous = db.people.filter((person) => personBelongsToSource(person, job.sourceId, db.assets));
+  retainPersonNames(people, previous);
+  db.people = [...db.people.filter((person) => !personBelongsToSource(person, job.sourceId, db.assets)), ...people];
+  job.people = people;
+  job.errors = errors.length;
+  job.message = job.cancelled ? '识别已取消' : `识别完成：保留 ${job.faces} 张人脸，过滤模糊 ${job.filterStats.filteredBlurry} 张、过小 ${job.filterStats.filteredSmall} 张、已忽略 ${job.filterStats.filteredIgnored} 张，形成 ${people.length} 组人物`;
+  job.status = job.cancelled ? 'cancelled' : 'completed';
+  job.finishedAt = new Date().toISOString();
+  db.recognitionRuns = { ...(db.recognitionRuns || {}), [job.sourceId]: recognitionSummary(job) };
+  await saveDb(db);
+  jobs.set(job.id, job);
+}
+
+function mergeVideoFacesIntoPerson(person, faces, matchScore, sourceId) {
+  person.hits = [...(person.hits || [])];
+  const assetIds = new Set(person.assetIds || []);
+  const folders = new Set(person.folders || []);
+  for (const face of faces) {
+    const { embedding, ...hit } = face;
+    person.hits.push({ ...hit, matchScore: Number(matchScore.toFixed(4)), fromVideo: true });
+    assetIds.add(face.assetId);
+    if (face.folder != null) folders.add(face.folder);
+  }
+  person.assetIds = [...assetIds];
+  person.folders = [...folders];
+  person.faceCount = Number(person.faceCount || 0) + faces.length;
+  person.videoFaceCount = Number(person.videoFaceCount || 0) + faces.length;
+  person.sourceIds = [...new Set([...(person.sourceIds || []), sourceId])];
+}
+
+function createPersonFromVideoGroup(db, sourceId, group, index) {
+  const faces = group.faces.map(({ embedding, ...rest }) => ({ ...rest, fromVideo: true }));
+  const person = {
+    id: `${sourceId}-person-${index}`,
+    name: `待确认人物 ${index}`,
+    sourceId,
+    faceCount: faces.length,
+    assetIds: [...new Set(faces.map((face) => face.assetId))],
+    folders: [...new Set(faces.map((face) => face.folder).filter((folder) => folder != null))],
+    hits: faces,
+    centroid: group.centroid,
+    representativeAssetId: faces[0]?.assetId,
+    representativePath: faces[0]?.path,
+    representativeBox: faces[0]?.box,
+    representativeFrameIndex: faces[0]?.frameIndex,
+    sourceIds: [sourceId],
+    fromVideo: true,
+    videoFaceCount: faces.length,
+  };
+  db.people.push(person);
+  return person;
+}
+
+// 视频人物补全：只识别视频，把视频人脸增量并入现有人物分组。
+// 关键点：不重算图片人脸、不重建分组，已重命名的分组名与聚类结果保持不变。
+async function supplementVideoFaces(job, sourceId, options = {}) {
+  const maxFrames = Math.max(1, Math.min(60, Number(options.maxVideoFrames) || 16));
+  // 视频帧清晰度有限，单张脸的分数波动大，并入现有人物要求更高的相似度，宁可新建待确认组也不误并。
+  const joinThreshold = Number(options.joinThreshold || process.env.FACE_VIDEO_JOIN_THRESHOLD || 0.55);
+  const ignoreThreshold = Number(options.ignoreThreshold || 0.5);
+  const db = await loadDb();
+  const source = (db.sources || []).find((item) => item.id === sourceId);
+  if (!source) throw new Error('文件源不存在');
+  const recognized = new Set();
+  for (const person of db.people || []) {
+    if (!personBelongsToSource(person, sourceId, db.assets)) continue;
+    for (const assetId of person.assetIds || []) recognized.add(assetId);
+  }
+  // 处理过但没有可用人脸的视频（远景、背身）也要记下，否则每次点补全都会重跑一遍。
+  const doneVideoIds = new Set((db.videoSupplementRuns?.[sourceId]?.processedIds) || []);
+  const candidates = (db.assets || []).filter((asset) => asset.sourceId === sourceId && asset.type === 'video' && !recognized.has(asset.id) && !doneVideoIds.has(asset.id));
+  job.total = candidates.length;
+  job.message = candidates.length ? `准备补全 ${candidates.length} 个视频的人物` : '这些视频都已经有人物结果了';
+  if (!candidates.length) {
+    job.people = db.people; job.status = 'completed'; job.finishedAt = new Date().toISOString();
+    jobs.set(job.id, job); return;
+  }
+
+  const collected = [];
+  const errors = [];
+  let cursor = 0;
+  const limit = Math.max(1, Math.min(4, inference.workerCount || 4));
+  const processOne = async () => {
+    while (true) {
+      if (job.cancelled) return;
+      const index = cursor++;
+      if (index >= candidates.length) return;
+      const asset = candidates[index];
+      job.current = asset.fileName;
+      job.message = `视频补全 ${job.processed + 1} / ${job.total}：${asset.fileName}`;
+      const result = await inference.analyzeAsset(asset.path, { maxVideoFrames: maxFrames });
+      job.processed += 1;
+      if (result.state === 'ok') {
+        for (const face of result.faces || []) if (Array.isArray(face.embedding)) collected.push({ assetId: asset.id, path: asset.path, sourceId, folder: asset.folder, ...face });
+        mergeFilterStats(job.filterStats, result.filterStats);
+      } else {
+        errors.push({ assetId: asset.id, path: asset.path, error: result.error || result.state });
+      }
+      job.faces = collected.length;
+      job.errors = errors.length;
+      if (job.processed % 5 === 0 || job.processed === job.total) jobs.set(job.id, job);
+    }
+  };
+  await Promise.all(Array.from({ length: limit }, processOne));
+
+  // 先在视频人脸内部聚类，避免同一个人的多帧各自成组。
+  // 视频帧清晰度普遍低于照片，阈值放宽容易把不同的人糊成一组，因此比图片聚类更严格。
+  const videoGroups = clusterFaces(collected, {
+    threshold: Number(process.env.FACE_VIDEO_CLUSTER_THRESHOLD || 0.5),
+    mergeThreshold: Number(process.env.FACE_VIDEO_CLUSTER_MERGE || 0.5),
+    folderBonus: 0,
+  });
+
+  // 现有人物分组的比对向量：优先用分组的质心（不依赖图片缓存是否命中），
+  // 缓存可用时再补几张该组最清晰的真实人脸，让匹配更稳。
+  const personReps = [];
+  for (const person of db.people || []) {
+    if (!personBelongsToSource(person, sourceId, db.assets)) continue;
+    const reps = [];
+    if (Array.isArray(person.centroid)) reps.push(person.centroid);
+    const sampled = [];
+    for (const assetId of person.assetIds || []) {
+      if (sampled.length >= 5) break;
+      const asset = (db.assets || []).find((item) => item.id === assetId);
+      if (!asset || asset.type !== 'image') continue;
+      const cached = inference.cachedAsset(asset.path, { maxVideoFrames: maxFrames });
+      const faces = (cached?.faces || []).filter((face) => Array.isArray(face.embedding));
+      if (!faces.length) continue;
+      faces.sort((a, b) => (Number(b.quality?.minSide) || 0) - (Number(a.quality?.minSide) || 0));
+      sampled.push(faces[0].embedding);
+    }
+    reps.push(...sampled);
+    if (reps.length) personReps.push({ person, reps });
+  }
+  const ignoredReps = (db.ignoredPeople || [])
+    .filter((item) => item.sourceId === sourceId && Array.isArray(item.centroid))
+    .map((item) => item.centroid);
+
+  const topMean = (values, k = 3) => {
+    if (!values.length) return -1;
+    const sorted = [...values].sort((a, b) => b - a).slice(0, k);
+    return sorted.reduce((sum, value) => sum + value, 0) / sorted.length;
+  };
+  const scoreAgainst = (faces, reps) => {
+    const picked = [...faces].sort((a, b) => (Number(b.quality?.minSide) || 0) - (Number(a.quality?.minSide) || 0)).slice(0, 3);
+    const scores = [];
+    for (const face of picked) for (const rep of reps) scores.push(cosine(face.embedding, rep));
+    return topMean(scores, 3);
+  };
+
+  const joined = [];
+  const created = [];
+  // 本次补全新建的分组：同一个人会在不同视频里被拆成多个小簇，
+  // 先跟它们比一次再决定是否新建，避免同一人物反复生成。
+  const createdGroups = [];
+  const localJoinThreshold = Number(process.env.FACE_VIDEO_LOCAL_JOIN || 0.45);
+  let skipped = 0;
+  // 编号要同时避开人物分组与已忽略记录：被忽略过的编号已占用，重复使用会让新分组误显示为“已忽略”。
+  const usedIndexes = [
+    ...(db.people || []).filter((person) => (person.sourceIds || [person.sourceId]).includes(sourceId)),
+    ...(db.ignoredPeople || []).filter((person) => (person.sourceIds || [person.sourceId]).includes(sourceId)),
+  ].map((person) => Number((String(person.id || person.personId).match(/person-(\d+)$/) || [])[1] || 0));
+  let nextIndex = Math.max(0, ...usedIndexes) + 1;
+  // 大簇先处理：同一个人如果被拆成一大一小两簇，先建大簇，小簇才能在后面的比对里并进来。
+  videoGroups.sort((a, b) => (b.faces?.length || 0) - (a.faces?.length || 0));
+  for (const group of videoGroups) {
+    let best = null;
+    for (const entry of personReps) {
+      const score = scoreAgainst(group.faces, entry.reps);
+      if (!best || score > best.score) best = { person: entry.person, score };
+    }
+    const ignoredScore = ignoredReps.length ? Math.max(...ignoredReps.map((rep) => scoreAgainst(group.faces, [rep]))) : -1;
+    if (best && best.score >= joinThreshold) {
+      if (ignoredScore >= best.score) { skipped += 1; continue; }
+      mergeVideoFacesIntoPerson(best.person, group.faces, best.score, sourceId);
+      joined.push({ personId: best.person.id, personName: best.person.name, score: Number(best.score.toFixed(3)), faces: group.faces.length });
+      continue;
+    }
+    if (ignoredScore >= ignoreThreshold) { skipped += 1; continue; }
+    let local = null;
+    for (const entry of createdGroups) {
+      const score = scoreAgainst(group.faces, [entry.centroid]);
+      if (!local || score > local.score) local = { person: entry.person, score };
+    }
+    if (local && local.score >= localJoinThreshold) {
+      mergeVideoFacesIntoPerson(local.person, group.faces, local.score, sourceId);
+      joined.push({ personId: local.person.id, personName: local.person.name, score: Number(local.score.toFixed(3)), faces: group.faces.length });
+      continue;
+    }
+    const strongest = Math.max(...group.faces.map((face) => Number(face.quality?.minSide) || 0));
+    // 单帧小脸多半是误检，不新建分组，避免把候选列表铺满噪声；
+    // 只有反复出现（≥2 帧）或单张但足够大的正脸，才值得新建一组。
+    if (group.faces.length < 2 ? strongest < 200 : strongest < 96) { skipped += 1; continue; }
+    const person = createPersonFromVideoGroup(db, sourceId, group, nextIndex);
+    nextIndex += 1;
+    created.push(person.id);
+    createdGroups.push({ person, centroid: person.centroid });
+  }
+
+  job.people = db.people;
+  job.message = job.cancelled ? '视频补全已取消，已完成的视频结果已保存' : `视频补全完成：新增 ${created.length} 组，${joined.length} 组并入现有人物`;
+  job.status = job.cancelled ? 'cancelled' : 'completed';
+  job.finishedAt = new Date().toISOString();
+  job.summary = { videos: candidates.length, videoFaces: collected.length, videoGroups: videoGroups.length, joined: joined.length, created: created.length, skipped, errors: errors.length, joinedDetail: joined, createdIds: created };
+  db.recognitionRuns = { ...(db.recognitionRuns || {}), [sourceId]: recognitionSummary(job) };
+  db.videoSupplementRuns = {
+    ...(db.videoSupplementRuns || {}),
+    [sourceId]: { processedIds: [...new Set([...doneVideoIds, ...candidates.map((asset) => asset.id)])], finishedAt: job.finishedAt },
+  };
+  await saveDb(db);
+  jobs.set(job.id, job);
+}
+
+function recountSourceCounts(db, source) {
+  const assets = (db.assets || []).filter((asset) => asset.sourceId === source.id);
+  source.counts = { images: 0, videos: 0, raw: 0, unsupported: 0, errors: 0 };
+  for (const asset of assets) {
+    source.counts[asset.type === 'video' ? 'videos' : 'images'] += 1;
+    if (rawExt.has(String(asset.extension || path.extname(asset.path)).toLowerCase())) source.counts.raw += 1;
+  }
+}
+
+async function executeOrganization(db, value) {
+  const plan = await inspectOrganizationRequest(db, value);
+  if (plan.error) return { error: plan.error, status: plan.status };
+  if (plan.items.some((item) => item.requiresCategoryChoice)) return { error: '有媒体命中多个分类，请先逐项选择目标分类', status: 400 };
+  const reuseRequired = [...new Set(plan.items.filter((item) => item.requiresFolderReuse).map((item) => item.selectedCategoryId))];
+  if (reuseRequired.length) return { error: '目标分类文件夹已存在但尚未关联，请确认后再复用', status: 409, requiresFolderReuse: reuseRequired };
+  const ready = plan.items.filter((item) => !item.fileConflict);
+  const skipped = plan.items.filter((item) => item.fileConflict);
+  if (!ready.length) return { moved: [], skipped: skipped.map((item) => ({ fileName: item.fileName, reason: '目标已存在同名文件或该文件已在目标位置' })), failed: [], message: '没有可移动的媒体' };
+
+  const operation = {
+    id: crypto.randomUUID(),
+    kind: 'person-category-move',
+    targetRoot: plan.targetRoot,
+    createdAt: new Date().toISOString(),
+    status: 'running',
+    files: plan.items.map((item) => {
+      const oldAsset = db.assets.find((asset) => asset.id === item.assetId);
+      const oldSource = db.sources.find((source) => source.id === item.sourceId);
+      return { assetId: item.assetId, oldAsset: structuredClone(oldAsset), oldSourceSnapshot: structuredClone(oldSource), sourceId: item.sourceId, targetPath: item.targetPath, personId: item.selectedCategoryId, status: item.fileConflict ? 'skipped' : 'pending', error: item.fileConflict ? '目标已存在同名文件或该文件已在目标位置' : null };
+    }),
+  };
+  db.organizationMoves = [...(db.organizationMoves || []), operation];
+  await saveDb(db);
+
+  for (const file of operation.files.filter((item) => item.status === 'pending')) {
+    const current = db.assets.find((asset) => asset.id === file.assetId);
+    const person = db.people.find((item) => item.id === file.personId);
+    if (!current || !person) { file.status = 'failed'; file.error = '媒体或人物分类已变化'; await saveDb(db); continue; }
+    const targetRoot = plan.targetRoot;
+    const folderPath = path.dirname(file.targetPath);
+    const bindingId = folderBindingId(person.id, targetRoot);
+    let binding = db.organizationFolders.find((item) => item.id === bindingId);
+    if (!binding) {
+      binding = { id: bindingId, personId: person.id, name: person.name || '待确认人物', targetRoot, folderPath, sourceId: `organized-${bindingId}`, createdAt: new Date().toISOString() };
+      db.organizationFolders.push(binding);
+    }
+    const destinationSource = ensureManagedCategorySource(db, binding, person);
+    const oldSource = db.sources.find((item) => item.id === current.sourceId);
+    const beforeMove = JSON.stringify(db);
+    try {
+      await fs.mkdir(folderPath, { recursive: true });
+      await fs.access(file.targetPath).then(() => { throw new Error('目标已有同名文件'); }, (error) => { if (error.message === '目标已有同名文件') throw error; });
+      await moveFileAcrossVolumes(current.path, file.targetPath);
+      const suffix = path.relative(folderPath, file.targetPath);
+      const updated = { ...current, id: id(file.targetPath), path: file.targetPath, sourceId: destinationSource.id, relativePath: suffix, folder: path.dirname(suffix) === '.' ? '.' : path.dirname(suffix), organizationOwnerCategoryId: person.id, organizedAt: new Date().toISOString() };
+      addSourceExclusions(db, current.sourceId, folderPath);
+      replaceAssetInDb(db, current, updated);
+      if (oldSource) recountSourceCounts(db, oldSource);
+      recountSourceCounts(db, destinationSource);
+      file.newAssetId = updated.id;
+      file.destinationSourceId = destinationSource.id;
+      file.status = 'moved';
+      file.error = null;
+      await saveDb(db);
+    } catch (error) {
+      // 索引落盘失败时把文件移回原位，并恢复本项操作前的内存数据。
+      if (await fs.access(file.targetPath).then(() => true, () => false) && !(await fs.access(current.path).then(() => true, () => false))) {
+        await fs.mkdir(path.dirname(current.path), { recursive: true }).catch(() => {});
+        await moveFileAcrossVolumes(file.targetPath, current.path).catch(() => {});
+      }
+      const restored = JSON.parse(beforeMove);
+      for (const key of Object.keys(db)) delete db[key];
+      Object.assign(db, restored);
+      const currentOperation = db.organizationMoves.find((item) => item.id === operation.id);
+      const currentFile = currentOperation.files.find((item) => item.assetId === file.assetId);
+      currentFile.status = 'failed'; currentFile.error = error.message;
+      await saveDb(db).catch(() => {});
+    }
+  }
+
+  const savedOperation = db.organizationMoves.find((item) => item.id === operation.id);
+  const moved = savedOperation.files.filter((item) => item.status === 'moved');
+  const failed = savedOperation.files.filter((item) => item.status === 'failed').map((item) => ({ fileName: item.oldAsset?.fileName, reason: item.error }));
+  savedOperation.status = failed.length ? (moved.length ? 'partial' : 'failed') : 'completed';
+  savedOperation.finishedAt = new Date().toISOString();
+  await saveDb(db);
+  return {
+    operationId: savedOperation.id,
+    moved: moved.map((item) => ({ fileName: item.oldAsset.fileName, targetPath: item.targetPath, personId: item.personId })),
+    skipped: skipped.map((item) => ({ fileName: item.fileName, reason: '目标已存在同名文件或该文件已在目标位置' })),
+    failed,
+    status: savedOperation.status,
+  };
+}
+
+async function undoOrganization(db, operationId) {
+  const operation = (db.organizationMoves || []).find((item) => item.id === operationId);
+  if (!operation) return { error: '整理记录不存在', status: 404 };
+  if (!['completed', 'partial'].includes(operation.status)) return { error: '该整理操作当前不能撤销', status: 409 };
+  const results = [];
+  for (const file of [...operation.files].reverse().filter((item) => item.status === 'moved')) {
+    const current = (db.assets || []).find((asset) => asset.id === file.newAssetId);
+    if (!current || !(await fs.access(file.targetPath).then(() => true, () => false))) { results.push({ path: file.targetPath, status: 'failed', reason: '目標文件不存在或索引已变化' }); continue; }
+    if (await fs.access(file.oldAsset.path).then(() => true, () => false)) { results.push({ path: file.oldAsset.path, status: 'skipped', reason: '原位置已有同名文件，未覆盖' }); continue; }
+    const beforeUndo = JSON.stringify(db);
+    try {
+      await fs.mkdir(path.dirname(file.oldAsset.path), { recursive: true });
+      await moveFileAcrossVolumes(file.targetPath, file.oldAsset.path);
+      let oldSource = db.sources.find((source) => source.id === file.sourceId);
+      if (!oldSource) { oldSource = structuredClone(file.oldSourceSnapshot); db.sources.push(oldSource); }
+      const restoredAsset = { ...file.oldAsset };
+      replaceAssetInDb(db, current, restoredAsset);
+      const destinationSource = db.sources.find((source) => source.id === current.sourceId);
+      if (destinationSource) recountSourceCounts(db, destinationSource);
+      recountSourceCounts(db, oldSource);
+      file.status = 'undone';
+      await saveDb(db);
+      results.push({ path: file.oldAsset.path, status: 'undone' });
+    } catch (error) {
+      if (await fs.access(file.oldAsset.path).then(() => true, () => false) && !(await fs.access(file.targetPath).then(() => true, () => false))) {
+        await moveFileAcrossVolumes(file.oldAsset.path, file.targetPath).catch(() => {});
+      }
+      const restored = JSON.parse(beforeUndo);
+      for (const key of Object.keys(db)) delete db[key];
+      Object.assign(db, restored);
+      results.push({ path: file.oldAsset.path, status: 'failed', reason: error.message });
+    }
+  }
+  const updatedOperation = db.organizationMoves.find((item) => item.id === operationId);
+  const remaining = updatedOperation.files.filter((item) => item.status === 'moved').length;
+  updatedOperation.status = remaining ? 'partial' : 'undone';
+  updatedOperation.undoneAt = remaining ? null : new Date().toISOString();
+  await saveDb(db);
+  return { operationId, status: updatedOperation.status, results };
+}
+
+async function createOrganizationFolder(db, value) {
+  const person = (db.people || []).find((item) => item.id === value.personId);
+  if (!person) return { error: '人物分类不存在', status: 404 };
+  if (typeof value.targetRoot !== 'string' || !value.targetRoot || !path.isAbsolute(value.targetRoot)) return { error: '请选择有效的目标根目录', status: 400 };
+  const targetRoot = path.resolve(value.targetRoot);
+  if (!(await fs.stat(targetRoot).then((stat) => stat.isDirectory(), () => false))) return { error: '目标根目录不存在或不是文件夹', status: 400 };
+  const nameError = validateWindowsFileName(person.name || '待确认人物');
+  if (nameError) return { error: `人物分类不能用作文件夹名称：${nameError}`, status: 400 };
+  const folderPath = path.resolve(targetRoot, person.name || '待确认人物');
+  const bindingId = folderBindingId(person.id, targetRoot);
+  let binding = (db.organizationFolders || []).find((item) => item.id === bindingId);
+  const folderExists = await fs.stat(folderPath).then((stat) => stat.isDirectory(), () => false);
+  if (folderExists && !binding && !value.reuseExisting) return { error: '目标文件夹已存在，请确认是否复用', status: 409, requiresFolderReuse: true };
+  if (!binding) {
+    binding = { id: bindingId, personId: person.id, name: person.name || '待确认人物', targetRoot, folderPath, sourceId: `organized-${bindingId}`, createdAt: new Date().toISOString() };
+    db.organizationFolders.push(binding);
+  }
+  await fs.mkdir(folderPath, { recursive: true });
+  const source = ensureManagedCategorySource(db, binding, person);
+  addSourceExclusions(db, null, folderPath);
+  await saveDb(db);
+  return { folderPath, sourceId: source.id, db };
+}
+
+// —— 人物所在文件夹聚合 & 文件夹级移动/复制 ——
+function folderWithin(folder, base) {
+  const f = String(folder || '.').replace(/[\\/]+$/, '') || '.';
+  const b = String(base || '.').replace(/[\\/]+$/, '') || '.';
+  if (b === '.') return f === '.';
+  const fl = f.toLowerCase(); const bl = b.toLowerCase();
+  return fl === bl || fl.startsWith(`${bl}\\`) || fl.startsWith(`${bl}/`);
+}
+
+function personFolderSummary(db, person) {
+  const assets = (db.assets || []).filter((asset) => (person.assetIds || []).includes(asset.id));
+  const groups = new Map();
+  for (const asset of assets) {
+    const key = `${asset.sourceId}|${asset.folder || '.'}`;
+    if (!groups.has(key)) groups.set(key, { sourceId: asset.sourceId, folder: asset.folder || '.', hit: 0 });
+    groups.get(key).hit += 1;
+  }
+  const owners = new Map();
+  for (const item of db.people || []) for (const assetId of item.assetIds || []) {
+    if (!owners.has(assetId)) owners.set(assetId, new Set());
+    owners.get(assetId).add(item.id);
+  }
+  const ignored = new Set((db.ignoredPeople || []).map((item) => item.personId || item.id));
+  const rows = [];
+  for (const group of groups.values()) {
+    const source = (db.sources || []).find((item) => item.id === group.sourceId);
+    if (!source) continue;
+    const bucket = (db.assets || []).filter((asset) => asset.sourceId === group.sourceId && folderWithin(asset.folder || '.', group.folder));
+    const otherIds = new Set();
+    for (const asset of bucket) for (const pid of owners.get(asset.id) || []) if (pid !== person.id && !ignored.has(pid)) otherIds.add(pid);
+    const otherNames = [...otherIds].map((pid) => (db.people || []).find((item) => item.id === pid)?.name || '待确认人物');
+    rows.push({ sourceId: group.sourceId, sourceLabel: source.label || source.path, folder: group.folder, displayName: group.folder === '.' ? '根目录' : group.folder, isRoot: group.folder === '.' || group.folder === '', hit: group.hit, total: bucket.length, others: otherNames.length, otherNames, canTransfer: group.folder !== '.' && group.folder !== '' });
+  }
+  rows.sort((a, b) => b.total - a.total);
+  return { personId: person.id, name: person.name || '待确认人物', faceCount: person.faceCount || 0, mediaCount: assets.length, folders: rows };
+}
+
+function ensureExportedFolderSource(db, folderPath, label, personId) {
+  const key = path.resolve(folderPath).toLowerCase();
+  let source = (db.sources || []).find((item) => path.resolve(item.path).toLowerCase() === key);
+  if (!source) {
+    source = { id: `exported-${id(key)}`, path: folderPath, label, kind: 'organized-category', categoryId: personId, createdAt: new Date().toISOString(), scannedAt: new Date().toISOString(), counts: { images: 0, videos: 0, raw: 0, unsupported: 0, errors: 0 }, excludedPaths: [] };
+    db.sources.push(source);
+  }
+  source.path = folderPath; source.label = label; source.kind = 'organized-category'; source.categoryId = personId;
+  return source;
+}
+
+async function copyFileSafely(sourcePath, targetPath) {
+  const tempPath = `${targetPath}.${crypto.randomUUID()}.copying`;
+  const sourceStat = await fs.stat(sourcePath);
+  const hash = crypto.createHash('sha256');
+  try {
+    const checksum = new Transform({ transform(chunk, encoding, callback) { hash.update(chunk); callback(null, chunk); } });
+    await pipeline(fsSync.createReadStream(sourcePath), checksum, fsSync.createWriteStream(tempPath, { flags: 'wx' }));
+    const copiedStat = await fs.stat(tempPath);
+    if (copiedStat.size !== sourceStat.size) throw new Error('复制后的文件大小不一致');
+    const sourceHash = hash.digest('hex');
+    const targetHash = crypto.createHash('sha256');
+    for await (const chunk of fsSync.createReadStream(tempPath)) targetHash.update(chunk);
+    if (targetHash.digest('hex') !== sourceHash) throw new Error('复制校验失败');
+    await fs.rename(tempPath, targetPath);
+  } catch (error) {
+    await fs.unlink(tempPath).catch(() => {});
+    throw error;
+  }
+}
+
+async function uniqueTargetPath(dir, fileName) {
+  const ext = path.extname(fileName); const base = path.basename(fileName, ext);
+  let candidate = path.join(dir, fileName);
+  for (let n = 1; n < 1000; n += 1) {
+    if (!(await fs.access(candidate).then(() => true, () => false))) return candidate;
+    candidate = path.join(dir, `${base} (${n})${ext}`);
+  }
+  throw new Error(`无法为 ${fileName} 生成可用的目标文件名`);
+}
+
+async function listFolderFiles(dir, base = dir, out = []) {
+  let entries;
+  try { entries = await fs.readdir(dir, { withFileTypes: true }); } catch { return out; }
+  for (const entry of entries) {
+    if (entry.name.startsWith('.')) continue;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) { await listFolderFiles(full, base, out); continue; }
+    out.push({ full, relative: path.relative(base, full) });
+  }
+  return out;
+}
+
+async function pruneEmptyDirectories(dir) {
+  let entries;
+  try { entries = await fs.readdir(dir, { withFileTypes: true }); } catch { return; }
+  for (const entry of entries) if (entry.isDirectory()) await pruneEmptyDirectories(path.join(dir, entry.name));
+  try { const left = await fs.readdir(dir); if (!left.length) await fs.rmdir(dir); } catch { /* 目录可能已被占用或不存在 */ }
+}
+
+async function transferFolders(db, value) {
+  const person = (db.people || []).find((item) => item.id === value.personId);
+  if (!person) return { error: '人物分类不存在', status: 404 };
+  const mode = value.mode === 'copy' ? 'copy' : 'move';
+  const keepName = value.keepName !== false;
+  if (typeof value.targetRoot !== 'string' || !value.targetRoot || !path.isAbsolute(value.targetRoot)) return { error: '请选择有效的目标位置', status: 400 };
+  const targetRoot = path.resolve(value.targetRoot);
+  if (!(await fs.stat(targetRoot).then((stat) => stat.isDirectory(), () => false))) return { error: '目标位置不存在或不是文件夹', status: 400 };
+  const entries = Array.isArray(value.folders) ? value.folders : [];
+  if (!entries.length) return { error: '请先选择文件夹', status: 400 };
+  if (entries.length > 20) return { error: '单次最多处理 20 个文件夹', status: 400 };
+
+  const plans = [];
+  for (const entry of entries) {
+    const source = (db.sources || []).find((item) => item.id === entry.sourceId);
+    if (!source) return { error: '文件源不存在，请刷新后重试', status: 404 };
+    if (source.kind === 'organized-category') return { error: '整理目录中的文件夹不能再整体处理', status: 400 };
+    const relative = String(entry.folder || '').trim();
+    if (!relative || relative === '.' || relative === '\\') return { error: '根目录不能整体处理，请改用按照片', status: 400 };
+    const srcDir = path.resolve(source.path, relative);
+    if (!isWithin(srcDir, source.path) || srcDir.toLowerCase() === path.resolve(source.path).toLowerCase()) return { error: `文件夹路径无效：${relative}`, status: 400 };
+    if (!(await fs.stat(srcDir).then((stat) => stat.isDirectory(), () => false))) return { error: `文件夹不存在：${relative}`, status: 404 };
+    if (activeJobForSource(source.id)) return { error: `文件源正在识别人脸，请完成后再处理：${source.label || source.path}`, status: 409 };
+    const name = path.basename(srcDir);
+    const destDir = keepName ? path.resolve(targetRoot, name) : targetRoot;
+    if (destDir.toLowerCase() === srcDir.toLowerCase()) return { error: '目标位置和原位置相同', status: 400 };
+    if (isWithin(destDir, srcDir)) return { error: '不能把文件夹放进它自己里面', status: 400 };
+    if (keepName && plans.some((plan) => plan.destDir.toLowerCase() === destDir.toLowerCase())) return { error: `两个文件夹会落到同一位置：${name}`, status: 409 };
+    if (keepName && mode === 'move' && await fs.stat(destDir).then((stat) => stat.isDirectory(), () => false)) return { error: `目标位置已有同名文件夹：${name}`, status: 409 };
+    plans.push({ source, relative, srcDir, destDir, name });
+  }
+
+  const operation = mode === 'move' ? { id: crypto.randomUUID(), kind: 'person-folder-move', targetRoot, createdAt: new Date().toISOString(), status: 'running', files: [] } : null;
+  if (operation) db.organizationMoves = [...(db.organizationMoves || []), operation];
+  const results = [];
+  for (const plan of plans) {
+    const affected = (db.assets || []).filter((asset) => asset.sourceId === plan.source.id && folderWithin(asset.folder || '.', plan.relative));
+    const files = await listFolderFiles(plan.srcDir);
+    const result = { folder: plan.relative, name: plan.name, sourceId: plan.source.id, files: files.length, moved: 0, copied: 0, skipped: 0, failed: 0, errors: [] };
+    await fs.mkdir(plan.destDir, { recursive: true });
+    const pathMap = new Map();
+    for (const file of files) {
+      const targetPath = path.join(plan.destDir, file.relative);
+      await fs.mkdir(path.dirname(targetPath), { recursive: true }).catch(() => {});
+      try {
+        if (await fs.access(targetPath).then(() => true, () => false)) { result.skipped += 1; result.errors.push(`${file.relative}：目标已存在同名文件`); continue; }
+        if (mode === 'move') await moveFileAcrossVolumes(file.full, targetPath); else await copyFileSafely(file.full, targetPath);
+        pathMap.set(path.resolve(file.full).toLowerCase(), targetPath);
+        if (mode === 'move') result.moved += 1; else result.copied += 1;
+      } catch (error) { result.failed += 1; result.errors.push(`${file.relative}：${error.message}`); }
+    }
+    if (mode === 'move') { await pruneEmptyDirectories(plan.srcDir); addSourceExclusions(db, plan.source.id, plan.srcDir); }
+    const destinationSource = ensureExportedFolderSource(db, plan.destDir, plan.name, person.id);
+    if (mode === 'move') {
+      for (const asset of affected) {
+        const newPath = pathMap.get(path.resolve(asset.path).toLowerCase());
+        if (!newPath) continue;
+        const rel = path.relative(plan.destDir, newPath);
+        const updated = { ...asset, id: id(newPath), path: newPath, sourceId: destinationSource.id, relativePath: rel, folder: path.dirname(rel) === '.' ? '.' : path.dirname(rel), organizationOwnerCategoryId: person.id, organizedAt: new Date().toISOString() };
+        db.assets = (db.assets || []).map((item) => item.id === asset.id ? updated : item);
+        updateAssetPathReferences(db, asset, updated);
+        if (operation) operation.files.push({ assetId: asset.id, oldAsset: structuredClone(asset), oldSourceSnapshot: structuredClone(plan.source), sourceId: asset.sourceId, targetPath: newPath, personId: person.id, newAssetId: updated.id, status: 'moved', error: null });
+      }
+    }
+    let images = 0; let videos = 0; let raw = 0;
+    for (const newPath of pathMap.values()) {
+      const type = typeOf(newPath);
+      if (!type) continue;
+      if (type === 'image') images += 1; else videos += 1;
+      if (rawExt.has(path.extname(newPath).toLowerCase())) raw += 1;
+      const existing = (db.assets || []).find((item) => item.id === id(newPath));
+      const rel = path.relative(plan.destDir, newPath);
+      if (existing) { existing.sourceId = destinationSource.id; continue; }
+      const stat = await fs.stat(newPath).catch(() => null);
+      db.assets.push({ id: id(newPath), path: newPath, relativePath: rel, folder: path.dirname(rel) === '.' ? '.' : path.dirname(rel), fileName: path.basename(newPath), type, extension: path.extname(newPath).toLowerCase(), size: stat?.size || 0, modifiedAt: stat?.mtime?.toISOString?.() || new Date().toISOString(), sourceId: destinationSource.id });
+    }
+    destinationSource.counts = { images, videos, raw, unsupported: 0, errors: 0 };
+    destinationSource.scannedAt = new Date().toISOString();
+    recountSourceCounts(db, plan.source);
+    results.push(result);
+  }
+  rebuildFolders(db);
+  if (operation) {
+    const moved = operation.files.filter((item) => item.status === 'moved').length;
+    operation.status = moved ? 'completed' : 'failed';
+    operation.finishedAt = new Date().toISOString();
+  }
+  await saveDb(db);
+  return {
+    mode,
+    operationId: operation?.id || null,
+    folders: results,
+    moved: results.reduce((sum, item) => sum + item.moved, 0),
+    copied: results.reduce((sum, item) => sum + item.copied, 0),
+    skipped: results.reduce((sum, item) => sum + item.skipped, 0),
+    failed: results.reduce((sum, item) => sum + item.failed, 0),
+  };
+}
+
+async function copyPersonPhotos(db, value) {
+  const person = (db.people || []).find((item) => item.id === value.personId);
+  if (!person) return { error: '人物分类不存在', status: 404 };
+  if (typeof value.targetRoot !== 'string' || !value.targetRoot || !path.isAbsolute(value.targetRoot)) return { error: '请选择有效的目标位置', status: 400 };
+  const targetRoot = path.resolve(value.targetRoot);
+  if (!(await fs.stat(targetRoot).then((stat) => stat.isDirectory(), () => false))) return { error: '目标位置不存在或不是文件夹', status: 400 };
+  const assets = (db.assets || []).filter((asset) => (person.assetIds || []).includes(asset.id));
+  if (!assets.length) return { error: '该人物没有可复制的照片', status: 400 };
+  if (assets.length > 500) return { error: '单次最多复制 500 张，请分批操作', status: 400 };
+  const destinationSource = ensureExportedFolderSource(db, targetRoot, path.basename(targetRoot) || '复制目标', person.id);
+  let copied = 0; let skipped = 0; let failed = 0; const errors = [];
+  for (const asset of assets) {
+    try {
+      if (!(await fs.access(asset.path).then(() => true, () => false))) { failed += 1; errors.push(`${asset.fileName}：源文件不存在`); continue; }
+      const targetPath = await uniqueTargetPath(targetRoot, asset.fileName);
+      await copyFileSafely(asset.path, targetPath);
+      copied += 1;
+      if (!(db.assets || []).some((item) => item.id === id(targetPath))) {
+        const stat = await fs.stat(targetPath).catch(() => null);
+        db.assets.push({ id: id(targetPath), path: targetPath, relativePath: path.basename(targetPath), folder: '.', fileName: path.basename(targetPath), type: asset.type, extension: path.extname(targetPath).toLowerCase(), size: stat?.size || asset.size || 0, modifiedAt: stat?.mtime?.toISOString?.() || new Date().toISOString(), sourceId: destinationSource.id });
+      }
+    } catch (error) { failed += 1; errors.push(`${asset.fileName}：${error.message}`); }
+  }
+  recountSourceCounts(db, destinationSource);
+  rebuildFolders(db);
+  await saveDb(db);
+  return { mode: 'copy', copied, skipped, failed, errors, folders: [{ folder: '.', name: path.basename(targetRoot), files: assets.length, copied, skipped, failed }] };
+}
+
+async function uniqueTargetDir(dir, dirName) {
+  let candidate = path.join(dir, dirName);
+  for (let n = 1; n < 1000; n += 1) {
+    if (!(await fs.access(candidate).then(() => true, () => false))) return candidate;
+    candidate = path.join(dir, `${dirName} (${n})`);
+  }
+  throw new Error(`无法为 ${dirName} 生成可用的目标文件夹名`);
+}
+
+async function copyDirectoryTree(srcDir, destDir) {
+  const files = await listFolderFiles(srcDir);
+  for (const file of files) {
+    const target = path.join(destDir, file.relative);
+    await fs.mkdir(path.dirname(target), { recursive: true });
+    await copyFileSafely(file.full, target);
+  }
+  return files.length;
+}
+
+async function moveDirectoryTree(srcDir, destDir) {
+  try { await fs.rename(srcDir, destDir); return []; } catch (error) { if (error.code !== 'EXDEV') throw error; }
+  const files = await listFolderFiles(srcDir);
+  const failures = [];
+  for (const file of files) {
+    const target = path.join(destDir, file.relative);
+    try {
+      await fs.mkdir(path.dirname(target), { recursive: true });
+      await moveFileAcrossVolumes(file.full, target);
+    } catch (error) { failures.push(`${file.relative}：${error.message}`); }
+  }
+  await pruneEmptyDirectories(srcDir);
+  return failures;
+}
+
+async function transferEntries(db, value) {
+  // 浏览区通用移动/复制：按绝对路径处理文件或整个文件夹，并同步索引。
+  const mode = value.mode === 'copy' ? 'copy' : 'move';
+  if (typeof value.targetDir !== 'string' || !value.targetDir || !path.isAbsolute(value.targetDir)) return { error: '请选择目标文件夹', status: 400 };
+  const targetDir = path.resolve(value.targetDir);
+  if (!(await fs.stat(targetDir).then((stat) => stat.isDirectory(), () => false))) return { error: '目标文件夹不存在或不是文件夹', status: 400 };
+  const destSource = (db.sources || []).find((source) => isWithin(targetDir, source.path));
+  if (!destSource) return { error: '目标文件夹不在已索引的文件源里，请先把它添加为文件源', status: 400 };
+  const picked = Array.isArray(value.items) ? value.items : [];
+  if (!picked.length) return { error: '请先选择要处理的文件或文件夹', status: 400 };
+  if (picked.length > 200) return { error: '单次最多处理 200 项，请分批操作', status: 400 };
+
+  const plans = [];
+  let renamedCount = 0;
+  for (const item of picked) {
+    if (!item || typeof item.path !== 'string' || !path.isAbsolute(item.path)) return { error: `路径无效：${item && item.path ? String(item.path).slice(0, 160) : '（空路径）'}`, status: 400 };
+    const srcPath = path.resolve(item.path);
+    const stat = await fs.stat(srcPath).catch(() => null);
+    if (!stat) return { error: `文件不存在：${path.basename(srcPath)}`, status: 404 };
+    const isDir = stat.isDirectory();
+    if (isDir && isWithin(targetDir, srcPath)) return { error: `不能把「${path.basename(srcPath)}」放进它自己里面`, status: 400 };
+    if (!isDir && path.dirname(srcPath).toLowerCase() === targetDir.toLowerCase()) return { error: `「${path.basename(srcPath)}」就在这个文件夹里`, status: 400 };
+    if (isDir && path.dirname(srcPath).toLowerCase() === targetDir.toLowerCase()) return { error: `「${path.basename(srcPath)}」就在这个文件夹里`, status: 400 };
+    if (plans.some((plan) => plan.srcPath.toLowerCase() === srcPath.toLowerCase())) continue;
+    if (plans.some((plan) => plan.isDir && isWithin(srcPath, plan.srcPath))) continue; // 父文件夹已包含，跳过子项
+    let destPath = path.join(targetDir, path.basename(srcPath));
+    if (await fs.access(destPath).then(() => true, () => false)) {
+      destPath = isDir ? await uniqueTargetDir(targetDir, path.basename(srcPath)) : await uniqueTargetPath(targetDir, path.basename(srcPath));
+      renamedCount += 1;
+    }
+    plans.push({ srcPath, destPath, isDir });
+  }
+  if (!plans.length) return { error: '没有需要处理的项目', status: 400 };
+
+  const operation = mode === 'move' ? { id: crypto.randomUUID(), kind: 'browse-move', targetDir, createdAt: new Date().toISOString(), status: 'running', files: [] } : null;
+  if (operation) db.organizationMoves = [...(db.organizationMoves || []), operation];
+
+  const mappings = [];
+  const errors = [];
+  let done = 0;
+  let failed = 0;
+  for (const plan of plans) {
+    try {
+      if (plan.isDir) {
+        const before = (await listFolderFiles(plan.srcPath)).map((file) => file.relative);
+        if (mode === 'move') {
+          const failures = await moveDirectoryTree(plan.srcPath, plan.destPath);
+          for (const reason of failures) { failed += 1; errors.push(reason); }
+          if (failures.length) {
+            const stillThere = new Set((await listFolderFiles(plan.srcPath)).map((file) => file.relative));
+            for (const relative of before) if (!stillThere.has(relative)) mappings.push({ src: path.join(plan.srcPath, relative), dest: path.join(plan.destPath, relative) });
+            continue;
+          }
+          for (const relative of before) mappings.push({ src: path.join(plan.srcPath, relative), dest: path.join(plan.destPath, relative) });
+          done += 1;
+        } else {
+          const count = await copyDirectoryTree(plan.srcPath, plan.destPath);
+          done += 1;
+          for (const relative of before) mappings.push({ src: path.join(plan.srcPath, relative), dest: path.join(plan.destPath, relative), copyOnly: true, count });
+        }
+      } else {
+        await fs.mkdir(path.dirname(plan.destPath), { recursive: true });
+        if (mode === 'move') await moveFileAcrossVolumes(plan.srcPath, plan.destPath);
+        else await copyFileSafely(plan.srcPath, plan.destPath);
+        mappings.push({ src: plan.srcPath, dest: plan.destPath, copyOnly: mode === 'copy' });
+        done += 1;
+      }
+    } catch (error) {
+      failed += 1;
+      errors.push(`${path.basename(plan.srcPath)}：${error.message}`);
+    }
+  }
+
+  const touchedSources = new Set();
+  for (const mapping of mappings) {
+    if (mapping.copyOnly) {
+      if ((db.assets || []).some((asset) => path.resolve(asset.path).toLowerCase() === mapping.dest.toLowerCase())) continue;
+      const type = typeOf(mapping.dest);
+      if (!type) continue;
+      const stat = await fs.stat(mapping.dest).catch(() => null);
+      db.assets.push(assetRecordFor(destSource, mapping.dest, stat, type));
+      touchedSources.add(destSource.id);
+      continue;
+    }
+    const asset = (db.assets || []).find((item) => path.resolve(item.path).toLowerCase() === mapping.src.toLowerCase());
+    if (!asset) continue;
+    const type = typeOf(mapping.dest) || asset.type;
+    const stat = await fs.stat(mapping.dest).catch(() => null);
+    const updated = assetRecordFor(destSource, mapping.dest, stat, type, asset);
+    updated.organizationOwnerCategoryId = asset.organizationOwnerCategoryId;
+    db.assets = (db.assets || []).map((item) => item.id === asset.id ? updated : item);
+    updateAssetPathReferences(db, asset, updated);
+    if (operation) operation.files.push({ assetId: asset.id, oldAsset: structuredClone(asset), oldSourceSnapshot: structuredClone(db.sources.find((source) => source.id === asset.sourceId) || {}), sourceId: asset.sourceId, targetPath: mapping.dest, newAssetId: updated.id, status: 'moved', error: null });
+    touchedSources.add(destSource.id);
+    const source = db.sources.find((item) => item.id === asset.sourceId);
+    if (source) touchedSources.add(source.id);
+    refreshRecognitionRunAfterAssetChange(db, asset.sourceId);
+  }
+  for (const sourceId of touchedSources) {
+    const source = db.sources.find((item) => item.id === sourceId);
+    if (source) recountSourceCounts(db, source);
+  }
+  rebuildFolders(db);
+  // 文件夹被整体移走后，SMB 客户端仍可能把旧名字列举出来，先在原位置屏蔽。
+  if (mode === 'move') {
+    for (const plan of plans) {
+      if (!plan.isDir) continue;
+      const srcSource = (db.sources || []).find((source) => isWithin(plan.srcPath, source.path));
+      if (srcSource) rememberDeletedDir(srcSource.id, path.relative(srcSource.path, plan.srcPath));
+    }
+  }
+  if (operation) {
+    operation.status = operation.files.length ? 'completed' : 'failed';
+    operation.finishedAt = new Date().toISOString();
+  }
+  await saveDb(db);
+  return { mode, operationId: operation?.id || null, targetDir, moved: mode === 'move' ? done : 0, copied: mode === 'copy' ? done : 0, failed, renamed: renamedCount, errors: errors.slice(0, 20), folder: path.basename(targetDir) };
+}
+
+function assetRecordFor(source, filePath, stat, type, previous = null) {
+  const relative = path.relative(source.path, filePath);
+  return {
+    ...(previous || {}),
+    id: id(filePath),
+    path: filePath,
+    relativePath: relative,
+    folder: path.dirname(relative) === '.' ? '.' : path.dirname(relative),
+    fileName: path.basename(filePath),
+    type,
+    extension: path.extname(filePath).toLowerCase(),
+    size: stat?.size || previous?.size || 0,
+    modifiedAt: stat?.mtime?.toISOString?.() || previous?.modifiedAt || new Date().toISOString(),
+    sourceId: source.id,
+  };
+}
+
+const server = http.createServer(async (req, res) => {
+  try {
+    res.acceptGzip = /\bgzip\b/.test(String(req.headers['accept-encoding'] || ''));
+    const db = await loadDb();
+    const url = new URL(req.url, 'http://localhost');
+    if (url.pathname.startsWith('/api/') && !url.pathname.startsWith('/api/media') && !url.pathname.startsWith('/api/thumbnail') && !url.pathname.startsWith('/api/face-preview')) apiLog(`${new Date().toISOString()} ${req.method} ${url.pathname}${url.search}\n`);
+    if (req.method === 'GET' && url.pathname === '/api/index') {
+      const tag = `"r${dbRevision}-${(db.assets || []).length}"`;
+      if (req.headers['if-none-match'] === tag) { res.writeHead(304, { etag: tag, 'cache-control': 'no-cache' }); return res.end(); }
+      const payloads = indexPayloads(db);
+      const useGzip = /\bgzip\b/.test(String(req.headers['accept-encoding'] || ''));
+      const body = useGzip ? payloads.gzip : payloads.json;
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'content-length': body.length, etag: tag, 'cache-control': 'no-cache', ...(useGzip ? { 'content-encoding': 'gzip' } : {}) });
+      return res.end(body);
+    }
+    if (req.method === 'GET' && url.pathname === '/api/inference/status') return json(res, 200, inference.status());
+    // 轻量版本探针：前端轮询它判断索引是否变化，变化了再拉整包索引；
+    // 只有几百字节，避免为了“自动发现外部新增文件”反复下载 7MB 索引。
+    if (req.method === 'GET' && url.pathname === '/api/version') {
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+      return res.end(JSON.stringify({
+        revision: dbRevision,
+        assetCount: (db.assets || []).length,
+        sources: (db.sources || []).map((source) => ({ id: source.id, scannedAt: source.scannedAt || null, counts: source.counts || null })),
+      }));
+    }
+    if (req.method === 'GET' && url.pathname === '/api/jobs') {
+      const sourceId = url.searchParams.get('sourceId');
+      const matching = [...jobs.values()].filter((job) => !sourceId || job.sourceId === sourceId).sort((left, right) => right.startedAt.localeCompare(left.startedAt));
+      return json(res, 200, { jobs: matching.map(jobSnapshot) });
+    }
+    if (req.method === 'GET' && url.pathname.startsWith('/api/jobs/')) {
+      const jobId = decodeURIComponent(url.pathname.slice('/api/jobs/'.length));
+      const job = jobs.get(jobId);
+      if (!job) return json(res, 404, { error: '任务不存在或已过期' });
+      return json(res, 200, jobSnapshot(job));
+    }
+    if (req.method === 'GET' && url.pathname === '/api/drives') {
+      return json(res, 200, await logicalDriveTypes());
+    }
+    if (req.method === 'GET' && url.pathname === '/api/ui-settings') {
+      try {
+        const raw = JSON.parse(await fs.readFile(uiSettingsFile, 'utf8'));
+        const settings = {};
+        for (const key of uiSettingKeys) if (raw && raw[key] !== undefined) settings[key] = raw[key];
+        return json(res, 200, settings);
+      } catch { return json(res, 200, {}); }
+    }
+    if (req.method === 'POST' && url.pathname === '/api/ui-settings') {
+      const value = await body(req);
+      try {
+        let current = {};
+        try { current = JSON.parse(await fs.readFile(uiSettingsFile, 'utf8')) || {}; } catch { current = {}; }
+        for (const key of uiSettingKeys) if (value && value[key] !== undefined) current[key] = value[key];
+        await fs.mkdir(path.dirname(uiSettingsFile), { recursive: true });
+        await fs.writeFile(uiSettingsFile, JSON.stringify(current, null, 2), 'utf8');
+        return json(res, 200, current);
+      } catch (error) { return json(res, 500, { error: `保存界面设置失败：${error.message}` }); }
+    }
+    if (req.method === 'POST' && url.pathname === '/api/select-folder') {
+      try {
+        const value = await body(req);
+        const description = value.purpose === 'organize' ? '选择人物分类整理的目标根目录' : value.purpose === 'browse' ? '选择移动或复制的目标文件夹' : '选择要扫描的图片或视频文件夹';
+        const initialPath = (value.initialPath && typeof value.initialPath === 'string') ? value.initialPath : null;
+        const picked = await pickFolder(description, initialPath);
+        const reason = picked.path ? 'selected' : picked.code === 1 ? 'cancelled' : picked.code === 0 ? 'empty' : 'error';
+        apiLog(`  select-folder: ${reason}${picked.path ? ` path=${picked.path}` : ''}\n`);
+        return json(res, 200, { path: picked.path || null, reason });
+      } catch (error) { return json(res, 500, { error: `打开文件夹选择器失败: ${error.message}` }); }
+    }
+    if (req.method === 'GET' && url.pathname === '/api/person/faces') {
+      // 供“疑似同一人”对比时看大图：按人脸尺寸与置信度挑更清晰的几张。
+      const personId = url.searchParams.get('personId') || '';
+      const limit = Math.max(1, Math.min(12, Number(url.searchParams.get('limit') || 8)));
+      const person = (db.people || []).find((item) => item.id === personId);
+      if (!person) return json(res, 404, { error: '人物分类不存在' });
+      const quality = (face) => {
+        const box = Array.isArray(face.box) ? face.box : [];
+        const side = Math.min(Number(box[2]) || 0, Number(box[3]) || 0);
+        return side * (0.5 + Math.min(1, Number(face.score) || 0));
+      };
+      const seen = new Set();
+      const faces = [];
+      for (const face of [...(person.hits || [])].sort((a, b) => quality(b) - quality(a))) {
+        if (!face.path || !Array.isArray(face.box) || face.box.length !== 4) continue;
+        const key = `${String(face.path).toLowerCase()}|${face.box.map((v) => Math.round(Number(v) || 0)).join(',')}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        faces.push({ path: face.path, box: face.box, frameIndex: face.frameIndex ?? null, score: face.score ?? null, folder: face.folder || '' });
+        if (faces.length >= limit) break;
+      }
+      return json(res, 200, { personId, name: person.name, faceCount: person.faceCount || faces.length, folders: person.folders || [], faces });
+    }
+    if (req.method === 'GET' && url.pathname === '/api/person/folders') {
+      const personId = url.searchParams.get('personId') || '';
+      const person = (db.people || []).find((item) => item.id === personId) || (db.ignoredPeople || []).find((item) => (item.personId || item.id) === personId);
+      if (!person) return json(res, 404, { error: '人物分类不存在' });
+      return json(res, 200, personFolderSummary(db, person));
+    }
+    if (req.method === 'POST' && url.pathname === '/api/files/transfer') {
+      const value = await body(req);
+      try {
+        const result = await transferEntries(db, value);
+        const status = result.error ? (result.status || 400) : 200;
+        apiLog(`  files/transfer: mode=${value.mode || 'move'} target=${value.targetDir || ''} items=${(value.items || []).length} result=${result.error || 'ok'} moved=${result.moved ?? 0} copied=${result.copied ?? 0} failed=${result.failed ?? 0}\n`);
+        return json(res, status, result.error ? result : { ...result, db: publicDb(db) });
+      } catch (error) {
+        apiLog(`  files/transfer error: ${error.message}\n`);
+        return json(res, 500, { error: error.message });
+      }
+    }
+    if (req.method === 'POST' && url.pathname === '/api/person/transfer') {
+      const value = await body(req);
+      const person = (db.people || []).find((item) => item.id === value.personId);
+      if (!person) return json(res, 404, { error: '人物分类不存在' });
+      const scope = value.scope === 'folders' ? 'folders' : 'photos';
+      const mode = value.mode === 'copy' ? 'copy' : 'move';
+      try {
+        let result;
+        if (scope === 'folders') result = await transferFolders(db, { ...value, mode });
+        else if (mode === 'copy') result = await copyPersonPhotos(db, value);
+        else {
+          const assetIds = [...new Set((person.assetIds || []).filter((assetId) => (db.assets || []).some((asset) => asset.id === assetId)))];
+          if (!assetIds.length) return json(res, 400, { error: '该人物没有可移动的照片' });
+          result = await executeOrganization(db, { assetIds, targetRoot: value.targetRoot, assignments: Object.fromEntries(assetIds.map((assetId) => [assetId, person.id])), flat: true, reuseExisting: [] });
+        }
+        const status = result.status && typeof result.status === 'number' ? result.status : result.error ? 500 : 200;
+        apiLog(`  person/transfer: scope=${scope} mode=${mode} person=${person.name || person.id} folders=${(value.folders || []).length} result=${result.error || 'ok'} moved=${result.moved ?? 0} copied=${result.copied ?? 0} skipped=${result.skipped ?? 0} failed=${result.failed ?? 0}\n`);
+        return json(res, status, result.error ? result : { ...result, db: publicDb(db) });
+      } catch (error) {
+        apiLog(`  person/transfer error: ${error.message}\n`);
+        return json(res, 500, { error: error.message });
+      }
+    }
+    if (req.method === 'POST' && url.pathname === '/api/settings') { const value = await body(req); db.settings.includeFolderOnMatch = Boolean(value.includeFolderOnMatch); await saveDb(db); return json(res, 200, db.settings); }
+    if (req.method === 'POST' && url.pathname === '/api/organization/preview') {
+      const value = await body(req); const plan = await inspectOrganizationRequest(db, value);
+      if (plan.error) return json(res, plan.status, { error: plan.error });
+      return json(res, 200, plan);
+    }
+    if (req.method === 'POST' && url.pathname === '/api/organization/create-folder') {
+      const value = await body(req); const result = await createOrganizationFolder(db, value);
+      return json(res, result.status || (result.error ? 500 : 200), result);
+    }
+    if (req.method === 'POST' && url.pathname === '/api/organization/move') {
+      const value = await body(req); apiLog(`  move body: assets=${(value.assetIds || []).length} target=${value.targetRoot || ''}\n`); const result = await executeOrganization(db, value);
+      const status = result.status && typeof result.status === 'number' ? result.status : result.error ? 500 : 200;
+      apiLog(`  move result: status=${status} moved=${(result.moved || []).length} failed=${(result.failed || []).length} err=${result.error || ''}\n`);
+      return json(res, status, result.error ? result : { ...result, db: publicDb(db) });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/organize/all') {
+      const value = await body(req);
+      if (typeof value.targetRoot !== 'string' || !value.targetRoot || !path.isAbsolute(value.targetRoot)) return json(res, 400, { error: '请选择有效的目标根目录' });
+      const targetRoot = path.resolve(value.targetRoot);
+      if (!(await fs.stat(targetRoot).then((stat) => stat.isDirectory(), () => false))) return json(res, 400, { error: '目标根目录不存在或不是文件夹' });
+      const ignoredIds = new Set((db.ignoredPeople || []).map((item) => item.personId || item.id));
+      const results = { moved: [], skipped: [], failed: [] };
+      for (const person of (db.people || [])) {
+        if (ignoredIds.has(person.id)) continue;
+        const assetIds = [...new Set((person.assetIds || []).filter((id) => (db.assets || []).some((a) => a.id === id)))];
+        if (!assetIds.length) { results.skipped.push({ personId: person.id, name: person.name, reason: '没有可移动的媒体' }); continue; }
+        const folderPath = path.resolve(targetRoot, person.name || '待确认人物');
+        if (await fs.stat(folderPath).then((stat) => stat.isDirectory(), () => false)) { results.skipped.push({ personId: person.id, name: person.name, reason: '文件夹已存在' }); continue; }
+        try {
+          const moved = await executeOrganization(db, { assetIds, targetRoot, assignments: Object.fromEntries(assetIds.map((id) => [id, person.id])), reuseExisting: [] });
+          if (moved.error) results.failed.push({ personId: person.id, name: person.name, error: moved.error });
+          else results.moved.push({ personId: person.id, name: person.name, moved: (moved.moved || []).length, skipped: (moved.skipped || []).length, failed: (moved.failed || []).length });
+        } catch (error) { results.failed.push({ personId: person.id, name: person.name, error: error.message }); }
+      }
+      await saveDb(db);
+      apiLog(`  organize/all: moved=${results.moved.length} skipped=${results.skipped.length} failed=${results.failed.length} target=${targetRoot}\n`);
+      return json(res, 200, { ...results, db: publicDb(db) });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/organization/undo') {
+      const value = await body(req); if (!value.operationId) return json(res, 400, { error: '缺少整理操作编号' });
+      const result = await undoOrganization(db, String(value.operationId));
+      return json(res, result.status && typeof result.status === 'number' ? result.status : result.error ? 500 : 200, result.error ? result : { ...result, db: publicDb(db) });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/person/rename') {
+      const value = await body(req); const name = String(value.name || '').trim();
+      if (!value.personId || !name) return json(res, 400, { error: '人物编号和名称不能为空' });
+      const person = db.people.find((item) => item.id === value.personId) || db.ignoredPeople.find((item) => item.personId === value.personId || item.id === value.personId);
+      if (!person) return json(res, 404, { error: '人物不存在' });
+      const oldName = person.name;
+      person.name = name;
+      try {
+        await saveDb(db);
+        return json(res, 200, { ...publicDb(db), person });
+      } catch (error) {
+        person.name = oldName;
+        return json(res, 409, { error: `人物重命名失败：${error.message}` });
+      }
+    }
+    if (req.method === 'POST' && (url.pathname === '/api/person/ignore' || url.pathname === '/api/person/exclude')) {
+      const value = await body(req);
+      if (!value.personId) return json(res, 400, { error: '人物编号不能为空' });
+      const person = (db.people || []).find((item) => item.id === value.personId);
+      if (!person) return json(res, 404, { error: '人物不存在或已经被忽略' });
+      const source = (db.sources || []).find((item) => item.id === person.sourceId);
+      if (!source) return json(res, 404, { error: '人物所属文件源不存在' });
+      if (activeJobForSource(source.id)) return json(res, 409, { error: '人物识别正在进行，请完成后再忽略人物' });
+      const ignoredPerson = {
+        id: `ignored-${source.id}-${person.id}`,
+        personId: person.id,
+        sourceId: person.sourceId,
+        name: person.name || '待确认人物',
+        faceCount: Number(person.faceCount || person.hits?.length || 0),
+        folders: [...new Set(person.folders || person.hits?.map((hit) => hit.folder).filter(Boolean) || [])],
+        hits: person.hits || [],
+        faceKeys: [...new Set((person.hits || []).map(faceKey))],
+        centroid: Array.isArray(person.centroid) ? person.centroid : null,
+        assetIds: [...new Set(person.assetIds || [])],
+        representativeAssetId: person.representativeAssetId,
+        representativePath: person.representativePath,
+        representativeBox: person.representativeBox,
+        representativeFrameIndex: person.representativeFrameIndex,
+        ignoredAt: new Date().toISOString(),
+      };
+      db.ignoredPeople = [
+        ...(db.ignoredPeople || []).filter((item) => !(item.sourceId === ignoredPerson.sourceId && (item.personId === ignoredPerson.personId || item.id === ignoredPerson.id))),
+        ignoredPerson,
+      ];
+      db.people = (db.people || []).filter((item) => item.id !== person.id);
+      refreshRecognitionRunAfterAssetChange(db, source.id);
+      if (db.recognitionRuns?.[source.id]) {
+        db.recognitionRuns[source.id] = { ...db.recognitionRuns[source.id], peopleCount: (db.people || []).filter((item) => personBelongsToSource(item, source.id, db.assets || [])).length, stale: true, staleReason: '人物候选已忽略，建议重新执行人物识别以应用过滤规则' };
+      }
+      await saveDb(db);
+      return json(res, 200, { ...publicDb(db), ignored: true, ignoredPerson });
+    }
+    // 按素材排除误识别：只把指定照片/视频帧从该人物移出，人物和其余照片保持不变；
+    // 被移出的人脸位置记入 excludedFaces，重新识别时不会再聚回这个人物。
+    if (req.method === 'POST' && url.pathname === '/api/person/assets/exclude') {
+      const value = await body(req);
+      if (!value.personId) return json(res, 400, { error: '人物编号不能为空' });
+      const person = (db.people || []).find((item) => item.id === value.personId);
+      if (!person) return json(res, 404, { error: '人物不存在或已经被忽略' });
+      const source = (db.sources || []).find((item) => item.id === person.sourceId);
+      if (!source) return json(res, 404, { error: '人物所属文件源不存在' });
+      const targetIds = new Set((Array.isArray(value.assetIds) ? value.assetIds : []).map(String).filter(Boolean));
+      if (!targetIds.size) return json(res, 400, { error: '要排除的照片不能为空' });
+      if (activeJobForSource(source.id)) return json(res, 409, { error: '人物识别正在进行，请完成后再排除照片' });
+      const dropped = (person.hits || []).filter((hit) => targetIds.has(String(hit.assetId)));
+      if (!dropped.length) return json(res, 409, { error: '这些照片已经不在该人物下' });
+      const hits = (person.hits || []).filter((hit) => !targetIds.has(String(hit.assetId)));
+      const assetIds = (person.assetIds || []).filter((assetId) => !targetIds.has(String(assetId)));
+      const now = new Date().toISOString();
+      const known = excludedFaceKeySet(db);
+      const added = [];
+      for (const hit of dropped) {
+        const key = faceKey(hit);
+        if (known.has(key)) continue;
+        known.add(key);
+        added.push({ sourceId: person.sourceId, personId: person.id, assetId: hit.assetId, frameIndex: hit.frameIndex ?? 0, box: hit.box || [], faceKey: key, excludedAt: now });
+      }
+      db.excludedFaces = [...(db.excludedFaces || []), ...added];
+      const removedAssets = [...new Set(dropped.map((hit) => String(hit.assetId)))];
+      if (!hits.length && !assetIds.length) {
+        // 整组都是误识别：直接撤掉这个候选人物，避免留下空分组。
+        db.people = (db.people || []).filter((item) => item.id !== person.id);
+        await saveDb(db);
+        return json(res, 200, { ...publicDb(db), excluded: dropped.length, removedAssets: removedAssets.length, removedPerson: true });
+      }
+      const first = hits[0];
+      const lostRepresentative = targetIds.has(String(person.representativeAssetId));
+      person.hits = hits;
+      person.assetIds = assetIds;
+      person.faceCount = hits.length;
+      person.folders = [...new Set(hits.map((hit) => hit.folder).filter(Boolean))];
+      if (lostRepresentative) {
+        person.representativeAssetId = first?.assetId;
+        person.representativePath = first?.path;
+        person.representativeBox = first?.box;
+        person.representativeFrameIndex = first?.frameIndex;
+      }
+      db.people = (db.people || []).map((item) => (item.id === person.id ? person : item));
+      await saveDb(db);
+      return json(res, 200, { ...publicDb(db), excluded: dropped.length, removedAssets: removedAssets.length, person });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/person/ignore-low') {
+      const value = await body(req);
+      const maxFaces = Number(value.maxFaces);
+      if (!Number.isInteger(maxFaces) || maxFaces < 1) return json(res, 400, { error: '无效的过滤阈值' });
+      const targets = (db.people || []).filter((item) => Number(item.faceCount || item.hits?.length || 0) < maxFaces);
+      let count = 0;
+      for (const person of targets) {
+        const source = (db.sources || []).find((item) => item.id === person.sourceId);
+        if (!source || activeJobForSource(source.id)) continue;
+        const ignoredPerson = {
+          id: `ignored-${source.id}-${person.id}`, personId: person.id, sourceId: person.sourceId, name: person.name || '待确认人物',
+          faceCount: Number(person.faceCount || person.hits?.length || 0), folders: [...new Set(person.folders || person.hits?.map((hit) => hit.folder).filter(Boolean) || [])],
+          hits: person.hits || [], faceKeys: [...new Set((person.hits || []).map(faceKey))], centroid: Array.isArray(person.centroid) ? person.centroid : null,
+          assetIds: [...new Set(person.assetIds || [])], representativeAssetId: person.representativeAssetId, representativePath: person.representativePath,
+          representativeBox: person.representativeBox, representativeFrameIndex: person.representativeFrameIndex, ignoredAt: new Date().toISOString(),
+        };
+        db.ignoredPeople = [...(db.ignoredPeople || []).filter((item) => !(item.sourceId === ignoredPerson.sourceId && (item.personId === ignoredPerson.personId || item.id === ignoredPerson.id))), ignoredPerson];
+        db.people = (db.people || []).filter((item) => item.id !== person.id);
+        count++;
+      }
+      await saveDb(db);
+      apiLog(`  ignore-low: maxFaces=${maxFaces} ignored=${count}\n`);
+      return json(res, 200, { ...publicDb(db), ignored: count });
+    }
+    if (req.method === 'GET' && url.pathname === '/api/people/suggestions') {      // 疑似同一人：只列出“相似但没到自动合并线”的分组对，交给用户决定，不自动改数据。
+      const sourceId = url.searchParams.get('sourceId') || '';
+      const limit = Math.max(1, Math.min(60, Number(url.searchParams.get('limit') || 20)));
+      const minScore = Number(url.searchParams.get('min') || 0.46);
+      const maxScore = Number(url.searchParams.get('max') || 0.52);
+      const people = (db.people || []).filter((person) => !sourceId || personBelongsToSource(person, sourceId, db.assets || []));
+      const pairs = [];
+      for (let i = 0; i < people.length; i += 1) {
+        for (let j = i + 1; j < people.length; j += 1) {
+          const a = people[i]; const b = people[j];
+          if (!Array.isArray(a.centroid) || !Array.isArray(b.centroid) || a.centroid.length !== b.centroid.length) continue;
+          const score = cosine(a.centroid, b.centroid);
+          if (score < minScore || score >= maxScore) continue;
+          pairs.push({ a, b, score });
+        }
+      }
+      pairs.sort((x, y) => y.score - x.score);
+      const brief = (person) => ({
+        id: person.id, name: person.name, faceCount: person.faceCount || 0, sourceId: person.sourceId,
+        representativeAssetId: person.representativeAssetId, representativePath: person.representativePath,
+        representativeBox: person.representativeBox, representativeFrameIndex: person.representativeFrameIndex,
+        assetIds: (person.assetIds || []).slice(0, 3),
+        folders: (person.folders || []).slice(0, 4), folderCount: (person.folders || []).length,
+        assetCount: (person.assetIds || []).length,
+      });
+      const embeddingIndex = await faceEmbeddingsByPath();
+      const rows = pairs.slice(0, limit).map((pair) => {
+        const faceScore = facePairScore(personFaceVectors(embeddingIndex, pair.a), personFaceVectors(embeddingIndex, pair.b));
+        const foldersA = new Set(pair.a.folders || []); const foldersB = new Set(pair.b.folders || []);
+        const sharedFolders = [...foldersA].filter((folder) => foldersB.has(folder)).length;
+        return { a: brief(pair.a), b: brief(pair.b), score: Math.round(pair.score * 1000) / 1000, faceScore: faceScore == null ? null : Math.round(faceScore * 1000) / 1000, sharedFolders };
+      });
+      return json(res, 200, { pairs: rows });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/people/merge') {
+      const value = await body(req);
+      const { sourceId, targetPersonId, mergeIds } = value;
+      if (!sourceId || !targetPersonId || !Array.isArray(mergeIds) || mergeIds.length === 0) return json(res, 400, { error: '参数不完整：需要文件源、目标人物和待合并人物列表' });
+      const people = (db.people || []).filter((item) => item.sourceId === sourceId);
+      const target = people.find((item) => item.id === targetPersonId);
+      if (!target) return json(res, 404, { error: '目标人物不存在' });
+      const toMerge = people.filter((item) => mergeIds.includes(item.id) && item.id !== targetPersonId);
+      if (toMerge.length === 0) return json(res, 400, { error: '没有可合并的人物' });
+      if (activeJobForSource(sourceId)) return json(res, 409, { error: '人物识别正在进行，请完成后再合并人物' });
+      const all = [target, ...toMerge];
+      const assetIds = [...new Set(all.flatMap((p) => p.assetIds || []))];
+      const folders = [...new Set(all.flatMap((p) => p.folders || p.hits?.map((hit) => hit.folder).filter(Boolean) || []))];
+      const hits = all.flatMap((p) => p.hits || []);
+      const faceCount = all.reduce((sum, p) => sum + Number(p.faceCount || p.hits?.length || 0), 0);
+      // 质心按各人物人脸数加权平均，后续聚类/相似度继续可用。
+      let centroid = target.centroid || toMerge[0]?.centroid || null;
+      const withCentroid = all.filter((p) => Array.isArray(p.centroid));
+      if (withCentroid.length === all.length && all.length > 0 && new Set(withCentroid.map((p) => p.centroid.length)).size === 1 && withCentroid[0].centroid.length > 0) {
+        const dim = withCentroid[0].centroid.length;
+        const weights = all.map((p) => Math.max(1, Number(p.faceCount || p.hits?.length || 0)));
+        const totalWeight = weights.reduce((a, b) => a + b, 0);
+        centroid = Array.from({ length: dim }, (_, i) => all.reduce((sum, p, idx) => sum + (p.centroid[i] * weights[idx]), 0) / totalWeight);
+      }
+      const merged = {
+        ...target,
+        assetIds,
+        folders,
+        hits,
+        faceCount,
+        centroid,
+        mergedIds: [...new Set([...toMerge.map((p) => p.id), ...(target.mergedIds || [])])],
+      };
+      // 合并时可指定分组名：多个人物重命名不一致时由用户统一输入。
+      const mergedName = typeof value.name === 'string' ? value.name.trim() : '';
+      if (mergedName) merged.name = mergedName;
+      db.people = [...(db.people || []).filter((item) => item.sourceId !== sourceId || !mergeIds.includes(item.id)), merged];
+      // 被合并人物的目录绑定一并移除，目标人物绑定保留。
+      db.organizationFolders = (db.organizationFolders || []).filter((binding) => binding.personId === targetPersonId || !mergeIds.includes(binding.personId));
+      refreshRecognitionRunAfterAssetChange(db, sourceId);
+      if (db.recognitionRuns?.[sourceId]) {
+        db.recognitionRuns[sourceId] = { ...db.recognitionRuns[sourceId], peopleCount: (db.people || []).filter((item) => personBelongsToSource(item, sourceId, db.assets || [])).length, stale: true, staleReason: '人物已手动合并，建议重新执行人物识别以应用过滤规则' };
+      }
+      await saveDb(db);
+      apiLog(`  people/merge: source=${sourceId} target=${targetPersonId} merged=${toMerge.map((p) => p.id).join(',') || 'none'}\n`);
+      return json(res, 200, { ...publicDb(db), merged: true, mergedPerson: merged });
+    }
+    if (req.method === 'POST' && (url.pathname === '/api/person/unignore' || url.pathname === '/api/person/restore')) {
+      const value = await body(req);
+      if (!value.personId && !value.ignoredId) return json(res, 400, { error: '人物编号不能为空' });
+      const ignoredPerson = (db.ignoredPeople || []).find((item) => item.id === value.ignoredId || item.personId === value.personId);
+      if (!ignoredPerson) return json(res, 404, { error: '忽略记录不存在' });
+      db.ignoredPeople = (db.ignoredPeople || []).filter((item) => item.id !== ignoredPerson.id);
+      // 恢复时把候选重新放回人物列表，保留原命中媒体和预览信息，用户可继续重命名或再次忽略。
+      const restored = {
+        id: ignoredPerson.personId,
+        name: ignoredPerson.name || '待确认人物',
+        sourceId: ignoredPerson.sourceId,
+        faceCount: ignoredPerson.faceCount || (ignoredPerson.hits || []).length || ignoredPerson.faceKeys?.length || 0,
+        assetIds: ignoredPerson.assetIds || [],
+        folders: ignoredPerson.folders || [],
+        hits: ignoredPerson.hits || [],
+        centroid: ignoredPerson.centroid || undefined,
+        representativeAssetId: ignoredPerson.representativeAssetId,
+        representativePath: ignoredPerson.representativePath,
+        representativeBox: ignoredPerson.representativeBox,
+        representativeFrameIndex: ignoredPerson.representativeFrameIndex,
+      };
+      if (!db.people.some((item) => item.id === restored.id)) db.people.push(restored);
+      // 恢复后候选数量和人脸数量应回到当前索引状态；同时清掉忽略操作留下的过期标记。
+      refreshRecognitionRunAfterAssetChange(db, ignoredPerson.sourceId);
+      if (db.recognitionRuns?.[ignoredPerson.sourceId]) {
+        db.recognitionRuns[ignoredPerson.sourceId] = { ...db.recognitionRuns[ignoredPerson.sourceId], stale: false };
+        delete db.recognitionRuns[ignoredPerson.sourceId].staleReason;
+      }
+      await saveDb(db);
+      return json(res, 200, { ...publicDb(db), ignored: false, restored: true, person: restored, ignoredPerson });
+    }
+    if (req.method === 'POST' && (url.pathname === '/api/file/rename' || url.pathname === '/api/asset/rename')) {
+      const value = await body(req);
+      const resolved = await resolveIndexedAsset(db, value);
+      if (resolved.error) return json(res, resolved.status, { error: resolved.error });
+      const { asset, source } = resolved;
+      if (activeJobForSource(source.id)) return json(res, 409, { error: '人物识别正在进行，请完成后再重命名文件' });
+      const nameError = validateWindowsFileName(value.newName ?? value.name);
+      if (nameError) return json(res, 400, { error: nameError });
+      const newName = String(value.newName ?? value.name).trim();
+      if (path.extname(newName).toLowerCase() !== String(asset.extension || '').toLowerCase()) return json(res, 400, { error: '不能修改文件扩展名，只能修改扩展名前的文件名' });
+      const target = path.resolve(path.dirname(asset.path), newName);
+      if (!isWithin(target, source.path) || path.dirname(target).toLowerCase() !== path.dirname(asset.path).toLowerCase()) return json(res, 400, { error: '只能在原文件所在目录内重命名' });
+      if (target.toLowerCase() === path.resolve(asset.path).toLowerCase()) return json(res, 200, { ...publicDb(db), asset, renamed: false, previousPath: asset.path });
+      try { await fs.access(target); return json(res, 409, { error: '目标文件名已存在' }); } catch (error) { if (error.code !== 'ENOENT') return json(res, 409, { error: '无法检查目标文件名是否可用' }); }
+      const oldPath = asset.path; const oldAssetId = asset.id;
+      try {
+        await fs.rename(oldPath, target);
+        const stat = await fs.stat(target);
+        const updated = { ...asset, id: id(target), path: target, relativePath: path.relative(source.path, target), folder: path.dirname(path.relative(source.path, target)) || '.', fileName: path.basename(target), extension: path.extname(target).toLowerCase(), size: stat.size, modifiedAt: stat.mtime.toISOString() };
+        db.assets = db.assets.map((item) => item.id === oldAssetId ? updated : item);
+        updatePersonAssetReferences(db, oldAssetId, updated, oldPath);
+        rebuildFolders(db);
+        refreshRecognitionRunAfterAssetChange(db, source.id);
+        await saveDb(db);
+        return json(res, 200, { ...publicDb(db), asset: updated, previousPath: oldPath, renamed: true });
+      } catch (error) {
+        try { await fs.access(target); await fs.rename(target, oldPath); } catch { /* 回滚失败时保留错误，避免伪造索引已更新。 */ }
+        return json(res, 500, { error: `重命名失败：${error.message}` });
+      }
+    }
+    if (req.method === 'POST' && (url.pathname === '/api/file/delete' || url.pathname === '/api/asset/delete')) {
+      const value = await body(req);
+      const resolved = await resolveIndexedAsset(db, value);
+      if (resolved.error) return json(res, resolved.status, { error: resolved.error });
+      const { asset, source } = resolved;
+      const stoppedJobs = cancelJobsForSource(source.id);
+      const network = await isNetworkPath(asset.path);
+      try {
+        if (network) await fs.rm(asset.path, { force: false });
+        else await moveToRecycleBin(asset.path);
+      } catch (error) {
+        return json(res, 500, { error: network ? `删除失败：${error.message}` : `未能移入 Windows 回收站，原文件未删除：${error.message}`, recycleBin: !network });
+      }
+      db.assets = (db.assets || []).filter((item) => item.id !== asset.id);
+      removePersonAssetReferences(db, asset.id);
+      const counts = source.counts || {};
+      if (asset.type === 'image') counts.images = Math.max(0, Number(counts.images || 0) - 1);
+      if (asset.type === 'video') counts.videos = Math.max(0, Number(counts.videos || 0) - 1);
+      if (rawExt.has(asset.extension)) counts.raw = Math.max(0, Number(counts.raw || 0) - 1);
+      source.counts = counts;
+      rebuildFolders(db);
+      refreshRecognitionRunAfterAssetChange(db, source.id);
+      await saveDb(db);
+      return json(res, 200, { ...publicDb(db), deleted: true, recycleBin: !network, permanent: network, stoppedJobs, deletedAsset: asset });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/open') {
+      const value = await body(req); const asset = assetFor(db, value.path);
+      if (!asset) return json(res, 403, { error: '文件不在已索引的文件源中' });
+      const target = value.folderOnly ? path.dirname(asset.path) : asset.path;
+      try { await openWithSystem(target); return json(res, 200, { opened: true }); }
+      catch (error) { return json(res, 500, { opened: false, error: error.message }); }
+    }
+    if (req.method === 'POST' && url.pathname === '/api/folder/create') {
+      const value = await body(req);
+      const target = resolveSourceFolder(db, value);
+      if (target.error) return json(res, target.status, { error: target.error });
+      const nameError = validateWindowsFileName(value.name);
+      if (nameError) return json(res, 400, { error: nameError });
+      let parentStat;
+      try { parentStat = await fs.stat(target.abs); } catch { return json(res, 404, { error: '所在的文件夹不存在' }); }
+      if (!parentStat.isDirectory()) return json(res, 400, { error: '当前位置不是文件夹' });
+      const nextAbs = path.join(target.abs, String(value.name || '').trim());
+      if (!isWithin(nextAbs, target.source.path)) return json(res, 400, { error: '新文件夹不在文件源目录内' });
+      try { await fs.mkdir(nextAbs); }
+      catch (error) { return json(res, error.code === 'EEXIST' ? 409 : 500, { error: error.code === 'EEXIST' ? '同名文件夹已存在' : `新建文件夹失败：${error.message}` }); }
+      // 新建的同名目录可能之前在删除屏蔽表里，放开显示。
+      forgetDeletedDir(target.source.id, path.relative(target.source.path, nextAbs));
+      return json(res, 200, { created: true, path: nextAbs, relativePath: path.relative(target.source.path, nextAbs) });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/folder/rename') {
+      const value = await body(req);
+      const target = resolveSourceFolder(db, value);
+      if (target.error) return json(res, target.status, { error: target.error });
+      if (target.root) return json(res, 400, { error: '不能重命名文件源根目录' });
+      const nameError = validateWindowsFileName(value.newName);
+      if (nameError) return json(res, 400, { error: nameError });
+      if (activeJobForSource(target.source.id)) return json(res, 409, { error: '人物识别正在进行，请完成后再重命名文件夹' });
+      const nextAbs = path.join(path.dirname(target.abs), String(value.newName || '').trim());
+      if (nextAbs.toLowerCase() === target.abs.toLowerCase()) return json(res, 200, { ...publicDb(db), renamed: false, path: target.abs, relativePath: target.relative });
+      if (!isWithin(nextAbs, target.source.path)) return json(res, 400, { error: '新名称不在文件源目录内' });
+      try { await fs.access(nextAbs); return json(res, 409, { error: '同名文件夹或文件已存在' }); } catch (error) { if (error.code !== 'ENOENT') return json(res, 409, { error: '无法检查目标名称是否可用' }); }
+      try { await fs.rename(target.abs, nextAbs); } catch (error) { return json(res, 500, { error: `重命名文件夹失败：${error.message}` }); }
+      const affected = reindexDirectoryRename(db, target.source, target.abs, nextAbs);
+      rebuildFolders(db);
+      refreshRecognitionRunAfterAssetChange(db, target.source.id);
+      // 旧名字同样会被 SMB 缓存列举出来，改名后要压住；新名字若在屏蔽表里也要放开。
+      rememberDeletedDir(target.source.id, path.relative(target.source.path, target.abs));
+      forgetDeletedDir(target.source.id, path.relative(target.source.path, nextAbs));
+      await saveDb(db);
+      return json(res, 200, { ...publicDb(db), renamed: true, path: nextAbs, relativePath: path.relative(target.source.path, nextAbs), affected });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/folder/delete') {
+      const value = await body(req);
+      const target = resolveSourceFolder(db, value);
+      if (target.error) return json(res, target.status, { error: target.error });
+      if (target.root) return json(res, 400, { error: '不能删除文件源根目录' });
+      // 索引里有、磁盘上已经没了的目录：直接把索引残留清掉，当作删除完成，
+      // 否则目录树会一直挂着这个空目录，点删除也只会得到“文件夹已不存在”。
+      let stat = null;
+      try { stat = await fs.stat(target.abs); } catch { stat = null; }
+      if (stat && !stat.isDirectory()) return json(res, 400, { error: '目标不是文件夹' });
+      const stoppedJobs = cancelJobsForSource(target.source.id);
+      let network = false;
+      if (stat) {
+        network = await isNetworkPath(target.abs);
+        try {
+          if (network) await fs.rm(target.abs, { recursive: true, force: false });
+          else await moveDirectoryToRecycleBin(target.abs);
+        } catch (error) {
+          return json(res, 500, { error: network ? `删除失败：${error.message}` : `未能移入回收站，文件夹未删除：${error.message}`, recycleBin: !network });
+        }
+      }
+      // 有些 NAS 的 SMB 实现会“接受删除但不执行”（返回成功、目录仍在），这里统一复核一次。
+      let hiddenAs = null;
+      if (stat && (await safeStatIsDirectory(target.abs))) {
+        try {
+          const trashName = `.trash-${Date.now()}-${path.basename(target.abs)}`;
+          await fs.rename(target.abs, path.join(path.dirname(target.abs), trashName));
+          hiddenAs = trashName;
+        } catch (error) {
+          if (await safeStatIsDirectory(target.abs)) {
+            return json(res, 500, { error: `NAS 没有真正删除这个文件夹（可能回收站配置异常），也无法改名处理：${error.message}`, deleteIneffective: true });
+          }
+        }
+      }
+      const targetKey = target.abs.toLowerCase();
+      const prefix = `${targetKey}${path.sep}`;
+      const removed = (db.assets || []).filter((asset) => {
+        const key = path.resolve(asset.path).toLowerCase();
+        return key === targetKey || key.startsWith(prefix);
+      });
+      const removedIds = new Set(removed.map((asset) => asset.id));
+      db.assets = (db.assets || []).filter((asset) => !removedIds.has(asset.id));
+      removePersonAssetReferencesBulk(db, removedIds);
+      const counts = target.source.counts || {};
+      for (const asset of removed) {
+        if (asset.type === 'image') counts.images = Math.max(0, Number(counts.images || 0) - 1);
+        else if (asset.type === 'video') counts.videos = Math.max(0, Number(counts.videos || 0) - 1);
+        if (rawExt.has(asset.extension)) counts.raw = Math.max(0, Number(counts.raw || 0) - 1);
+      }
+      target.source.counts = counts;
+      rebuildFolders(db);
+      refreshRecognitionRunAfterAssetChange(db, target.source.id);
+      // 目录删掉后 SMB 客户端可能还列举得到，先记下来让树里立即消失。
+      rememberDeletedDir(target.source.id, path.relative(target.source.path, target.abs));
+      await saveDb(db);
+      return json(res, 200, { ...publicDb(db), deleted: true, recycleBin: !network, permanent: network, stoppedJobs, removedFiles: removed.length, alreadyGone: !stat, hiddenAs });
+    }
+    if (req.method === 'GET' && url.pathname === '/api/folder/list') {
+      const source = (db.sources || []).find((item) => item.id === url.searchParams.get('sourceId'));
+      if (!source) return json(res, 404, { error: '文件源不存在' });
+      const rel = String(url.searchParams.get('path') || '.').replace(/^[\\/]+/, '');
+      const cacheKey = `${source.id}|${rel.toLowerCase()}`;
+      const cached = folderListCache.get(cacheKey);
+      if (cached && Date.now() - cached.at < FOLDER_LIST_TTL_MS) return json(res, 200, cached.payload);
+      const abs = rel === '.' || rel === '' ? path.resolve(source.path) : path.resolve(source.path, rel);
+      if (!isWithin(abs, source.path)) return json(res, 403, { error: '文件夹不在文件源目录内' });
+      let entries;
+      try { entries = await fs.readdir(abs, { withFileTypes: true }); }
+      catch (error) { return json(res, 500, { error: `读取目录失败：${error.message}` }); }
+      const dirs = [];
+      for (const entry of entries) {
+        if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+        const childAbs = path.join(abs, entry.name);
+        dirs.push({ name: entry.name, path: path.relative(source.path, childAbs) });
+      }
+      dirs.sort((left, right) => left.name.localeCompare(right.name, 'zh', { numeric: true }));
+      const parentRel = path.relative(source.path, abs) || '.';
+      const payload = { path: parentRel, dirs: filterRecentlyDeletedDirs(source.id, parentRel.replace(/\//g, '\\'), dirs) };
+      if (folderListCache.size > 400) folderListCache.clear();
+      folderListCache.set(cacheKey, { at: Date.now(), payload });
+      return json(res, 200, payload);
+    }
+    if (req.method === 'POST' && url.pathname === '/api/folder/open') {
+      const value = await body(req);
+      const target = resolveSourceFolder(db, value);
+      if (target.error) return json(res, target.status, { error: target.error });
+      try { await fs.access(target.abs); } catch { return json(res, 404, { error: '文件夹已不存在' }); }
+      try { await openWithSystem(target.abs); return json(res, 200, { opened: true, path: target.abs }); }
+      catch (error) { return json(res, 500, { opened: false, error: error.message }); }
+    }
+    if (req.method === 'POST' && url.pathname === '/api/reveal') {
+      const value = await body(req);
+      let abs = '';
+      if (value?.sourceId && value?.path !== undefined) {
+        const target = resolveSourceFolder(db, value);
+        if (target.error) return json(res, target.status, { error: target.error });
+        abs = target.abs;
+      } else {
+        const asset = value?.path ? assetFor(db, value.path) : null;
+        if (!asset) return json(res, 404, { error: '文件不在已索引的文件源中' });
+        abs = asset.path;
+      }
+      try { await fs.access(abs); } catch { return json(res, 404, { error: '目标已不存在' }); }
+      try { await revealWithSystem(abs); return json(res, 200, { revealed: true, path: abs }); }
+      catch (error) { return json(res, 500, { revealed: false, error: error.message }); }
+    }
+    if (req.method === 'GET' && url.pathname === '/api/face-preview') {
+      const asset = assetFor(db, url.searchParams.get('path')); if (!asset) return json(res, 404, { error: '文件不在已索引的文件源中' });
+      const values = ['x', 'y', 'w', 'h'].map((key) => Number(url.searchParams.get(key))); if (values.some((value) => !Number.isFinite(value))) return json(res, 400, { error: '缺少人脸区域' });
+      const rawFrame = url.searchParams.get('frame'); const parsedFrame = rawFrame === null || rawFrame === '' ? 0 : Number(rawFrame); const frame = Number.isFinite(parsedFrame) ? Math.max(0, Math.floor(parsedFrame)) : 0; const out = cachePath('faces', `${asset.path}|${values.join(',')}|${frame}`);
+      try { await fs.access(out); } catch {
+        await fs.mkdir(path.dirname(out), { recursive: true });
+        let lastError = null;
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          try { await withPreviewSlot(() => runPython([path.join(prototypeRoot, 'face_crop.py'), asset.path, ...values.map(String), out, String(frame)])); lastError = null; break; } catch (error) { lastError = error; }
+        }
+        if (lastError) {
+          apiLog(`  face-preview error: ${asset.path} ${values.join(',')} ${lastError.message}\n`);
+          return json(res, 500, { error: `生成人脸预览失败: ${lastError.message}` });
+        }
+      }
+      res.writeHead(200, { 'content-type': 'image/jpeg', 'cache-control': 'public,max-age=86400' }); return res.end(await fs.readFile(out));
+    }
+    if (req.method === 'GET' && (url.pathname === '/api/media' || url.pathname === '/api/thumbnail')) {
+      const asset = assetFor(db, url.searchParams.get('path')); if (!asset) return json(res, 404, { error: '文件不在已索引的文件源中' });
+      if (rawExt.has(asset.extension) || url.pathname === '/api/thumbnail' || asset.type === 'video' && url.pathname === '/api/thumbnail') {
+        const maxSide = url.pathname === '/api/thumbnail' ? 420 : 1600;
+        try { const file = await ensurePreview(asset, Number(url.searchParams.get('frame') || 0), maxSide); res.setHeader('cache-control', 'public, max-age=86400'); return streamFile(req, res, file, 'image/jpeg'); } catch (error) { return json(res, 500, { error: `生成媒体预览失败: ${error.message}` }); }
+      }
+      res.setHeader('cache-control', 'public, max-age=86400');
+      return streamFile(req, res, asset.path, previewTypes[asset.extension] || 'application/octet-stream');
+    }
+    if (req.method === 'POST' && url.pathname === '/api/source/remove') {
+      const value = await body(req); if (!value.sourceId) return json(res, 400, { error: '缺少文件源' });
+      const remainingAssets = (db.assets || []).filter((asset) => asset.sourceId !== value.sourceId);
+      const retainedAssetIds = new Set(remainingAssets.map((asset) => asset.id));
+      const keepTransferredCategories = (person) => {
+        person.assetIds = (person.assetIds || []).filter((assetId) => retainedAssetIds.has(assetId));
+        person.hits = (person.hits || []).filter((hit) => retainedAssetIds.has(hit.assetId));
+        if (!person.assetIds.length) return false;
+        const retainedSources = [...new Set(remainingAssets.filter((asset) => person.assetIds.includes(asset.id)).map((asset) => asset.sourceId))];
+        person.sourceIds = [...new Set([...(person.sourceIds || []), ...retainedSources])].filter((sourceId) => db.sources.some((source) => source.id === sourceId && source.id !== value.sourceId));
+        if (person.sourceId === value.sourceId) person.sourceId = retainedSources[0] || person.sourceIds[0];
+        return true;
+      };
+      db.people = (db.people || []).filter(keepTransferredCategories);
+      db.ignoredPeople = (db.ignoredPeople || []).filter(keepTransferredCategories);
+      // 整理文件源移除只解除浏览索引，保留人物与实体目录的绑定供后续改名和重新挂载。
+      db.sources = (db.sources || []).filter((source) => source.id !== value.sourceId); db.assets = remainingAssets; db.folders = (db.folders || []).filter((folder) => folder.sourceId !== value.sourceId);
+      if (db.recognitionRuns) delete db.recognitionRuns[value.sourceId];
+      for (const job of jobs.values()) if (job.sourceId === value.sourceId && ['queued', 'running'].includes(job.status)) job.cancelled = true;
+      await saveDb(db); return json(res, 200, publicDb(db));
+    }
+    if (req.method === 'POST' && url.pathname === '/api/scan') {
+      const value = await body(req);
+      // 空路径会退化成扫描服务进程的当前目录（把程序目录整个塞进索引），必须挡掉。
+      if (!value.path || !String(value.path).trim()) return json(res, 400, { error: '缺少文件夹路径' });
+      let source;
+      try { source = await scanSourceIntoDb(db, value.path || ''); } catch (error) { return json(res, 400, { error: error.message }); }
+      await saveDb(db); return json(res, 200, { ...publicDb(db), source, scan: source.counts });
+    }
+    if (req.method === 'GET' && url.pathname === '/api/categories') {
+      const sourceId = selectedSourceId(db, url.searchParams.get('sourceId'));
+      // 打开分类视图时顺手对齐一次，覆盖“文件被移动但数量没变”的情况。
+      scheduleCategoriesPrune();
+      if (!sourceId) return json(res, 200, { sourceId: null, status: 'none', counts: {}, previews: {}, items: {}, imageTotal: 0, labels: categoryLabels });
+      const images = (db.assets || []).filter((asset) => asset.sourceId === sourceId && asset.type === 'image');
+      const data = await readCategories(sourceId);
+      const summary = data ? categorySummary(data, images) : { counts: {}, previews: {} };
+      const job = [...jobs.values()].find((item) => item.sourceId === sourceId && item.kind === 'category' && ['queued', 'running'].includes(item.status));
+      return json(res, 200, {
+        sourceId,
+        status: job ? job.status : data ? (data.partial ? 'partial' : 'done') : 'none',
+        job: job ? jobSnapshot(job) : null,
+        updatedAt: data?.updatedAt || null,
+        threshold: data?.threshold ?? CATEGORY_THRESHOLD,
+        version: data?.version ?? null,
+        classifierVersion: classifierVersion(),
+        total: data?.total ?? 0,
+        done: data?.done ?? 0,
+        errors: data?.errors ?? 0,
+        counts: summary.counts,
+        previews: summary.previews,
+        items: data?.items || {},
+        imageTotal: images.length,
+        labels: categoryLabels,
+      });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/categories/run') {
+      const value = await body(req);
+      const sourceId = selectedSourceId(db, value.sourceId);
+      if (!sourceId) return json(res, 400, { error: '请先选择文件源' });
+      const source = (db.sources || []).find((item) => item.id === sourceId);
+      if (source?.kind === 'organized-category') return json(res, 409, { error: '人物整理目录用于分类浏览；请在原始文件源运行智能分类' });
+      const images = (db.assets || []).filter((asset) => asset.sourceId === sourceId && asset.type === 'image');
+      if (!images.length) return json(res, 400, { error: '当前文件源没有可分类的图片' });
+      const active = [...jobs.values()].find((item) => item.sourceId === sourceId && item.kind === 'category' && ['queued', 'running'].includes(item.status));
+      if (active) return json(res, 202, { jobId: active.id, total: active.total, status: active.status, reused: true });
+      const jobId = id(`${sourceId}|category|${Date.now()}`);
+      const job = { id: jobId, sourceId, kind: 'category', total: images.length, processed: 0, errors: 0, status: 'queued', message: '智能分类已排队', startedAt: new Date().toISOString() };
+      jobs.set(jobId, job);
+      runCategoryJob(job, images, sourceId).catch((error) => {
+        job.status = 'failed';
+        job.error = error.message;
+        job.message = `智能分类失败：${error.message}`;
+        job.finishedAt = new Date().toISOString();
+        apiLog(`  categories: failed source=${sourceId} ${error.message}\n`);
+      });
+      apiLog(`  categories: start source=${sourceId} images=${images.length} job=${jobId}\n`);
+      return json(res, 202, { jobId, sourceId, total: images.length, status: job.status });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/categories/cancel') {
+      const value = await body(req);
+      const sourceId = selectedSourceId(db, value.sourceId);
+      let cancelled = 0;
+      for (const job of jobs.values()) {
+        if (job.sourceId !== sourceId || job.kind !== 'category' || !['queued', 'running'].includes(job.status)) continue;
+        job.cancelled = true;
+        cancelled += 1;
+        try { job.child?.kill(); } catch { /* 进程可能已退出 */ }
+      }
+      return json(res, 200, { cancelled });
+    }
+    if (req.method === 'GET' && url.pathname === '/api/duplicates') {
+      const sourceId = selectedSourceId(db, url.searchParams.get('sourceId'));
+      if (!sourceId) return json(res, 200, { sourceId: null, status: 'none', groups: [], wasted: 0, mediaTotal: 0 });
+      const media = (db.assets || []).filter((asset) => asset.sourceId === sourceId && (asset.type === 'image' || asset.type === 'video'));
+      const data = await readDuplicates(sourceId);
+      const job = duplicateJob(sourceId);
+      const source = (db.sources || []).find((item) => item.id === sourceId);
+      return json(res, 200, {
+        sourceId,
+        status: job ? job.status : data ? 'done' : 'none',
+        job: job ? jobSnapshot(job) : null,
+        updatedAt: data?.updatedAt || null,
+        deep: data?.deep || false,
+        groups: data?.groups || [],
+        wasted: data?.wasted || 0,
+        mediaTotal: media.length,
+        network: await isNetworkPath(source?.path || ''),
+      });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/duplicates/scan') {
+      const value = await body(req);
+      const sourceId = selectedSourceId(db, value.sourceId);
+      if (!sourceId) return json(res, 400, { error: '请先选择文件源' });
+      const media = (db.assets || []).filter((asset) => asset.sourceId === sourceId && (asset.type === 'image' || asset.type === 'video'));
+      if (media.length < 2) return json(res, 400, { error: '当前文件源的图片和视频不足以比对' });
+      const active = duplicateJob(sourceId);
+      if (active) return json(res, 202, { jobId: active.id, total: active.total, status: active.status, reused: true });
+      const jobId = id(`${sourceId}|duplicate|${Date.now()}`);
+      const job = { id: jobId, sourceId, kind: 'duplicate', deep: !!value.deep, total: media.length, processed: 0, status: 'queued', message: '重复扫描已排队', startedAt: new Date().toISOString() };
+      jobs.set(jobId, job);
+      runDuplicateJob(job, sourceId, media, { deep: !!value.deep }).catch((error) => {
+        job.status = 'failed';
+        job.error = error.message;
+        job.message = `重复扫描失败：${error.message}`;
+        job.finishedAt = new Date().toISOString();
+        apiLog(`  duplicates: failed source=${sourceId} ${error.message}\n`);
+      });
+      apiLog(`  duplicates: start source=${sourceId} media=${media.length} job=${jobId}\n`);
+      return json(res, 202, { jobId, sourceId, total: media.length, status: job.status });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/duplicates/cancel') {
+      const value = await body(req);
+      const sourceId = selectedSourceId(db, value.sourceId);
+      let cancelled = 0;
+      for (const job of jobs.values()) {
+        if (job.sourceId !== sourceId || job.kind !== 'duplicate' || !['queued', 'running'].includes(job.status)) continue;
+        job.cancelled = true;
+        cancelled += 1;
+        try { job.child?.kill(); } catch { /* 进程可能已退出 */ }
+      }
+      return json(res, 200, { cancelled });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/duplicates/delete') {
+      const value = await body(req);
+      const sourceId = selectedSourceId(db, value.sourceId);
+      const wanted = new Set((value.assetIds || []).map(String));
+      if (!sourceId) return json(res, 400, { error: '请先选择文件源' });
+      if (!wanted.size) return json(res, 400, { error: '没有需要清理的文件' });
+      const source = (db.sources || []).find((item) => item.id === sourceId);
+      if (!source) return json(res, 404, { error: '文件源不存在' });
+      const targets = (db.assets || []).filter((asset) => asset.sourceId === sourceId && wanted.has(asset.id));
+      if (!targets.length) return json(res, 400, { error: '这些文件已不在索引中，请重新扫描' });
+      const runningDelete = [...dupeDeleteJobs.values()].find((item) => item.sourceId === sourceId && item.status === 'running');
+      if (runningDelete) return json(res, 202, { jobId: runningDelete.id, status: runningDelete.status, total: runningDelete.total, processed: runningDelete.processed, reused: true });
+      const stoppedJobs = cancelJobsForSource(sourceId);
+      const jobId = id(`delete|${sourceId}|${Date.now()}|${Math.random()}`);
+      const job = { id: jobId, sourceId, status: 'queued', total: targets.length, processed: 0, removed: 0, failed: [], message: '正在准备清理…', startedAt: new Date().toISOString() };
+      dupeDeleteJobs.set(jobId, job);
+      runDuplicateDeleteJob(job, db, sourceId, targets).catch((error) => {
+        job.status = 'failed'; job.error = error.message; job.message = `清理失败：${error.message}`; job.finishedAt = new Date().toISOString();
+        console.error('重复文件清理失败:', error);
+      });
+      const networkSource = await isNetworkPath(source.path || '');
+      return json(res, 202, { jobId, status: job.status, total: targets.length, stoppedJobs, recycleBin: !networkSource, network: networkSource });
+    }
+    if (req.method === 'GET' && url.pathname === '/api/duplicates/delete') {
+      const job = dupeDeleteJobs.get(String(url.searchParams.get('jobId') || ''));
+      if (!job) return json(res, 404, { error: '清理任务不存在或已结束' });
+      return json(res, 200, dupeDeleteSnapshot(job));
+    }
+    if (req.method === 'POST' && url.pathname === '/api/analyze') {
+      const value = await body(req); const asset = assetFor(db, value.path); if (!asset) return json(res, 404, { error: '文件不在已索引的文件源中' }); return json(res, 200, { assetId: asset.id, ...await inference.analyzeAsset(asset.path, { maxVideoFrames: 16 }) });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/recognize') {
+      const value = await body(req); const sourceId = selectedSourceId(db, value.sourceId); const requestedType = value.type === 'image' || value.type === 'video' ? value.type : null; const candidates = db.assets.filter((asset) => asset.sourceId === sourceId && (asset.type === 'image' || asset.type === 'video') && (!requestedType || asset.type === requestedType));
+      if (!sourceId) return json(res, 400, { error: '请先扫描一个文件夹' });
+      const selectedSource = db.sources.find((source) => source.id === sourceId);
+      if (selectedSource?.kind === 'organized-category') return json(res, 409, { error: '人物整理目录用于分类浏览；请在原始文件源运行识别，避免重复生成分类结果' });
+      const activeJob = [...jobs.values()].find((job) => job.sourceId === sourceId && ['queued', 'running'].includes(job.status));
+      if (activeJob) return json(res, 202, { jobId: activeJob.id, sourceId, total: activeJob.total, status: activeJob.status, reused: true });
+      const jobId = id(`${sourceId}|${Date.now()}|${Math.random()}`);
+      const job = { id: jobId, sourceId, total: candidates.length, processed: 0, faces: 0, errors: 0, filterStats: emptyFilterStats(), current: '', message: '识别任务已排队', status: 'queued', startedAt: new Date().toISOString(), people: [] };
+      jobs.set(jobId, job);
+      runRecognitionJob(job, candidates, value.includeFolderOnMatch ?? db.settings.includeFolderOnMatch).catch(async (error) => {
+        job.status = 'failed'; job.error = error.message; job.message = `识别失败：${error.message}`; job.finishedAt = new Date().toISOString(); jobs.set(jobId, job);
+        try {
+          const latest = await loadDb();
+          if (latest.sources.some((source) => source.id === sourceId)) { latest.recognitionRuns = { ...(latest.recognitionRuns || {}), [sourceId]: recognitionSummary(job) }; await saveDb(latest); }
+        } catch (saveError) { console.error('保存识别失败摘要时出错:', saveError.message); }
+      });
+      return json(res, 202, { jobId, sourceId, total: candidates.length, status: job.status });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/recognize/videos') {
+      const value = await body(req);
+      const sourceId = selectedSourceId(db, value.sourceId);
+      if (!sourceId) return json(res, 400, { error: '请先扫描一个文件夹' });
+      const selectedSource = db.sources.find((source) => source.id === sourceId);
+      if (selectedSource?.kind === 'organized-category') return json(res, 409, { error: '人物整理目录用于分类浏览；请切回原始文件源再做视频补全' });
+      const activeJob = [...jobs.values()].find((job) => job.sourceId === sourceId && ['queued', 'running'].includes(job.status));
+      if (activeJob) return json(res, 202, { jobId: activeJob.id, sourceId, status: activeJob.status, reused: true });
+      const jobId = id(`${sourceId}|video|${Date.now()}|${Math.random()}`);
+      const job = { id: jobId, sourceId, kind: 'video-supplement', total: 0, processed: 0, faces: 0, errors: 0, filterStats: emptyFilterStats(), current: '', message: '视频补全已排队', status: 'queued', startedAt: new Date().toISOString(), people: [] };
+      jobs.set(jobId, job);
+      supplementVideoFaces(job, sourceId, value).catch(async (error) => {
+        job.status = 'failed'; job.error = error.message; job.message = `视频补全失败：${error.message}`;
+        job.finishedAt = new Date().toISOString(); jobs.set(jobId, job);
+        logLine(`recognize/videos 失败 source=${sourceId} ${error.message}`);
+      });
+      return json(res, 202, { jobId, sourceId, status: job.status });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/recognize/cancel') {
+      const value = await body(req); const sourceId = selectedSourceId(db, value.sourceId);
+      let cancelled = 0;
+      for (const job of jobs.values()) if (job.sourceId === sourceId && ['queued', 'running'].includes(job.status)) { job.cancelled = true; cancelled++; }
+      apiLog(`  recognize/cancel: source=${sourceId} cancelled=${cancelled}\n`);
+      return json(res, 200, { cancelled });
+    }
+    if (req.method === 'GET') {
+      if (url.pathname.startsWith('/api/')) return json(res, 404, { error: '接口不存在' });
+      const relative = url.pathname === '/' ? '/index.html' : url.pathname; const safe = path.normalize(relative).replace(/^([.][.][\\/])+/, ''); const file = path.join(root, 'public', safe);
+      let content;
+      try { content = await fs.readFile(file); } catch { return json(res, 404, { error: '文件不存在' }); }
+      // 前端已拆成 index.html + app/*.js/*.css，必须给出正确的 MIME：
+      // 浏览器对 type="module" 的脚本做严格 MIME 校验，用 text/plain 会直接拒绝执行。
+      const extension = path.extname(file).toLowerCase();
+      const staticTypes = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.ico': 'image/x-icon', '.woff2': 'font/woff2', '.woff': 'font/woff' };
+      const isHtml = extension === '.html';
+      res.writeHead(200, { 'content-type': staticTypes[extension] || 'text/plain; charset=utf-8', 'cache-control': isHtml ? 'no-store, no-cache, must-revalidate' : 'no-cache' });
+      return res.end(content);
+    }
+    return json(res, 404, { error: 'not found' });
+  } catch (error) { return json(res, 500, { error: error.message }); }
+});
+server.listen(port, async () => {
+  console.log(`拾光撷影服务已启动: http://localhost:${port}`);
+  // 启动后绑定文件源监听，之后新增/移除文件源会在写盘时自动重新绑定。
+  try { watchSourceRoots(await loadDb()); } catch (error) { apiLog(`  watch: 初始化失败 ${error.message}\n`); }
+});

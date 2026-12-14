@@ -1,0 +1,817 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>拾光撷影 · 浏览区原型</title>
+<style>
+  :root{
+    --bg:#edf0f5;--panel:#fff;--ink:#0f172a;--ink2:#64748b;--ink3:#94a3b8;
+    --line:#e2e8f0;--line2:#eef2f7;--src:#2563eb;--src-bg:#eff6ff;
+    --person:#059669;--person-bg:#ecfdf5;--file:#d97706;--file-bg:#fffbeb;
+    --danger:#dc2626;--r:12px;
+    --shadow:0 1px 2px rgba(15,23,42,.05),0 1px 3px rgba(15,23,42,.07);
+    --shadow-lift:0 12px 32px rgba(15,23,42,.16);
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{font-family:system-ui,-apple-system,"Segoe UI","Microsoft YaHei","PingFang SC",sans-serif;background:var(--bg);color:var(--ink);height:100vh;overflow:hidden;-webkit-font-smoothing:antialiased}
+  button{font-family:inherit;font-size:13px;border:none;cursor:pointer;border-radius:8px;background:none;color:inherit}
+  button:focus-visible{outline:2px solid var(--src);outline-offset:2px}
+  .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
+
+  .topbar{display:flex;align-items:center;gap:18px;height:56px;padding:0 20px;background:#fff;border-bottom:1px solid var(--line);position:sticky;top:0;z-index:30}
+  .brand{display:flex;align-items:center;gap:9px;font-weight:700;font-size:15px}
+  .brand .mark{width:22px;height:22px;border-radius:7px;background:linear-gradient(135deg,#1d4ed8,#3b82f6);display:flex;align-items:center;justify-content:center;box-shadow:0 2px 6px rgba(37,99,235,.35)}
+  .brand .mark svg{width:13px;height:13px;stroke:#fff;fill:none;stroke-width:2}
+  .top-tabs{display:flex;gap:2px;background:#f1f5f9;border-radius:9px;padding:3px}
+  .top-tabs button{padding:6px 15px;border-radius:7px;font-size:13px;color:var(--ink2)}
+  .top-tabs button.on{background:#fff;color:var(--ink);font-weight:600;box-shadow:var(--shadow)}
+  .top-right{margin-left:auto;display:flex;align-items:center;gap:10px}
+  .status-pill{display:flex;align-items:center;gap:7px;font-size:12px;color:var(--ink2);background:#f8fafc;border:1px solid var(--line);padding:5px 12px;border-radius:20px}
+  .status-pill .dot{width:7px;height:7px;border-radius:50%;background:var(--src)}
+
+  .shell{display:grid;grid-template-columns:252px minmax(0,1fr) 296px;height:calc(100vh - 56px);overflow:hidden}
+  .pane{background:var(--panel);overflow:auto;min-height:0}
+  .tree-pane{border-right:1px solid var(--line);padding:14px 10px 26px;display:flex;flex-direction:column;gap:6px}
+  .pane-title{display:flex;align-items:center;justify-content:space-between;font-size:11px;font-weight:700;letter-spacing:.5px;color:var(--ink2);padding:4px 8px 6px}
+
+  .src-pick{display:flex;flex-direction:column;gap:6px;padding-bottom:10px;border-bottom:1px solid var(--line2);margin-bottom:6px}
+  .src-btn{display:flex;align-items:center;gap:9px;padding:9px 10px;border-radius:10px;border:1px solid transparent;text-align:left;width:100%}
+  .src-btn:hover{background:#f8fafc}
+  .src-btn.on{background:var(--src-bg);border-color:#bfdbfe}
+  .src-ico{width:30px;height:30px;border-radius:8px;background:linear-gradient(135deg,#dbeafe,#eff6ff);display:flex;align-items:center;justify-content:center;flex:none;color:var(--src)}
+  .src-ico svg{width:15px;height:15px;stroke:currentColor;fill:none;stroke-width:1.8}
+  .src-meta{min-width:0;flex:1}
+  .src-meta .t{font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:block}
+  .src-meta .s{font-size:11px;color:var(--ink3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:block}
+
+  .tree{font-size:13px;user-select:none}
+  .tnode{display:flex;align-items:center;gap:4px;padding:5px 8px;border-radius:7px;cursor:pointer;color:#334155;position:relative}
+  .tnode:hover{background:#f6f8fb}
+  .tnode.on{background:#e8efff;color:#1d4ed8;font-weight:600}
+  .tnode .tw{width:14px;height:14px;flex:none;display:flex;align-items:center;justify-content:center;color:var(--ink3);transition:transform .15s}
+  .tnode .tw svg{width:9px;height:9px;stroke:currentColor;fill:none;stroke-width:2.4}
+  .tnode .tw.open{transform:rotate(90deg)}
+  .tnode .ico{width:14px;height:14px;flex:none;color:#60a5fa}
+  .tnode .ico svg{width:14px;height:14px;stroke:currentColor;fill:none;stroke-width:1.7}
+  .tnode .nm{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .tnode .ct{font-size:11px;color:var(--ink3);font-variant-numeric:tabular-nums}
+  .tnode .who{display:inline-flex;gap:3px;margin-left:2px}
+  .tnode .who i{width:5px;height:5px;border-radius:50%;background:var(--person);opacity:.75}
+  .kids{margin-left:14px;border-left:1px dashed #e6ebf3;padding-left:4px}
+  .tree-empty{padding:8px 10px;font-size:12px;color:var(--ink3)}
+
+  .center{display:flex;flex-direction:column;min-width:0;min-height:0;background:var(--bg)}
+  .center-head{background:var(--panel);border-bottom:1px solid var(--line);padding:10px 18px;display:flex;flex-direction:column;gap:9px;flex:none}
+  .row1{display:flex;align-items:center;gap:10px;min-width:0}
+  .up-btn{width:30px;height:30px;border:1px solid var(--line);background:#fff;border-radius:8px;display:flex;align-items:center;justify-content:center;color:var(--ink2);flex:none}
+  .up-btn:hover{color:var(--src);border-color:#bfdbfe}
+  .up-btn svg{width:14px;height:14px;stroke:currentColor;fill:none;stroke-width:2}
+  .crumbs{display:flex;align-items:center;gap:5px;font-size:13px;color:var(--ink2);flex:1;min-width:0;overflow:hidden;white-space:nowrap}
+  .crumbs button{font-size:13px;color:var(--ink2);padding:3px 6px;border-radius:6px}
+  .crumbs button:hover{background:#f1f5f9;color:var(--ink)}
+  .crumbs .cur{color:var(--ink);font-weight:650;pointer-events:none}
+  .crumbs .sp{color:#cbd5e1}
+  .row2{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+  .seg{display:flex;background:#f1f5f9;border-radius:9px;padding:2px;gap:2px}
+  .seg button{padding:5px 12px;border-radius:7px;font-size:12px;color:var(--ink2);display:flex;align-items:center;gap:5px}
+  .seg button.on{background:#fff;color:var(--ink);font-weight:600;box-shadow:var(--shadow)}
+  .seg svg{width:12px;height:12px;stroke:currentColor;fill:none;stroke-width:2}
+  .spacer{flex:1}
+  .mini-label{font-size:12px;color:var(--ink2);font-weight:600}
+  select{font-family:inherit;font-size:12px;padding:6px 8px;border:1px solid var(--line);border-radius:8px;background:#fff;color:var(--ink)}
+  .icon-btn{width:30px;height:30px;border:1px solid var(--line);background:#fff;border-radius:8px;display:flex;align-items:center;justify-content:center;color:var(--ink2)}
+  .icon-btn:hover{color:var(--src);border-color:#bfdbfe}
+  .icon-btn svg{width:14px;height:14px;stroke:currentColor;fill:none;stroke-width:2}
+  .count-note{font-size:12px;color:var(--ink3)}
+
+  .content{flex:1;min-height:0;overflow-y:auto;padding:14px 18px 84px;overscroll-behavior:contain}
+  .content.list-mode{padding-bottom:96px}
+
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(148px,1fr));gap:10px}
+  .cell{border:1px solid var(--line);background:#fff;border-radius:10px;overflow:hidden;cursor:pointer;position:relative;transition:box-shadow .15s,transform .1s,border-color .15s}
+  .cell:hover{box-shadow:0 6px 18px rgba(15,23,42,.10);transform:translateY(-1px)}
+  .cell.sel{border-color:var(--src);box-shadow:0 0 0 2px rgba(37,99,235,.25)}
+  .thumb{aspect-ratio:4/3;position:relative;display:flex;align-items:center;justify-content:center;color:rgba(255,255,255,.9);font-size:11px;letter-spacing:.5px;font-weight:600}
+  .thumb .tag{position:absolute;left:6px;bottom:6px;background:rgba(15,23,42,.62);color:#fff;font-size:10px;padding:2px 6px;border-radius:5px;backdrop-filter:blur(2px);font-weight:500}
+  .thumb .pick{position:absolute;right:6px;top:6px;width:17px;height:17px;border-radius:5px;border:1.5px solid rgba(255,255,255,.85);background:rgba(15,23,42,.25);display:flex;align-items:center;justify-content:center;opacity:0;transition:opacity .12s}
+  .cell:hover .pick,.cell.sel .pick{opacity:1}
+  .cell.sel .pick{background:var(--src);border-color:var(--src)}
+  .pick svg{width:11px;height:11px;stroke:#fff;fill:none;stroke-width:2.4;opacity:0}
+  .cell.sel .pick svg{opacity:1}
+  .cell .meta{padding:7px 8px 8px}
+  .cell .n{font-size:11.5px;color:#334155;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-variant-numeric:tabular-nums}
+  .cell .d{font-size:10.5px;color:var(--ink3);margin-top:2px;display:flex;justify-content:space-between;gap:4px}
+  .folder-cell .thumb{background:linear-gradient(135deg,#e0ecff,#f4f8ff);color:#2563eb}
+  .folder-cell .thumb svg{width:34px;height:34px;stroke:#3b82f6;fill:#dbeafe;stroke-width:1.5}
+
+  table.list{width:100%;border-collapse:separate;border-spacing:0;background:#fff;border:1px solid var(--line);border-radius:10px;overflow:hidden;font-size:12.5px}
+  table.list th{text-align:left;font-size:11px;font-weight:700;color:var(--ink2);background:#f8fafc;padding:8px 10px;border-bottom:1px solid var(--line);white-space:nowrap;letter-spacing:.3px}
+  table.list th.sortable{cursor:pointer}
+  table.list th.sortable:hover{color:var(--src)}
+  table.list th .arw{color:var(--src);margin-left:2px}
+  table.list td{padding:7px 10px;border-bottom:1px solid var(--line2);color:#334155;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:240px}
+  table.list tr:last-child td{border-bottom:none}
+  table.list tbody tr{cursor:pointer}
+  table.list tbody tr:hover td{background:#f8fafc}
+  table.list tbody tr.sel td{background:#eef4ff}
+  table.list tbody tr.sel td:first-child{box-shadow:inset 3px 0 0 var(--src)}
+  .fname{display:flex;align-items:center;gap:7px}
+  .fname svg{width:14px;height:14px;flex:none;stroke:#3b82f6;fill:#dbeafe;stroke-width:1.4}
+  .fname .ext{color:var(--ink3)}
+  .num{font-variant-numeric:tabular-nums}
+  .chip{display:inline-flex;align-items:center;gap:4px;font-size:10.5px;padding:2px 7px;border-radius:20px;background:var(--person-bg);color:#047857;font-weight:600;margin-right:4px}
+  .chip.gray{background:#f1f5f9;color:var(--ink2);font-weight:500}
+  .cbox{width:14px;height:14px;border-radius:4px;border:1.5px solid #cbd5e1;background:#fff;display:inline-flex;align-items:center;justify-content:center;flex:none}
+  .cbox svg{width:10px;height:10px;stroke:#fff;fill:none;stroke-width:2.6;opacity:0}
+  tr.sel .cbox,.cell.sel .cbox{background:var(--src);border-color:var(--src)}
+  tr.sel .cbox svg,.cell.sel .cbox svg{opacity:1}
+
+  .detail-pane{border-left:1px solid var(--line);padding:16px 15px 30px;display:flex;flex-direction:column;gap:12px;font-size:12.5px}
+  .d-card{border:1px solid var(--line);border-radius:var(--r);padding:12px;background:#fff;box-shadow:var(--shadow)}
+  .d-title{font-size:11px;font-weight:700;color:var(--ink2);letter-spacing:.4px;margin-bottom:9px;display:flex;align-items:center;justify-content:space-between}
+  .d-name{font-size:15px;font-weight:700;line-height:1.3;word-break:break-all}
+  .d-path{font-size:11px;color:var(--ink3);margin-top:4px;word-break:break-all;line-height:1.45}
+  .kv{display:flex;justify-content:space-between;padding:5px 0;border-bottom:1px dashed var(--line2);font-size:12px;color:var(--ink2)}
+  .kv:last-child{border-bottom:none}
+  .kv b{color:var(--ink);font-weight:600;font-variant-numeric:tabular-nums}
+  .bar{height:6px;border-radius:20px;background:#eef2f7;overflow:hidden;display:flex;margin-top:8px}
+  .bar i{display:block;height:100%}
+  .bar .p1{background:var(--person)}
+  .bar .p2{background:#f59e0b}
+  .bar .p3{background:#cbd5e1}
+  .legend{display:flex;gap:10px;margin-top:7px;font-size:10.5px;color:var(--ink3);flex-wrap:wrap}
+  .legend span{display:inline-flex;align-items:center;gap:4px}
+  .legend em{width:7px;height:7px;border-radius:2px;display:inline-block}
+  .d-actions{display:flex;gap:7px;margin-top:11px}
+  .d-actions button{flex:1;padding:7px 0;font-size:12px;border:1px solid var(--line);background:#f8fafc;border-radius:8px;color:var(--ink)}
+  .d-actions button:hover{background:#eef2f7}
+  .d-actions button.primary{background:var(--src);border-color:var(--src);color:#fff}
+  .d-actions button.primary:hover{background:#1d4ed8}
+  .muted{color:var(--ink3);font-size:11.5px;line-height:1.5}
+
+  .selbar{position:sticky;bottom:10px;margin:-54px 0 10px;display:none;align-items:center;gap:10px;background:rgba(15,23,42,.94);color:#fff;border-radius:12px;padding:9px 12px;box-shadow:var(--shadow-lift);animation:rise .16s ease-out;z-index:12}
+  .selbar.show{display:flex}
+  @keyframes rise{from{transform:translateY(6px);opacity:0}}
+  .selbar .txt{font-size:12.5px;color:#e2e8f0;white-space:nowrap}
+  .selbar .txt b{color:#fff;font-weight:700}
+  .selbar .sb{margin-left:auto;display:flex;gap:7px}
+  .selbar button{padding:6px 11px;border-radius:8px;font-size:12px;background:rgba(255,255,255,.12);color:#f1f5f9;border:1px solid rgba(255,255,255,.14)}
+  .selbar button:hover{background:rgba(255,255,255,.22)}
+  .selbar button.primary{background:var(--src);border-color:var(--src);color:#fff}
+  .selbar button.primary:hover{background:#1d4ed8}
+
+  .mask{position:fixed;inset:0;background:rgba(15,23,42,.42);display:none;align-items:center;justify-content:center;z-index:60;padding:20px}
+  .mask.on{display:flex}
+  .sheet{width:min(520px,100%);background:#fff;border-radius:16px;box-shadow:var(--shadow-lift);padding:18px;max-height:86vh;overflow:auto}
+  .sheet h3{font-size:15px;font-weight:700;margin-bottom:4px}
+  .sheet .hint{font-size:12px;color:var(--ink2);margin-bottom:12px;line-height:1.5}
+  .opt-row{display:grid;grid-template-columns:1fr 1fr;gap:9px;margin-bottom:12px}
+  .opt{border:1px solid var(--line);border-radius:10px;padding:10px 11px;text-align:left;background:#fff}
+  .opt .t{font-size:13px;font-weight:650;display:block}
+  .opt .s{font-size:11px;color:var(--ink3);margin-top:2px;display:block;line-height:1.4}
+  .opt.on{border-color:var(--src);background:var(--src-bg);box-shadow:0 0 0 1px var(--src) inset}
+  .target-list{border:1px solid var(--line);border-radius:10px;max-height:230px;overflow:auto;margin-bottom:12px}
+  .trow{display:flex;align-items:center;gap:9px;padding:9px 11px;border-bottom:1px solid var(--line2);cursor:pointer;font-size:12.5px}
+  .trow:last-child{border-bottom:none}
+  .trow:hover{background:#f8fafc}
+  .trow.on{background:#eef4ff}
+  .trow .ti{width:22px;height:22px;border-radius:6px;background:var(--person-bg);color:#047857;display:flex;align-items:center;justify-content:center;flex:none;font-size:11px;font-weight:700}
+  .trow .tt{flex:1;min-width:0}
+  .trow .tt .n{display:block;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .trow .tt .p{display:block;font-size:10.5px;color:var(--ink3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .sheet-foot{display:flex;align-items:center;gap:9px}
+  .sheet-foot .sum{flex:1;font-size:11.5px;color:var(--ink2);line-height:1.5}
+  .sheet-foot .sum b{color:var(--ink)}
+  .sheet-foot button{padding:9px 16px;font-size:13px;border-radius:9px;border:1px solid var(--line);background:#f8fafc;color:var(--ink)}
+  .sheet-foot button.go{background:var(--src);border-color:var(--src);color:#fff;font-weight:600}
+  .toast{position:fixed;left:50%;bottom:26px;transform:translate(-50%,20px);background:#0f172a;color:#fff;font-size:12.5px;padding:10px 16px;border-radius:10px;opacity:0;pointer-events:none;transition:all .2s;z-index:99}
+  .toast.on{opacity:1;transform:translate(-50%,0)}
+
+  /* 拖拽 */
+  .cell[draggable="true"],table.list tbody tr[draggable="true"]{cursor:grab}
+  .drag-src{opacity:.45}
+  .drop-hot{outline:2px dashed var(--src);outline-offset:-2px;background:#eef4ff !important}
+  .tnode.drop-hot{background:#dbeafe !important;color:#1d4ed8}
+  .crumbs button.drop-hot{background:#dbeafe;color:#1d4ed8;outline:2px dashed var(--src);outline-offset:1px}
+  .drag-badge{position:fixed;z-index:95;pointer-events:none;background:#0f172a;color:#fff;font-size:12px;padding:6px 11px;border-radius:8px;box-shadow:var(--shadow-lift);display:none;white-space:nowrap}
+  .drag-badge.on{display:block}
+  .drag-badge b{font-weight:700}
+  body.dragging .cell:hover{transform:none;box-shadow:none}
+
+  @media (max-width:1180px){.shell{grid-template-columns:232px minmax(0,1fr)}.detail-pane{display:none}}
+  @media (max-width:860px){
+    body{height:auto;overflow:auto}
+    .shell{grid-template-columns:1fr;height:auto}
+    .tree-pane{display:none}
+    .content{max-height:none}
+    .topbar{padding:0 12px;gap:10px}
+    .top-tabs button{padding:6px 10px}
+  }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand"><span class="mark"><svg viewBox="0 0 24 24"><path d="M3 7h18v12H3z"/><path d="M8 7V4h8v3"/></svg></span><span>拾光撷影</span></div>
+  <nav class="top-tabs">
+    <button data-view="browse" class="on">浏览</button>
+    <button data-view="people">人物</button>
+    <button data-view="folders">文件夹</button>
+  </nav>
+  <div class="top-right"><div class="status-pill"><span class="dot"></span><span id="statusText">原型演示 · 数据为示意</span></div></div>
+</header>
+
+<div class="shell">
+  <!-- 左栏：来源切换 + 目录树 -->
+  <aside class="pane tree-pane">
+    <div class="pane-title"><span>数据源</span><span id="srcTotal">2 个来源</span></div>
+    <div class="src-pick" id="srcPick"></div>
+    <div class="pane-title"><span>目录</span><span>按层级</span></div>
+    <div class="tree" id="tree"></div>
+  </aside>
+
+  <!-- 中间：浏览区 -->
+  <section class="center">
+    <div class="center-head">
+      <div class="row1">
+        <button class="up-btn" id="upBtn" title="上一级"><svg viewBox="0 0 24 24"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg></button>
+        <div class="crumbs" id="crumbs"></div>
+        <span class="count-note" id="countNote"></span>
+      </div>
+      <div class="row2">
+        <div class="seg" id="viewSeg">
+          <button data-mode="grid" class="on"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/></svg><span>缩略图</span></button>
+          <button data-mode="list"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg><span>列表</span></button>
+        </div>
+        <span class="spacer"></span>
+        <span class="mini-label">排序</span>
+        <select id="sortSel">
+          <option value="name">名称</option>
+          <option value="date">修改日期</option>
+          <option value="size">大小</option>
+          <option value="count">张数</option>
+          <option value="people">含人物数</option>
+        </select>
+        <button class="icon-btn" id="dirBtn" title="切换正反序"><svg viewBox="0 0 24 24"><path d="M7 3v18"/><path d="M3 7l4-4 4 4"/></svg></button>
+        <button class="icon-btn" id="selAllBtn" title="全选"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></svg></button>
+      </div>
+    </div>
+
+    <div class="content" id="content"></div>
+    <div class="selbar" id="selbar"></div>
+  </section>
+
+  <!-- 右栏：当前目录/选中项详情 -->
+  <aside class="pane detail-pane" id="detail"></aside>
+</div>
+
+<!-- 移动/复制面板 -->
+<div class="mask" id="mask">
+  <div class="sheet">
+    <h3 id="sheetTitle">整理到</h3>
+    <p class="hint" id="sheetHint"></p>
+    <div class="opt-row" id="modeRow">
+      <button class="opt on" data-mode="move"><span class="t">移动到</span><span class="s">原位置不再保留，省一份空间</span></button>
+      <button class="opt" data-mode="copy"><span class="t">复制到</span><span class="s">原文件保留，副本放到目标位置</span></button>
+    </div>
+    <div class="pane-title" style="padding:0 0 7px"><span>选择目标</span><span>人物目录或普通文件夹</span></div>
+    <div class="target-list" id="targetList"></div>
+    <div class="sheet-foot">
+      <div class="sum" id="sheetSum"></div>
+      <button id="sheetCancel">取消</button>
+      <button class="go" id="sheetGo">开始</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+<div class="drag-badge" id="dragBadge"></div>
+
+<script>
+(() => {
+  'use strict';
+  const $ = id => document.getElementById(id);
+
+  /* ===== 演示数据（全是占位图，不含真实照片） ===== */
+  const PEOPLE = ['示例人物 A','示例人物 B','示例人物 C','示例人物 D','示例人物 E'];
+  const SOURCES = [
+    { id:'japan', name:'旅行素材', path:'\\\\NAS\\演示库\\旅行', total:223, tree:{ name:'旅行素材', kids:[
+      { name:'2023', kids:[ { name:'城市A', files:46, date:'2023-11-08', people:{ '示例人物 A':18,'示例人物 B':4 } }, { name:'城市B', files:38, date:'2023-11-05', people:{ '示例人物 A':9 } } ] },
+      { name:'2024', kids:[ { name:'春季', files:52, date:'2024-04-02', people:{ '示例人物 A':22,'示例人物 C':6 } }, { name:'远足', files:34, date:'2024-10-19', people:{ '示例人物 B':11 } }, { name:'夜景', files:41, date:'2024-12-01', people:{ '示例人物 D':7 } } ] },
+      { name:'导出', kids:[ { name:'示例人物 A 2024', files:73, date:'2025-03-11', people:{ '示例人物 A':73 } }, { name:'示例人物 B 2024', files:58, date:'2025-03-11', people:{ '示例人物 B':58 } } ] }
+    ]}},
+    { id:'expo', name:'活动拍摄', path:'\\\\NAS\\演示库\\活动', total:540, tree:{ name:'活动拍摄', kids:[
+      { name:'Day1', files:212, date:'2026-04-28', people:{} },
+      { name:'Day2', files:254, date:'2026-04-29', people:{} },
+      { name:'花絮', files:173, date:'2026-04-30', people:{} }
+    ]}}
+  ];
+
+  const state = { source:'japan', path:['旅行素材','2024','春季'], mode:'grid', sort:'date', dir:'desc', sel:new Set(), expanded:new Set(['旅行素材','2024']), tab:'browse' };
+
+  function findNode(list, name) {
+    for (const node of list) { if (node.name === name) return node; const hit = node.kids ? findNode(node.kids, name) : null; if (hit) return hit; }
+    return null;
+  }
+  const currentSource = () => SOURCES.find(s => s.id === state.source);
+  function nodeByPath(parts) {
+    let node = currentSource().tree;
+    for (const part of parts.slice(1)) {
+      const kid = (node.kids || []).find(item => item.name === part);
+      if (!kid) return null;
+      node = kid;
+    }
+    return node;
+  }
+  const currentNode = () => nodeByPath(state.path) || currentSource().tree;
+
+  /* 生成占位条目：数量随目录变化，日期/大小用确定性伪随机，避免每次刷新跳动 */
+  const HUES = [206, 220, 194, 30, 262, 340, 168, 16];
+  let uidSeq = 0;
+  const uidOf = node => node._uid || (node._uid = ++uidSeq);
+  function nodeByUid(uid) {
+    let hit = null;
+    const walk = node => { if (hit) return; if (node._uid === uid) { hit = node; return; } (node.kids || []).forEach(walk); };
+    walk(currentSource().tree);
+    return hit;
+  }
+  function ensureItems(node) {
+    if (node._items) return node._items;
+    const base = Number(node.files || 0);
+    const count = (node.kids || []).length ? 0 : Math.min(base || 24, 60);
+    node._items = [];
+    const owners = Object.keys(node.people || {});
+    for (let i = 0; i < count; i += 1) {
+      const seed = (base * 31 + i * 17) % 97;
+      const day = 1 + (seed % 27);
+      const month = 1 + (seed % 12);
+      const year = 2024 + (seed % 2);
+      const people = {};
+      if (owners.length && seed % 3 === 0) people[owners[seed % owners.length]] = 1;
+      if (owners.length > 1 && seed % 11 === 0) people[owners[(seed + 1) % owners.length]] = 1;
+      node._items.push({ id:`f:${uidOf(node)}-${i}`, kind:'file', node,
+        name:`IMG_${String(base || 24).padStart(3,'0')}_${String(i + 1).padStart(3,'0')}.JPG`,
+        count:1, size:(1.8 + (seed % 47) / 10).toFixed(1),
+        date:`${year}-${String(month).padStart(2,'0')}-${String(day).padStart(2,'0')}`,
+        people, peopleCount:Object.keys(people).length, hue:HUES[seed % HUES.length] });
+    }
+    return node._items;
+  }
+
+  function entries() {
+    const node = currentNode();
+    const out = [];
+    for (const kid of node.kids || []) {
+      out.push({ id:`d:${uidOf(kid)}`, kind:'folder', name:kid.name, node:kid,
+        count:kid.files || (kid._items ? kid._items.length : 0), size:null,
+        date:kid.date, people:kid.people || {}, peopleCount:Object.keys(kid.people || {}).length });
+    }
+    for (const file of ensureItems(node)) out.push(file);
+    return out;
+  }
+
+  function isAncestor(ancestor, node) {
+    if (ancestor === node) return true;
+    return (ancestor.kids || []).some(kid => isAncestor(kid, node));
+  }
+
+  /* 真正把条目从当前目录搬到目标目录，用于演示拖拽结果 */
+  function moveEntriesTo(items, targetNode) {
+    const sourceNode = currentNode();
+    if (!targetNode || targetNode === sourceNode) return { moved:0, skipped:items.length };
+    let moved = 0; let skipped = 0;
+    for (const item of items) {
+      if (item.kind === 'folder') {
+        const node = item.node;
+        if (node === targetNode || isAncestor(node, targetNode)) { skipped += 1; continue; }
+        const index = (sourceNode.kids || []).indexOf(node);
+        if (index < 0) { skipped += 1; continue; }
+        sourceNode.kids.splice(index, 1);
+        targetNode.kids = targetNode.kids || [];
+        targetNode.kids.push(node);
+        moved += 1;
+      } else {
+        const list = ensureItems(sourceNode);
+        const index = list.indexOf(item);
+        if (index < 0) { skipped += 1; continue; }
+        list.splice(index, 1);
+        ensureItems(targetNode).push(item);
+        moved += 1;
+      }
+    }
+    return { moved, skipped };
+  }
+
+  function sorted(items) {
+    const dir = state.dir === 'asc' ? 1 : -1;
+    const rank = item => item.kind === 'folder' ? 0 : 1;
+    return [...items].sort((a, b) => {
+      if (rank(a) !== rank(b)) return rank(a) - rank(b);
+      let r = 0;
+      if (state.sort === 'name') r = String(a.name).localeCompare(String(b.name), 'zh');
+      else if (state.sort === 'date') r = String(a.date || '').localeCompare(String(b.date || ''));
+      else if (state.sort === 'size') r = (Number(a.size || 0)) - (Number(b.size || 0));
+      else if (state.sort === 'count') r = (a.count || 0) - (b.count || 0);
+      else if (state.sort === 'people') r = (a.peopleCount || 0) - (b.peopleCount || 0);
+      return r * dir;
+    });
+  }
+
+  /* ===== 渲染 ===== */
+  function renderSources() {
+    $('srcPick').innerHTML = SOURCES.map(source => `
+      <button class="src-btn ${source.id === state.source ? 'on' : ''}" data-src="${source.id}">
+        <span class="src-ico"><svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="8.5" cy="10" r="1.6"/><path d="M4 17l5-4 4 3 4-3 4 4"/></svg></span>
+        <span class="src-meta"><span class="t">${source.name}</span><span class="s">${source.total} 项</span></span>
+      </button>`).join('');
+  }
+
+  function treeNodeHtml(node, depth, trail) {
+    const path = [...trail, node.name];
+    const open = state.expanded.has(node.name);
+    const isCurrent = state.path.join('/') === path.join('/');
+    const dots = node.kids ? '' : Object.keys(node.people || {}).slice(0, 3).map(() => '<i></i>').join('');
+    const count = node._items && node._items.length ? node._items.length : (node.kids ? '' : node.files);
+    return `
+      <div class="tnode ${isCurrent ? 'on' : ''}" data-node="${node.name}" data-path="${encodeURIComponent(JSON.stringify(path))}" style="padding-left:${6 + depth * 2}px">
+        <span class="tw ${open && node.kids ? 'open' : ''}">${node.kids ? '<svg viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></svg>' : ''}</span>
+        <span class="ico">${node.kids ? '<svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>' : '<svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="8" cy="10" r="1.4"/><path d="M4 16l4-3 3 2 3-2 4 3"/></svg>'}</span>
+        <span class="nm">${node.name}</span>
+        ${dots ? `<span class="who">${dots}</span>` : ''}
+        <span class="ct">${count}</span>
+      </div>
+      ${node.kids && open ? `<div class="kids">${node.kids.map(kid => treeNodeHtml(kid, depth + 1, path)).join('')}</div>` : ''}`;
+  }
+
+  function renderTree() {
+    $('tree').innerHTML = treeNodeHtml(currentSource().tree, 0, []);
+  }
+
+  function renderHead() {
+    const node = currentNode();
+    $('crumbs').innerHTML = state.path.map((part, index) => {
+      const last = index === state.path.length - 1;
+      return `${index ? '<span class="sp">/</span>' : ''}<button class="${last ? 'cur' : ''}" data-crumb="${index}">${part}</button>`;
+    }).join('');
+    const items = entries();
+    const folders = items.filter(item => item.kind === 'folder').length;
+    const files = items.length - folders;
+    $('countNote').textContent = folders ? `${folders} 个文件夹 · ${files} 个文件` : `${files} 个文件`;
+    $('upBtn').disabled = state.path.length <= 1;
+    $('upBtn').style.opacity = state.path.length <= 1 ? '.4' : '1';
+    document.querySelectorAll('#viewSeg button').forEach(btn => btn.classList.toggle('on', btn.dataset.mode === state.mode));
+    $('sortSel').value = state.sort;
+    $('dirBtn').innerHTML = state.dir === 'asc'
+      ? '<svg viewBox="0 0 24 24"><path d="M7 21V3"/><path d="M3 17l4 4 4-4"/></svg>'
+      : '<svg viewBox="0 0 24 24"><path d="M7 3v18"/><path d="M3 7l4-4 4 4"/></svg>';
+    $('dirBtn').title = state.dir === 'asc' ? '当前升序' : '当前降序';
+  }
+
+  function thumbStyle(item) {
+    const hue = item.hue || 210;
+    return `background:linear-gradient(135deg,hsl(${hue} 42% 62%),hsl(${hue + 18} 46% 44%))`;
+  }
+
+  function renderContent() {
+    const items = sorted(entries());
+    const content = $('content');
+    if (!items.length) { content.innerHTML = '<div class="muted" style="padding:26px 4px">这个目录下还没有被索引的媒体。</div>'; renderSelbar(); return; }
+
+    if (state.mode === 'grid') {
+      content.className = 'content';
+      content.innerHTML = `<div class="grid">${items.map(item => item.kind === 'folder' ? `
+        <div class="cell folder-cell ${state.sel.has(item.id) ? 'sel' : ''}" data-item="${item.id}" data-drop="1" draggable="true">
+          <div class="thumb" style="background:linear-gradient(135deg,#e6efff,#f6faff)">
+            <svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+            <span class="tag">${item.count} 项</span>
+            <span class="pick"><svg viewBox="0 0 24 24"><path d="M5 13l4 4L19 7"/></svg></span>
+          </div>
+          <div class="meta"><div class="n">${item.name}</div><div class="d"><span>${item.peopleCount ? item.peopleCount + ' 位人物' : '未识别人物'}</span><span>${item.date || ''}</span></div></div>
+        </div>` : `
+        <div class="cell ${state.sel.has(item.id) ? 'sel' : ''}" data-item="${item.id}" draggable="true">
+          <div class="thumb" style="${thumbStyle(item)}">
+            <span>${item.name.replace('.JPG','')}</span>
+            ${Object.keys(item.people).length ? `<span class="tag">${Object.keys(item.people)[0]}</span>` : ''}
+            <span class="pick"><svg viewBox="0 0 24 24"><path d="M5 13l4 4L19 7"/></svg></span>
+          </div>
+          <div class="meta"><div class="n">${item.name}</div><div class="d"><span>${item.size} MB</span><span>${item.date}</span></div></div>
+        </div>`).join('')}</div>`;
+    } else {
+      content.className = 'content list-mode';
+      const arrow = state.dir === 'asc' ? '↑' : '↓';
+      const head = (key, label) => `<th class="sortable" data-sortkey="${key}">${label}${state.sort === key ? `<span class="arw">${arrow}</span>` : ''}</th>`;
+      content.innerHTML = `<table class="list">
+        <thead><tr><th style="width:34px"></th><th>名称</th><th style="width:70px">类型</th><th style="width:80px">大小 / 张数</th><th style="width:120px">修改日期</th><th>含人物</th></tr></thead>
+        <tbody>${items.map(item => `
+          <tr class="${state.sel.has(item.id) ? 'sel' : ''}" data-item="${item.id}" ${item.kind === 'folder' ? 'data-drop="1"' : ''} draggable="true">
+            <td><span class="cbox"><svg viewBox="0 0 24 24"><path d="M5 13l4 4L19 7"/></svg></span></td>
+            <td><span class="fname">${item.kind === 'folder'
+              ? '<svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>'
+              : '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 15l5-4 4 3 4-3 5 4"/></svg>'}${item.name}</span></td>
+            <td>${item.kind === 'folder' ? '文件夹' : '<span class="ext">JPEG</span>'}</td>
+            <td class="num">${item.kind === 'folder' ? `${item.count} 项` : `${item.size} MB`}</td>
+            <td class="num">${item.date || ''}</td>
+            <td>${Object.keys(item.people).length ? Object.keys(item.people).map(name => `<span class="chip">${name}</span>`).join('') : '<span class="chip gray">未识别</span>'}</td>
+          </tr>`).join('')}</tbody>
+      </table>`;
+    }
+    renderSelbar();
+  }
+
+  function renderSelbar() {
+    const count = state.sel.size;
+    const bar = $('selbar');
+    bar.classList.toggle('show', count > 0);
+    if (!count) { bar.innerHTML = ''; return; }
+    const items = entries().filter(item => state.sel.has(item.id));
+    const folders = items.filter(item => item.kind === 'folder').length;
+    bar.innerHTML = `
+      <span class="txt">已选 <b>${count}</b> 项${folders ? ` · 含 ${folders} 个文件夹` : ''}</span>
+      <span class="sb">
+        <button data-act="clear">取消选择</button>
+        <button data-act="look">只看这些</button>
+        <button class="primary" data-act="move">移动到…</button>
+        <button data-act="copy">复制到…</button>
+      </span>`;
+  }
+
+  function renderDetail() {
+    const node = currentNode();
+    const items = entries();
+    const folderCount = items.filter(item => item.kind === 'folder').length;
+    const files = items.length - folderCount;
+    const people = {};
+    items.forEach(item => Object.keys(item.people || {}).forEach(name => { people[name] = (people[name] || 0) + (item.kind === 'folder' ? (item.people[name] || 0) : 1); }));
+    const totalHit = Object.values(people).reduce((sum, n) => sum + n, 0);
+    const total = items.reduce((sum, item) => sum + (item.count || 1), 0);
+    const rate = total ? Math.min(100, Math.round(totalHit / total * 100)) : 0;
+    const sortedPeople = Object.entries(people).sort((a, b) => b[1] - a[1]).slice(0, 4);
+    const palette = ['#059669', '#f59e0b', '#6366f1', '#0ea5e9'];
+    const segs = sortedPeople.map(([name, n], index) => `<i style="width:${Math.max(4, Math.round(n / Math.max(total, 1) * 100))}%;background:${palette[index]}"></i>`).join('') + `<i style="width:${Math.max(0, 100 - rate)}%;background:#e2e8f0"></i>`;
+
+    $('detail').innerHTML = `
+      <div class="d-card">
+        <div class="d-title"><span>当前目录</span><span class="count-note">已索引</span></div>
+        <div class="d-name">${node.name}</div>
+        <div class="d-path">${currentSource().path}\\${state.path.slice(1).join('\\')}</div>
+        <div style="margin-top:10px">
+          <div class="kv"><span>文件夹</span><b>${folderCount}</b></div>
+          <div class="kv"><span>文件</span><b>${files}</b></div>
+          <div class="kv"><span>识别到本人</span><b>${totalHit} / ${total}</b></div>
+        </div>
+      </div>
+      <div class="d-card">
+        <div class="d-title"><span>人物覆盖</span><span class="count-note">${rate}%</span></div>
+        <div class="bar">${segs}</div>
+        <div class="legend">${sortedPeople.map(([name, n], index) => `<span><em style="background:${palette[index]}"></em>${name} ${n}</span>`).join('')}<span><em style="background:#e2e8f0"></em>未识别</span></div>
+        <div class="d-actions">
+          <button class="primary" data-detail-act="organize">整体整理本目录</button>
+        </div>
+      </div>
+      <div class="d-card">
+        <div class="d-title"><span>操作提示</span></div>
+        <div class="muted">在左侧树中切换目录；点选文件或文件夹后，底部会出现"移动到 / 复制到"。列表视图能直接看到每个文件属于谁。</div>
+      </div>`;
+  }
+
+  function render() { renderSources(); renderTree(); renderHead(); renderContent(); renderDetail(); }
+
+  /* ===== 交互 ===== */
+  $('srcPick').addEventListener('click', event => {
+    const btn = event.target.closest('[data-src]'); if (!btn) return;
+    state.source = btn.dataset.src; state.path = [currentSource().tree.name]; state.sel.clear();
+    state.expanded.add(currentSource().tree.name);
+    render();
+  });
+
+  $('tree').addEventListener('click', event => {
+    const node = event.target.closest('[data-node]'); if (!node) return;
+    const path = JSON.parse(decodeURIComponent(node.dataset.path));
+    const target = nodeByPath(path);
+    if (!target) return;
+    if (target.kids) {
+      if (state.expanded.has(target.name) && state.path.join('/') !== path.join('/')) state.expanded.delete(target.name);
+      else state.expanded.add(target.name);
+    }
+    state.path = path; state.sel.clear();
+    render();
+  });
+
+  $('crumbs').addEventListener('click', event => {
+    const btn = event.target.closest('[data-crumb]'); if (!btn) return;
+    const index = Number(btn.dataset.crumb);
+    state.path = state.path.slice(0, index + 1); state.sel.clear(); render();
+  });
+
+  $('upBtn').addEventListener('click', () => { if (state.path.length > 1) { state.path.pop(); state.sel.clear(); render(); } });
+
+  $('viewSeg').addEventListener('click', event => {
+    const btn = event.target.closest('[data-mode]'); if (!btn) return;
+    state.mode = btn.dataset.mode; renderContent(); renderHead();
+  });
+
+  $('sortSel').addEventListener('change', event => { state.sort = event.target.value; renderContent(); renderHead(); });
+  $('dirBtn').addEventListener('click', () => { state.dir = state.dir === 'asc' ? 'desc' : 'asc'; renderContent(); renderHead(); });
+  $('selAllBtn').addEventListener('click', () => {
+    if (state.sel.size) state.sel.clear(); else entries().forEach(item => state.sel.add(item.id));
+    renderContent();
+  });
+
+  $('content').addEventListener('click', event => {
+    const sortHead = event.target.closest('[data-sortkey]');
+    if (sortHead) { state.sort = sortHead.dataset.sortkey; renderContent(); renderHead(); return; }
+    const cell = event.target.closest('[data-item]'); if (!cell) return;
+    const id = cell.dataset.item;
+    if (state.sel.has(id)) state.sel.delete(id); else state.sel.add(id);
+    document.querySelectorAll('[data-item]').forEach(node => node.classList.toggle('sel', state.sel.has(node.dataset.item)));
+    renderSelbar();
+  });
+
+  $('content').addEventListener('dblclick', event => {
+    const cell = event.target.closest('[data-item]'); if (!cell) return;
+    const item = entries().find(entry => entry.id === cell.dataset.item);
+    if (item && item.kind === 'folder') {
+      state.path = [...state.path, item.name]; state.expanded.add(item.name); state.sel.clear(); render();
+    } else if (item) {
+      toast(`原型演示：打开 ${item.name} 大图`);
+    }
+  });
+
+  /* ===== 拖拽移动 ===== */
+  let dragState = null;
+  let hotTarget = null;
+
+  function setHot(element) {
+    if (hotTarget === element) return;
+    if (hotTarget) hotTarget.classList.remove('drop-hot');
+    hotTarget = element;
+    if (hotTarget) hotTarget.classList.add('drop-hot');
+  }
+
+  function badge(count) {
+    const el = $('dragBadge');
+    el.classList.toggle('on', count > 0);
+    el.innerHTML = count > 1 ? `移动 <b>${count}</b> 项` : '移动到文件夹';
+  }
+
+  function dropTargetOf(element) {
+    if (!element || !element.closest) return null;
+    const treeNode = element.closest('.tnode');
+    if (treeNode) return { el:treeNode, node:nodeByPath(JSON.parse(decodeURIComponent(treeNode.dataset.path))) };
+    const crumb = element.closest('[data-crumb]');
+    if (crumb) return { el:crumb, node:nodeByPath(state.path.slice(0, Number(crumb.dataset.crumb) + 1)) };
+    const cell = element.closest('[data-drop]');
+    if (cell) {
+      const item = entries().find(entry => entry.id === cell.dataset.item);
+      if (item && item.kind === 'folder') return { el:cell, node:item.node };
+    }
+    return null;
+  }
+
+  $('content').addEventListener('dragstart', event => {
+    const cell = event.target.closest('[data-item]'); if (!cell) return;
+    const id = cell.dataset.item;
+    if (!state.sel.has(id)) {
+      state.sel = new Set([id]);
+      document.querySelectorAll('[data-item]').forEach(node => node.classList.toggle('sel', node.dataset.item === id));
+      renderSelbar();
+    }
+    const picked = entries().filter(item => state.sel.has(item.id));
+    if (!picked.length) { dragState = null; return; }
+    dragState = { items: picked };
+    event.dataTransfer.effectAllowed = 'move';
+    event.dataTransfer.setData('text/plain', picked.map(item => item.name).join('\n'));
+    document.querySelectorAll('[data-item]').forEach(node => { if (state.sel.has(node.dataset.item)) node.classList.add('drag-src'); });
+    document.body.classList.add('dragging');
+    badge(picked.length);
+  });
+
+  function endDrag() {
+    document.querySelectorAll('.drag-src').forEach(node => node.classList.remove('drag-src'));
+    setHot(null);
+    $('dragBadge').classList.remove('on');
+    document.body.classList.remove('dragging');
+    dragState = null;
+  }
+
+  $('content').addEventListener('dragend', endDrag);
+
+  document.addEventListener('dragover', event => {
+    if (!dragState) return;
+    const target = dropTargetOf(event.target);
+    if (!target || !target.node) { setHot(null); return; }
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'move';
+    setHot(target.el);
+    const el = $('dragBadge');
+    el.style.left = `${event.clientX + 14}px`;
+    el.style.top = `${event.clientY + 14}px`;
+  });
+
+  document.addEventListener('dragleave', event => {
+    if (!dragState) return;
+    if (!event.relatedTarget) setHot(null);
+  });
+
+  document.addEventListener('drop', event => {
+    if (!dragState) return;
+    const target = dropTargetOf(event.target);
+    if (!target || !target.node) { endDrag(); return; }
+    event.preventDefault();
+    const items = dragState.items.slice();
+    const result = moveEntriesTo(items, target.node);
+    endDrag();
+    if (!result.moved) {
+      toast(target.node === currentNode() ? '这些项目已经在这个目录里' : '不能移动到自身或其子目录');
+      return;
+    }
+    state.sel.clear();
+    render();
+    toast(`已移动 ${result.moved} 项到「${target.node.name}」`);
+  });
+
+  $('selbar').addEventListener('click', event => {
+    const btn = event.target.closest('[data-act]'); if (!btn) return;
+    const act = btn.dataset.act;
+    if (act === 'clear') { state.sel.clear(); renderContent(); return; }
+    if (act === 'look') { toast('原型演示：切换到"只看这些"的临时视图'); return; }
+    openSheet(act);
+  });
+
+  $('detail').addEventListener('click', event => {
+    const btn = event.target.closest('[data-detail-act]'); if (!btn) return;
+    const items = entries();
+    state.sel = new Set(items.map(item => item.id));
+    renderContent(); openSheet('move');
+  });
+
+  /* ===== 移动/复制面板 ===== */
+  let sheetMode = 'move';
+  const TARGETS = [
+    { name:'示例人物 A', path:'旅行素材\\人物整理\\示例人物 A', kind:'person' },
+    { name:'示例人物 B', path:'旅行素材\\人物整理\\示例人物 B', kind:'person' },
+    { name:'未命名目标…', path:'选择其它文件夹', kind:'pick' }
+  ];
+
+  function openSheet(mode) {
+    sheetMode = mode; $('mask').classList.add('on');
+    $('sheetTitle').textContent = mode === 'copy' ? '复制到' : '移动到';
+    const items = entries().filter(item => state.sel.has(item.id));
+    const folders = items.filter(item => item.kind === 'folder').length;
+    const total = items.reduce((sum, item) => sum + (item.count || 1), 0);
+    $('sheetHint').textContent = folders
+      ? `已选 ${items.length} 项，其中 ${folders} 个文件夹会整体处理（含未识别的文件）。`
+      : `已选 ${items.length} 个文件，共 ${total} 项。`;
+    $('modeRow').querySelectorAll('.opt').forEach(opt => opt.classList.toggle('on', opt.dataset.mode === mode));
+    $('targetList').innerHTML = TARGETS.map((target, index) => `
+      <div class="trow ${index === 0 ? 'on' : ''}" data-target="${index}">
+        <span class="ti">${target.kind === 'person' ? target.name.slice(0, 1) : '＋'}</span>
+        <span class="tt"><span class="n">${target.name}</span><span class="p">${target.path}</span></span>
+      </div>`).join('');
+    $('sheetSum').innerHTML = `${mode === 'copy' ? '复制' : '移动'} <b>${items.length}</b> 项到 <b>${TARGETS[0].name}</b>`;
+  }
+  function closeSheet() { $('mask').classList.remove('on'); }
+
+  $('mask').addEventListener('click', event => { if (event.target === $('mask')) closeSheet(); });
+  $('sheetCancel').addEventListener('click', closeSheet);
+  $('modeRow').addEventListener('click', event => {
+    const opt = event.target.closest('[data-mode]'); if (!opt) return;
+    sheetMode = opt.dataset.mode;
+    $('modeRow').querySelectorAll('.opt').forEach(item => item.classList.toggle('on', item === opt));
+    const items = entries().filter(item => state.sel.has(item.id));
+    const target = $('targetList').querySelector('.trow.on .n');
+    $('sheetSum').innerHTML = `${sheetMode === 'copy' ? '复制' : '移动'} <b>${items.length}</b> 项到 <b>${target ? target.textContent : '目标'}</b>`;
+  });
+  $('targetList').addEventListener('click', event => {
+    const row = event.target.closest('[data-target]'); if (!row) return;
+    $('targetList').querySelectorAll('.trow').forEach(item => item.classList.toggle('on', item === row));
+    const items = entries().filter(item => state.sel.has(item.id));
+    $('sheetSum').innerHTML = `${sheetMode === 'copy' ? '复制' : '移动'} <b>${items.length}</b> 项到 <b>${row.querySelector('.n').textContent}</b>`;
+  });
+  $('sheetGo').addEventListener('click', () => {
+    const items = entries().filter(item => state.sel.has(item.id));
+    const target = $('targetList').querySelector('.trow.on .n');
+    closeSheet();
+    toast(`原型演示：已${sheetMode === 'copy' ? '复制' : '移动'} ${items.length} 项到「${target ? target.textContent : '目标'}」，真实操作会有确认与结果汇总`);
+    if (sheetMode === 'move') { state.sel.clear(); renderContent(); }
+  });
+
+  let toastTimer = null;
+  function toast(text) {
+    const el = $('toast'); el.textContent = text; el.classList.add('on');
+    clearTimeout(toastTimer); toastTimer = setTimeout(() => el.classList.remove('on'), 2600);
+  }
+
+  document.querySelectorAll('.top-tabs button').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('.top-tabs button').forEach(item => item.classList.toggle('on', item === btn));
+      if (btn.dataset.view !== 'browse') toast('人物是虚拟分类，仍保持独立视图；本原型只演示浏览区');
+    });
+  });
+
+  render();
+})();
+</script>
+</body>
+</html>
