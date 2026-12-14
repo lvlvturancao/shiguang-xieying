@@ -1,4 +1,4 @@
-﻿# 重新构建「拾光撷影」桌面版（绿色包）
+# 重新构建「拾光撷影」桌面版（绿色包）
 # 用法: powershell -ExecutionPolicy Bypass -File build.ps1
 $ErrorActionPreference = 'Stop'
 
@@ -52,7 +52,7 @@ if (Test-Path $rcedit) {
     --set-version-string 'ProductName' '拾光撷影' `
     --set-version-string 'FileDescription' '拾光撷影 · 本地图片视频管理与智能分类' `
     --set-version-string 'CompanyName' '拾光撷影' `
-    --set-file-version '0.0.1' --set-product-version '0.0.1'
+    --set-file-version '0.0.2' --set-product-version '0.0.2'
 }
 
 $desktopPath = [Environment]::GetFolderPath('Desktop')

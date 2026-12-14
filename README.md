@@ -1,6 +1,6 @@
 # 拾光撷影
 
-![version](https://img.shields.io/badge/version-0.0.1-orange)
+![version](https://img.shields.io/badge/version-0.0.2-orange)
 ![license](https://img.shields.io/badge/license-MIT-blue)
 ![platform](https://img.shields.io/badge/platform-Windows%2010%2F11-lightgrey)
 
@@ -25,7 +25,7 @@ Windows 本地图片与视频管理、智能分类工作台。**所有识别都�
 
 ## 快速开始（发行版）
 
-1. 下载 `拾光撷影-0.0.1-win64.zip` 并解压到任意目录（不要放在只读位置）。
+1. 下载 `shiguang-xieying-0.0.2-win64.zip` 并解压到任意目录（不要放在只读位置）。
 2. 确认系统已安装 **Python 3.12（64 位）**，发行包里的 `resources\app\work\python-deps` 就是为它准备的依赖，无需 pip 安装。
 3. 双击 `拾光撷影.exe`。首次启动会拉起本地服务（127.0.0.1:4173），窗口就绪后即可添加文件源。
 
