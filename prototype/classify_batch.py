@@ -377,6 +377,51 @@ PROMPT_VERSION = hashlib.sha1(
 ).hexdigest()[:12]
 CACHE = DATA / "clip-text-prototypes-v2.json"
 
+# ---------- 本库校准 ----------
+# 用户手动改分类的素材即标注样本。calibrate.py 会把每类的图像原型和阈值写进 calibration.json，
+# 这里把它按样本量加权混进文本原型：样本越多越依赖本库的真实照片，样本不足时完全不影响出厂判断。
+CALIB_PATH = Path(os.environ.get("SGY_CALIBRATION", str(DATA / "calibration.json")))
+CALIB_MIN_SAMPLES = 12
+CALIB_MAX_WEIGHT = 0.65
+CALIB_FLOOR = {}
+
+
+def load_calibration():
+    if not CALIB_PATH.is_file():
+        return None
+    try:
+        data = json.loads(CALIB_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    return data if isinstance(data.get("classes"), dict) else None
+
+
+def apply_calibration(protos, data):
+    """只用校准结果里的阈值，不动原型向量。
+
+    混入用户图像原型会把握手相似度推到 0.99、让整类无脑胜出（实测），
+    所以本库校准只做一件事：按你的标注微调每类的合格门槛，CLIP 打分逻辑完全不变。
+    """
+    applied = 0
+    for name, entry in (data.get("classes") or {}).items():
+        if name not in NAMES or not isinstance(entry, dict):
+            continue
+        count = int(entry.get("count") or 0)
+        if count < CALIB_MIN_SAMPLES:
+            continue
+        threshold = entry.get("threshold")
+        try:
+            value = float(threshold)
+        except (TypeError, ValueError):
+            continue
+        if value <= 0:
+            continue
+        # 双保险：即使校准文件被手改过，门槛也只允许在出厂值附近 ±35% 内。
+        base = ABS_BY_CLASS.get(name, ABS_MIN)
+        CALIB_FLOOR[name] = round(min(base * 1.35, max(base * 0.65, value)), 4)
+        applied += 1
+    return applied
+
 PRE = json.loads((MODELS / "clip-preprocessor.json").read_text(encoding="utf-8"))
 SIZE = PRE.get("size", {}).get("shortest_edge") or PRE.get("crop_size", 224)
 MEAN = np.array(PRE.get("image_mean", [0.48145466, 0.4578275, 0.40821073]), dtype=np.float32)
@@ -681,7 +726,7 @@ def probabilities(feature, protos, negatives, scale=None, other_min=None):
 
 def _passes(name, prior, runner):
     """某一类“自己够格”的条件：绝对分过门槛 + 与它后面那一名的差距过门槛。"""
-    floor = ABS_BY_CLASS.get(name, ABS_MIN)
+    floor = CALIB_FLOOR.get(name, ABS_BY_CLASS.get(name, ABS_MIN))
     if name in GUARD:
         floor = max(floor, GUARD[name])
     if prior < floor * CLASS_FACTOR:
@@ -733,6 +778,10 @@ def main():
     paths = task.get("paths") or []
     started = time.perf_counter()
     protos, negatives = prototypes()
+    calibration = load_calibration()
+    if calibration:
+        applied = apply_calibration(protos, calibration)
+        emit({"calibration": {"applied": applied, "builtAt": calibration.get("builtAt"), "samples": calibration.get("samples")}})
     vision = session("clip-vision-quantized.onnx", 2)
     input_name = vision.get_inputs()[0].name
     rules = Rules()

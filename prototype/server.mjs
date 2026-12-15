@@ -1126,17 +1126,86 @@ const categoryTaskDir = path.join(DATA, 'category-tasks');
 const CATEGORY_THREADS = Math.max(2, Math.min(12, Number(process.env.SGY_CATEGORY_THREADS || 8)));
 const CATEGORY_THRESHOLD = Number(process.env.SGY_CATEGORY_THRESHOLD || 0.3);
 const CLASSIFIER_FILE = path.join(prototypeRoot, 'classify_batch.py');
+// 本库校准：用户手动改过的分类就是标注，产物 calibration.json 由分类进程读取。
+const CALIBRATION_FILE = path.join(DATA, 'calibration.json');
+const CALIBRATION_SCRIPT = path.join(prototypeRoot, 'calibrate.py');
+const CALIBRATION_MIN_SAMPLES = 12;
+async function readCalibrationFile() {
+  try {
+    const data = JSON.parse(await fs.readFile(CALIBRATION_FILE, 'utf8'));
+    if (data && typeof data.classes === 'object') return data;
+  } catch { /* 还没校准过 */ }
+  return null;
+}
 // 分类器版本：脚本内容变化（换提示词、换阈值、换规则）后旧结果就该失效。
 // 用大小+修改时间做指纹，避免读文件、也避免把脚本内容写进结果文件。
+// 校准文件也计入：重新校准后旧分类结果必须重算。
 function classifierVersion() {
   try {
     const stat = fsSync.statSync(CLASSIFIER_FILE);
-    return `${stat.size}-${Math.round(stat.mtimeMs)}`;
+    const base = `${stat.size}-${Math.round(stat.mtimeMs)}`;
+    try {
+      const calibStat = fsSync.statSync(CALIBRATION_FILE);
+      return `${base}-c${calibStat.size}-${Math.round(calibStat.mtimeMs)}`;
+    } catch { /* 无校准：版本保持与旧结果一致的格式 */ }
+    return base;
   } catch {
     return 'unknown';
   }
 }
 function categoryFile(sourceId) { return path.join(categoriesDir, `${sourceId}.json`); }
+// 统计所有文件源里「手动改过分类」的样本数——本库校准的唯一来源。
+async function manualLabelCounts() {
+  const counts = {};
+  let total = 0;
+  try {
+    const names = await fs.readdir(categoriesDir);
+    for (const name of names) {
+      if (!name.endsWith('.json')) continue;
+      try {
+        const data = JSON.parse(await fs.readFile(path.join(categoriesDir, name), 'utf8'));
+        for (const label of Object.values(data.manual || {})) {
+          counts[label] = (counts[label] || 0) + 1;
+          total += 1;
+        }
+      } catch { /* 单个文件坏掉不影响整体统计 */ }
+    }
+  } catch { /* 还没分类过 */ }
+  return { counts, total };
+}
+let calibrationJob = null;
+function runCalibrationJob() {
+  calibrationJob = { status: 'running', message: '正在提取标注图片的特征…', startedAt: new Date().toISOString() };
+  return new Promise((resolve, reject) => {
+    const child = spawn(inference.python, [CALIBRATION_SCRIPT, DATA, CALIBRATION_FILE], { env: { ...pythonEnvironment(), SGY_CALIBRATION: CALIBRATION_FILE }, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    let buffer = '', stderr = '';
+    child.stdout.on('data', (chunk) => {
+      buffer += String(chunk);
+      let index;
+      while ((index = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, index).trim();
+        buffer = buffer.slice(index + 1);
+        if (!line) continue;
+        let payload;
+        try { payload = JSON.parse(line); } catch { continue; }
+        if (payload.progress) calibrationJob = { ...calibrationJob, message: payload.progress };
+        if (payload.ok === false) calibrationJob = { ...calibrationJob, status: 'failed', message: payload.message || '没有可用的标注样本' };
+        if (payload.ok === true) calibrationJob = { ...calibrationJob, status: 'completed', message: `校准完成：用了 ${payload.samples} 张标注，耗时 ${payload.seconds} 秒`, result: payload };
+      }
+    });
+    child.stderr.on('data', (chunk) => { stderr = (stderr + String(chunk)).slice(-2000); });
+    child.on('error', reject);
+    child.on('close', (code) => {
+      if (code === 0) {
+        if (calibrationJob.status === 'running') calibrationJob = { ...calibrationJob, status: 'completed', message: '校准完成' };
+        calibrationJob.finishedAt = new Date().toISOString();
+        resolve();
+        return;
+      }
+      reject(new Error(stderr.trim() || `校准进程退出码 ${code}`));
+    });
+  });
+}
 async function readCategories(sourceId) {
   try {
     const raw = JSON.parse(await fs.readFile(categoryFile(sourceId), 'utf8'));
@@ -1251,7 +1320,7 @@ async function runCategoryJob(job, assets, sourceId, options = {}) {
   job.status = 'running';
   job.processed = 0;
   job.message = `正在分析 ${assets.length} 张图片`;
-  const child = spawn(inference.python, [path.join(prototypeRoot, 'classify_batch.py'), taskFile, String(CATEGORY_THREADS)], { env: pythonEnvironment(), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawn(inference.python, [path.join(prototypeRoot, 'classify_batch.py'), taskFile, String(CATEGORY_THREADS)], { env: { ...pythonEnvironment(), SGY_CALIBRATION: CALIBRATION_FILE }, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
   job.child = child;
   let buffer = '';
   let stderr = '';
@@ -1714,7 +1783,25 @@ async function revealWithSystem(target) {
   });
 }
 
-async function runRecognitionJob(job, candidates, includeFolders) {
+function unitVector(vector) {
+  if (!Array.isArray(vector) || !vector.length) return null;
+  let sum = 0;
+  for (const value of vector) sum += value * value;
+  const length = Math.sqrt(sum);
+  return length ? vector.map((value) => value / length) : null;
+}
+
+function mergeCentroid(a, aCount, b, bCount) {
+  if (!a) return b;
+  if (!b) return a;
+  const wa = Math.max(0, Number(aCount) || 0), wb = Math.max(0, Number(bCount) || 0);
+  const total = wa + wb;
+  if (!total) return a;
+  const merged = a.map((value, index) => value * (wa / total) + (b[index] ?? 0) * (wb / total));
+  return unitVector(merged) || a;
+}
+
+async function runRecognitionJob(job, candidates, includeFolders, options = {}) {
   job.status = 'running';
   const facesByIndex = new Map();
   const errors = [];
@@ -1779,26 +1866,89 @@ async function runRecognitionJob(job, candidates, includeFolders) {
     folderBonus: Number(process.env.FACE_CLUSTER_FOLDER_BONUS || 0.05),
   });
 
-  const people = clustered.map((group, index) => ({
-    id: `${job.sourceId}-person-${index + 1}`,
-    name: `待确认人物 ${index + 1}`,
-    sourceId: job.sourceId,
-    faceCount: group.faces.length,
-    assetIds: [...new Set(group.faces.map((face) => face.assetId))],
-    folders: includeFolders ? [...new Set(group.faces.map((face) => face.folder))] : [],
-    hits: group.faces.map(({ embedding, ...face }) => face),
-    centroid: group.centroid,
-    representativeAssetId: group.faces[0]?.assetId,
-    representativePath: group.faces[0]?.path,
-    representativeBox: group.faces[0]?.box,
-    representativeFrameIndex: group.faces[0]?.frameIndex,
-  }));
+  const mode = options.mode === 'incremental' ? 'incremental' : 'full';
   const previous = db.people.filter((person) => personBelongsToSource(person, job.sourceId, db.assets));
-  retainPersonNames(people, previous);
-  db.people = [...db.people.filter((person) => !personBelongsToSource(person, job.sourceId, db.assets)), ...people];
+  let people;
+  if (mode === 'full') {
+    people = clustered.map((group, index) => ({
+      id: `${job.sourceId}-person-${index + 1}`,
+      name: `待确认人物 ${index + 1}`,
+      sourceId: job.sourceId,
+      faceCount: group.faces.length,
+      assetIds: [...new Set(group.faces.map((face) => face.assetId))],
+      folders: includeFolders ? [...new Set(group.faces.map((face) => face.folder))] : [],
+      hits: group.faces.map(({ embedding, ...face }) => face),
+      centroid: group.centroid,
+      representativeAssetId: group.faces[0]?.assetId,
+      representativePath: group.faces[0]?.path,
+      representativeBox: group.faces[0]?.box,
+      representativeFrameIndex: group.faces[0]?.frameIndex,
+    }));
+    retainPersonNames(people, previous);
+    db.people = [...db.people.filter((person) => !personBelongsToSource(person, job.sourceId, db.assets)), ...people];
+  } else {
+    // 增量：新脸先自己聚成组，再按质心相似度并入现有人物；并不上就新增一组。
+    // 已命名分组、已排除的误识别、用户整理过的顺序都不会被重排。
+    const joinThreshold = Number(process.env.FACE_CLUSTER_JOIN || 0.5);
+    const kept = previous.map((person) => ({ ...person }));
+    let nextIndex = kept.reduce((max, person) => {
+      const matched = /-person-(\d+)$/.exec(String(person.id || ''));
+      return matched ? Math.max(max, Number(matched[1])) : max;
+    }, 0);
+    let joined = 0, created = 0;
+    for (const group of clustered) {
+      const centroid = unitVector(group.centroid);
+      let best = null, bestScore = -1;
+      for (const person of kept) {
+        if (!person.centroid) continue;
+        const score = cosine(person.centroid, group.centroid);
+        if (score > bestScore) { bestScore = score; best = person; }
+      }
+      if (best && bestScore >= joinThreshold) {
+        const gained = group.faces.map(({ embedding, ...face }) => face);
+        best.hits = [...(best.hits || []), ...gained];
+        best.assetIds = [...new Set([...(best.assetIds || []), ...group.faces.map((face) => face.assetId)])];
+        if (includeFolders) best.folders = [...new Set([...(best.folders || []), ...group.faces.map((face) => face.folder)])];
+        best.faceCount = best.hits.length;
+        best.centroid = mergeCentroid(best.centroid, best.faceCount - gained.length, centroid, gained.length);
+        joined += 1;
+      } else {
+        nextIndex += 1;
+        const person = {
+          id: `${job.sourceId}-person-${nextIndex}`,
+          name: `待确认人物 ${nextIndex}`,
+          sourceId: job.sourceId,
+          faceCount: group.faces.length,
+          assetIds: [...new Set(group.faces.map((face) => face.assetId))],
+          folders: includeFolders ? [...new Set(group.faces.map((face) => face.folder))] : [],
+          hits: group.faces.map(({ embedding, ...face }) => face),
+          centroid: group.centroid,
+          representativeAssetId: group.faces[0]?.assetId,
+          representativePath: group.faces[0]?.path,
+          representativeBox: group.faces[0]?.box,
+          representativeFrameIndex: group.faces[0]?.frameIndex,
+        };
+        kept.push(person);
+        created += 1;
+      }
+    }
+    people = kept;
+    job.summary = { ...(job.summary || {}), mode, joined, created, candidates: candidates.length };
+    db.people = [...db.people.filter((person) => !personBelongsToSource(person, job.sourceId, db.assets)), ...people];
+  }
+
+  // 识别台账：记录这个文件源已经扫过哪些文件，增量时只补没扫过的部分。
+  const scanned = new Set(options.ledgerBase || []);
+  for (const asset of candidates) scanned.add(asset.id);
+  const alive = new Set(db.assets.filter((asset) => asset.sourceId === job.sourceId).map((asset) => asset.id));
+  db.faceScans = {
+    ...(db.faceScans || {}),
+    [job.sourceId]: { assetIds: [...scanned].filter((assetId) => alive.has(assetId)), updatedAt: new Date().toISOString(), mode, lastFaces: facesForGrouping.length },
+  };
   job.people = people;
   job.errors = errors.length;
-  job.message = job.cancelled ? '识别已取消' : `识别完成：保留 ${job.faces} 张人脸，过滤模糊 ${job.filterStats.filteredBlurry} 张、过小 ${job.filterStats.filteredSmall} 张、已忽略 ${job.filterStats.filteredIgnored} 张，形成 ${people.length} 组人物`;
+  const incrementalNote = mode === 'incremental' ? `（增量：并入 ${job.summary?.joined ?? 0} 组，新建 ${job.summary?.created ?? 0} 组）` : '';
+  job.message = job.cancelled ? '识别已取消' : `识别完成：保留 ${job.faces} 张人脸，过滤模糊 ${job.filterStats.filteredBlurry} 张、过小 ${job.filterStats.filteredSmall} 张、已忽略 ${job.filterStats.filteredIgnored} 张，形成 ${people.length} 组人物${incrementalNote}`;
   job.status = job.cancelled ? 'cancelled' : 'completed';
   job.finishedAt = new Date().toISOString();
   db.recognitionRuns = { ...(db.recognitionRuns || {}), [job.sourceId]: recognitionSummary(job) };
@@ -3234,7 +3384,8 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && (url.pathname === '/api/media' || url.pathname === '/api/thumbnail')) {
       const asset = assetFor(db, url.searchParams.get('path')); if (!asset) return json(res, 404, { error: '文件不在已索引的文件源中' });
       if (rawExt.has(asset.extension) || url.pathname === '/api/thumbnail' || asset.type === 'video' && url.pathname === '/api/thumbnail') {
-        const maxSide = url.pathname === '/api/thumbnail' ? 420 : 1600;
+        // 预览面板可按 w 请求更大尺寸的「兼容预览」：超大或异常 JPEG 交给服务端解码缩放，比浏览器直读原图稳。
+        const maxSide = url.pathname === '/api/thumbnail' ? Math.max(160, Math.min(3200, Number(url.searchParams.get('w') || 420))) : 1600;
         try { const file = await ensurePreview(asset, Number(url.searchParams.get('frame') || 0), maxSide); res.setHeader('cache-control', 'public, max-age=86400'); return streamFile(req, res, file, 'image/jpeg'); } catch (error) { return json(res, 500, { error: `生成媒体预览失败: ${error.message}` }); }
       }
       res.setHeader('cache-control', 'public, max-age=86400');
@@ -3288,6 +3439,7 @@ const server = http.createServer(async (req, res) => {
       const data = await readCategories(sourceId);
       const summary = data ? categorySummary(data, images) : { counts: {}, previews: {} };
       const job = [...jobs.values()].find((item) => item.sourceId === sourceId && item.kind === 'category' && ['queued', 'running'].includes(item.status));
+      const calibration = await readCalibrationFile();
       return json(res, 200, {
         sourceId,
         status: job ? job.status : data ? (data.partial ? 'partial' : 'done') : 'none',
@@ -3306,10 +3458,42 @@ const server = http.createServer(async (req, res) => {
         manualCount: Object.keys(data?.manual || {}).length,
         imageTotal: images.length,
         labels: categoryLabels,
+        calibration: { ready: !!calibration, samples: calibration?.samples || 0, builtAt: calibration?.builtAt || null },
       });
     }
-    if (req.method === 'POST' && url.pathname === '/api/categories/override') {
-      const value = await body(req);
+    if (req.method === 'GET' && url.pathname === '/api/calibration') {
+      const data = await readCalibrationFile();
+      const pending = await manualLabelCounts();
+      return json(res, 200, {
+        ready: !!data,
+        builtAt: data?.builtAt || null,
+        samples: data?.samples || 0,
+        minSamples: CALIBRATION_MIN_SAMPLES,
+        classes: data?.classes ? Object.fromEntries(Object.entries(data.classes).map(([name, entry]) => [name, {
+          count: entry.count,
+          threshold: entry.threshold ?? null,
+          thresholdRaw: entry.thresholdRaw ?? null,
+          base: entry.base ?? null,
+          f1: entry.f1 ?? null,
+          skipped: entry.skipped ?? null,
+        }])) : {},
+        labels: categoryLabels,
+        pending: pending.total,
+        pendingByClass: pending.counts,
+        job: calibrationJob ? { status: calibrationJob.status, message: calibrationJob.message, result: calibrationJob.result || null } : null,
+      });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/calibration/build') {
+      if (calibrationJob && ['queued', 'running'].includes(calibrationJob.status)) return json(res, 202, { status: calibrationJob.status, message: calibrationJob.message, reused: true });
+      const pending = await manualLabelCounts();
+      if (!pending.total) return json(res, 400, { error: '还没有手动改过的分类。先在智能分类里改几张图的类别，再回来校准' });
+      calibrationJob = { status: 'queued', message: '正在准备校准…', startedAt: new Date().toISOString() };
+      runCalibrationJob().catch((error) => {
+        calibrationJob = { ...calibrationJob, status: 'failed', message: `校准失败：${error.message}`, finishedAt: new Date().toISOString() };
+      });
+      return json(res, 202, { status: 'queued', message: '正在准备校准…' });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/categories/override') {      const value = await body(req);
       const sourceId = selectedSourceId(db, value.sourceId);
       if (!sourceId) return json(res, 400, { error: '请先选择文件源' });
       const ids = Array.isArray(value.assetIds) ? value.assetIds.filter(Boolean) : [value.assetId].filter(Boolean);
@@ -3502,24 +3686,31 @@ const server = http.createServer(async (req, res) => {
       const value = await body(req); const asset = assetFor(db, value.path); if (!asset) return json(res, 404, { error: '文件不在已索引的文件源中' }); return json(res, 200, { assetId: asset.id, ...await inference.analyzeAsset(asset.path, { maxVideoFrames: 16 }) });
     }
     if (req.method === 'POST' && url.pathname === '/api/recognize') {
-      const value = await body(req); const sourceId = selectedSourceId(db, value.sourceId); const requestedType = value.type === 'image' || value.type === 'video' ? value.type : null; const candidates = db.assets.filter((asset) => asset.sourceId === sourceId && (asset.type === 'image' || asset.type === 'video') && (!requestedType || asset.type === requestedType));
+      const value = await body(req); const sourceId = selectedSourceId(db, value.sourceId); const requestedType = value.type === 'image' || value.type === 'video' ? value.type : null; let candidates = db.assets.filter((asset) => asset.sourceId === sourceId && (asset.type === 'image' || asset.type === 'video') && (!requestedType || asset.type === requestedType));
       if (!sourceId) return json(res, 400, { error: '请先扫描一个文件夹' });
       const selectedSource = db.sources.find((source) => source.id === sourceId);
       if (selectedSource?.kind === 'organized-category') return json(res, 409, { error: '人物整理目录用于分类浏览；请在原始文件源运行识别，避免重复生成分类结果' });
       const activeJob = [...jobs.values()].find((job) => job.sourceId === sourceId && ['queued', 'running'].includes(job.status));
       if (activeJob) return json(res, 202, { jobId: activeJob.id, sourceId, total: activeJob.total, status: activeJob.status, reused: true });
+      const mode = value.mode === 'full' ? 'full' : 'incremental';
+      // 增量：只补没扫过的文件。没有台账时用现有人物的素材反推一份，旧库升级后不必重跑全量。
+      let ledgerBase = db.faceScans?.[sourceId]?.assetIds;
+      if (!Array.isArray(ledgerBase)) ledgerBase = (db.people || []).filter((person) => person.sourceId === sourceId).flatMap((person) => person.assetIds || []);
+      const scanned = new Set(ledgerBase);
+      if (mode === 'incremental') candidates = candidates.filter((asset) => !scanned.has(asset.id));
+      if (!candidates.length) return json(res, 200, { upToDate: true, mode, sourceId, total: 0, message: '没有新的文件需要识别，人物分组已是最新' });
       const jobId = id(`${sourceId}|${Date.now()}|${Math.random()}`);
-      const job = { id: jobId, sourceId, total: candidates.length, processed: 0, faces: 0, errors: 0, filterStats: emptyFilterStats(), current: '', message: '识别任务已排队', status: 'queued', startedAt: new Date().toISOString(), people: [] };
+      const job = { id: jobId, sourceId, mode, total: candidates.length, processed: 0, faces: 0, errors: 0, filterStats: emptyFilterStats(), current: '', message: '识别任务已排队', status: 'queued', startedAt: new Date().toISOString(), people: [] };
       jobs.set(jobId, job);
       const includeFoldersForSource = value.includeFolderOnMatch ?? selectedSource?.includeFolderOnMatch ?? db.settings.includeFolderOnMatch;
-      runRecognitionJob(job, candidates, includeFoldersForSource).catch(async (error) => {
+      runRecognitionJob(job, candidates, includeFoldersForSource, { mode, ledgerBase }).catch(async (error) => {
         job.status = 'failed'; job.error = error.message; job.message = `识别失败：${error.message}`; job.finishedAt = new Date().toISOString(); jobs.set(jobId, job);
         try {
           const latest = await loadDb();
           if (latest.sources.some((source) => source.id === sourceId)) { latest.recognitionRuns = { ...(latest.recognitionRuns || {}), [sourceId]: recognitionSummary(job) }; await saveDb(latest); }
         } catch (saveError) { console.error('保存识别失败摘要时出错:', saveError.message); }
       });
-      return json(res, 202, { jobId, sourceId, total: candidates.length, status: job.status });
+      return json(res, 202, { jobId, sourceId, total: candidates.length, status: job.status, mode });
     }
     if (req.method === 'POST' && url.pathname === '/api/recognize/videos') {
       const value = await body(req);

@@ -163,6 +163,8 @@
   const CATEGORY_KEYS = ['landscape', 'plant', 'food', 'animal', 'digital', 'person', 'selfie', 'group', 'anime', 'art', 'architecture', 'scan', 'receipt', 'card', 'qrcode', 'other'];
   const CATEGORY_LABELS = { landscape: '风景', plant: '植物', food: '美食', animal: '动物', digital: '数码', person: '人物', selfie: '自拍', group: '合影', anime: '二次元', art: '艺术', architecture: '建筑', scan: '文档扫描', receipt: '票据', card: '卡证', qrcode: '二维码', other: '其他' };
   let smartData = null, smartCategory = null, smartLoading = false, smartJobId = null, smartProgress = null;
+  // 人物识别是否正在跑：按钮在人物分类视图栏里，随 renderContext 重建，靠这个标记维持「识别中」状态
+  let personBusy = false;
   // 重复清理：不预扫描，点按钮才分析；keeps 记录每组用户指定的保留项，skips 记录被用户取消勾选的文件
   let dupeData = null, dupeJobId = null, dupeProgress = null, dupeKeeps = new Map(), dupeSkips = new Set(), dupeForced = new Set(), dupeLimit = 30, dupeType = 'all';
   let dupeDelete = null, dupeDeleteTimer = null;
@@ -1435,24 +1437,126 @@
   }
   function closeSmartRunMenu() {
     document.querySelectorAll('.splitmenu').forEach((menu) => { menu.hidden = true; });
-    document.querySelectorAll('[data-act="smart-menu"]').forEach((btn) => btn.setAttribute('aria-expanded', 'false'));
+    document.querySelectorAll('[data-act="smart-menu"],[data-act="recog-menu"]').forEach((btn) => btn.setAttribute('aria-expanded', 'false'));
+  }
+  function toggleSplitMenu(btn) {
+    const menu = btn.parentElement.querySelector('.splitmenu');
+    const open = !!(menu && !menu.hidden);
+    closeSmartRunMenu();
+    if (menu && !open) { menu.hidden = false; btn.setAttribute('aria-expanded', 'true'); }
   }
   function smartRunHtml(variant) {
-    const running = !!(smartProgress && ['queued', 'running'].includes(smartProgress.status));
+    const running = smartRunning();
     const hasResult = !!(smartData && smartData.items && Object.keys(smartData.items).length);
     const cls = variant === 'primary' ? 'btn primary' : 'btn';
-    if (running) return `<button class="${cls}" type="button" disabled>正在分类…</button>`;
+    if (running) return `<button class="${cls}" type="button" disabled>分类中…</button><button class="btn" type="button" data-act="smart-cancel" title="取消当前分类任务">取消</button>`;
     const total = Number(smartData?.imageTotal || 0) || Number(smartData?.total || 0);
     const minutes = Math.max(1, Math.round(total * 0.155 / 60));
-    const label = hasResult ? '增量识别' : '开始智能分类';
     return `<div class="splitbtn">
-        <button class="${cls}" type="button" data-act="smart-run" data-mode="incremental" title="只识别新增或还没分类的图片，几秒到一两分钟">${label}</button>
-        <button class="${cls} splitcaret" type="button" data-act="smart-menu" aria-haspopup="true" aria-expanded="false" title="更多识别方式">▾</button>
+        <button class="${cls}" type="button" data-act="smart-run" data-mode="incremental" title="只识别新增或还没分类的图片，几秒到一两分钟">分类识别</button>
+        <button class="${cls} splitcaret" type="button" data-act="smart-menu" aria-haspopup="true" aria-expanded="false" title="选择增量或全量识别">▾</button>
         <div class="splitmenu" hidden>
-          <button type="button" data-act="smart-run" data-mode="incremental"><b>增量识别</b><small>只处理新增或未分类的图片，速度最快</small></button>
-          <button type="button" data-act="smart-run" data-mode="full"><b>全量重新识别</b><small>重新分析全部 ${total ? total.toLocaleString() : ''} 张图片${total ? `，约 ${minutes} 分钟` : ''}</small></button>
+          <button type="button" data-act="smart-run" data-mode="incremental"><b>增量识别</b><small>${hasResult ? '只处理新增或未分类的图片，速度最快' : '首次运行会对全部图片分类'}</small></button>
+          <button type="button" data-act="smart-run" data-mode="full"><b>全量识别</b><small>重新分析全部 ${total ? total.toLocaleString() : ''} 张图片${total ? `，约 ${minutes} 分钟` : ''}</small></button>
         </div>
       </div>`;
+  }
+  function personRunHtml(variant) {
+    const running = !!(currentJob || personBusy);
+    const cls = variant === 'primary' ? 'btn primary' : 'btn';
+    if (running) return `<button class="${cls}" type="button" disabled>识别中…</button><button class="btn" type="button" data-act="recog-cancel" title="取消当前人物识别任务">取消</button>`;
+    const total = sourceAssets().filter(asset => asset.type === 'image').length;
+    return `<div class="splitbtn">
+        <button class="${cls}" type="button" data-act="recog-run" data-mode="incremental" title="只识别新增的照片，新面孔自动并入已有分组">人物识别</button>
+        <button class="${cls} splitcaret" type="button" data-act="recog-menu" aria-haspopup="true" aria-expanded="false" title="选择增量或全量识别">▾</button>
+        <div class="splitmenu" hidden>
+          <button type="button" data-act="recog-run" data-mode="incremental"><b>增量识别</b><small>只处理没识别过的文件，按相似度并入现有人物，不重排已命名分组</small></button>
+          <button type="button" data-act="recog-run" data-mode="full"><b>全量识别</b><small>重新分析 ${total ? total.toLocaleString() : '全部'} 张照片并重建所有人物分组，名字会尽量保留</small></button>
+        </div>
+      </div>`;
+  }
+  // ---------- 本库校准 ----------
+  let calibData = null, calibTimer = null;
+  async function openCalibDialog() {
+    const dialog = $('calibDialog');
+    if (!dialog) return;
+    if (!dialog.open) dialog.showModal();
+    $('calibBody').innerHTML = '<p class="sub">读取中…</p>';
+    $('calibRebuild').onclick = () => buildCalibration();
+    $('calibHintBtn').onclick = () => { $('calibBody').insertAdjacentHTML('beforeend', calibUsageHtml()); $('calibHintBtn').disabled = true; };
+    await refreshCalib();
+  }
+  function calibUsageHtml() {
+    const min = Number(calibData?.minSamples || 12);
+    return `<div class="calib-how"><b>怎么用</b><ol>
+      <li>在「智能分类」里点任意一张图，用右侧面板的类别按钮改正它的分类（改成「其他」也算，而且「其他」正是校准要的反例）。</li>
+      <li>一类攒到 ${min} 张、同时别的类也有 ${min} 张反例，再回这里点「重新校准」；样本或反例不够的类别继续用出厂门槛。</li>
+      <li>校准只微调每类的合格门槛（在出厂值 ±30% 内），CLIP 打分和识别逻辑不变。校准后旧结果会提示「分类器已升级」，点「重新分类」跑一遍即可生效。</li>
+    </ol><p class="sub">想让它更准就继续改：改错一次就是一条标注，越用越贴你的照片。</p></div>`;
+  }
+  async function refreshCalib() {
+    try {
+      calibData = await readJson(await fetch('/api/calibration'));
+      renderCalib();
+      if (calibData.job && ['queued', 'running'].includes(calibData.job.status)) pollCalib();
+    } catch (error) { $('calibBody').innerHTML = `<p class="error">读取校准状态失败：${esc(error.message)}</p>`; }
+  }
+  async function pollCalib() {
+    clearTimeout(calibTimer);
+    try {
+      const data = await readJson(await fetch('/api/calibration'));
+      calibData = data;
+      renderCalib();
+      const job = data.job || {};
+      if (['queued', 'running'].includes(job.status)) { calibTimer = setTimeout(pollCalib, 1500); return; }
+      if (job.status === 'completed') { toast(job.message || '校准完成，记得重新分类', 3200); await loadSmart(); }
+      else if (job.status === 'failed') toast(job.message || '校准失败', 3200);
+    } catch (error) { toast(`校准状态读取失败：${error.message}`, 2600); }
+  }
+  async function buildCalibration() {
+    const btn = $('calibRebuild');
+    if (btn) btn.disabled = true;
+    try {
+      await readJson(await fetch('/api/calibration/build', { method: 'POST' }));
+      toast('开始校准，稍等一会儿', 2000);
+      await pollCalib();
+    } catch (error) { toast(error.message, 3200); }
+    finally { if (btn) btn.disabled = false; }
+  }
+  function renderCalib() {
+    const body = $('calibBody');
+    if (!body || !calibData) return;
+    const job = calibData.job || {};
+    const running = ['queued', 'running'].includes(job.status);
+    const classes = calibData.classes || {};
+    const pending = calibData.pendingByClass || {};
+    const min = Number(calibData.minSamples || 12);
+    const names = Object.keys(CATEGORY_LABELS).filter(name => name !== 'other');
+    const tuned = names.filter(name => classes[name]?.threshold);
+    const rows = names.map(name => {
+      const trained = classes[name];
+      const count = Number(trained?.count || 0) || Number(pending[name] || 0);
+      const enough = count >= min;
+      let state;
+      if (trained?.threshold) state = `已校准 ${trained.threshold}（出厂 ${trained.base ?? '—'}）`;
+      else if (trained?.skipped) state = `未生效 · ${trained.skipped}`;
+      else if (enough) state = '可参与，待校准';
+      else if (count) state = `还差 ${min - count} 张`;
+      else state = '—';
+      const cls = trained?.threshold ? 'ok' : trained?.skipped ? 'muted' : enough ? 'warn' : 'muted';
+      return `<tr><td>${CATEGORY_LABELS[name]}</td><td>${count || '—'}</td><td class="${cls}">${state}</td></tr>`;
+    }).join('');
+    body.innerHTML = `
+      <div class="calib-status">
+        <span class="dot ${calibData.ready ? 'on' : ''}"></span>
+        ${calibData.ready
+          ? `当前生效：${tuned.length ? `${tuned.length} 个类别已微调门槛` : '没有类别达到校准条件'} · 共 ${Number(calibData.samples || 0)} 张标注 · ${esc(String(calibData.builtAt || '').replace('T', ' ').slice(0, 16))} 生成`
+          : `还没有校准过，已收集 ${Number(calibData.pending || 0)} 条手动标注`}
+      </div>
+      ${running ? `<div class="calib-running">${esc(job.message || '校准中…')}</div>` : ''}
+      <div class="calib-scroll"><table class="calib-table"><thead><tr><th>类别</th><th>标注</th><th>状态</th></tr></thead><tbody>${rows}</tbody></table></div>
+      <p class="sub calib-note">样本不足 ${min} 张、或反例不足 ${min} 张、或区分度不够的类别一律不参与，继续用出厂提示词和门槛——这就是兜底。校准只读你手动改过的分类，不碰原图。</p>
+      ${calibData.ready ? '<button class="btn primary" type="button" data-act="calib-rerun" style="margin-top:10px">用新参数重新分类</button>' : ''}`;
   }
   async function cancelSmartRun() {
     try { await readJson(await fetch('/api/categories/cancel', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sourceId: activeSource }) })); } catch (error) { setStatus(`取消失败：${error.message}`, 'error'); }
@@ -1933,7 +2037,8 @@
         <div class="cb-group"><span class="cb-label">排序</span><select id="personSort"><option value="media-desc" ${personSort === 'media-desc' ? 'selected' : ''}>按媒体数 多→少</option><option value="media-asc" ${personSort === 'media-asc' ? 'selected' : ''}>按媒体数 少→多</option><option value="faces-desc" ${personSort === 'faces-desc' ? 'selected' : ''}>按人脸数 多→少</option><option value="faces-asc" ${personSort === 'faces-asc' ? 'selected' : ''}>按人脸数 少→多</option></select></div>` : ''}
         <div class="cb-group"><span class="cb-label">类型</span><div class="seg">${['all', 'image', 'video'].map(t => `<button type="button" data-ptype="${t}" class="${peopleType === t ? 'active' : ''}" title="${t === 'all' ? '显示全部图片和视频' : `只看${t === 'image' ? '图片' : '视频'}，人物与素材都按这个类型筛选`}">${t === 'all' ? '全部' : t === 'image' ? '图片' : '视频'}</button>`).join('')}</div></div>
         <div class="cb-group"><span class="cb-label">过滤路人</span><select id="personFaceFilter"><option value="0" ${personFaceFilter === 0 ? 'selected' : ''}>全部候选</option><option value="2" ${personFaceFilter === 2 ? 'selected' : ''}>隐藏 1 张人脸</option><option value="3" ${personFaceFilter === 3 ? 'selected' : ''}>隐藏 2 张以内</option><option value="5" ${personFaceFilter === 5 ? 'selected' : ''}>隐藏 4 张以内</option></select></div>
-        <div class="cb-group">${personFaceFilter ? `<button class="btn" id="ignoreFilteredPeople" type="button">忽略过滤掉的 ${filteredVisible} 个候选</button>` : ''}<button class="btn primary" id="organizeAll" type="button">一键整理</button><button class="btn" id="supplementVideos" type="button" title="只识别视频里的人物，并增量并入现有分组，不会重排或改名已有分组">补全视频人物</button><button class="btn${personSelectMode ? ' active' : ''}" type="button" data-person-multi>${personSelectMode ? '完成选择' : '选择'}</button>${selectedMergePeople.size > 0 ? `<button class="btn" id="mergePeopleBtn" type="button" ${selectedMergePeople.size < 2 ? 'disabled' : ''}>合并选中（${selectedMergePeople.size}）</button>` : ''}<span class="badge person">人物级</span></div>${ignoredCount ? `<div class="cb-group"><button class="btn toggleIgnored" type="button">${showIgnoredPeople ? '隐藏已忽略' : '显示已忽略'}（${ignoredCount}）</button></div>` : ''}`;
+        <div class="cb-group">${personFaceFilter ? `<button class="btn" id="ignoreFilteredPeople" type="button">忽略过滤掉的 ${filteredVisible} 个候选</button>` : ''}<button class="btn primary" id="organizeAll" type="button">一键整理</button><button class="btn" id="supplementVideos" type="button" title="只识别视频里的人物，并增量并入现有分组，不会重排或改名已有分组">补全视频人物</button><button class="btn${personSelectMode ? ' active' : ''}" type="button" data-person-multi>${personSelectMode ? '完成选择' : '选择'}</button>${selectedMergePeople.size > 0 ? `<button class="btn" id="mergePeopleBtn" type="button" ${selectedMergePeople.size < 2 ? 'disabled' : ''}>合并选中（${selectedMergePeople.size}）</button>` : ''}<span class="badge person">人物级</span></div>${ignoredCount ? `<div class="cb-group"><button class="btn toggleIgnored" type="button">${showIgnoredPeople ? '隐藏已忽略' : '显示已忽略'}（${ignoredCount}）</button></div>` : ''}
+        <div class="cb-group" style="margin-left:auto">${personRunHtml('primary')}</div>`;
     } else if (view === 'smart') {
       const running = !!(smartProgress && ['queued', 'running'].includes(smartProgress.status));
       if (smartCategory) {
@@ -1941,12 +2046,11 @@
         bar.innerHTML = `<div class="cb-group"><button class="btn" type="button" data-smart-back>← 返回类别</button></div>
           <div class="cb-group"><span class="cb-label">当前类别</span><span>${esc(CATEGORY_LABELS[smartCategory] || '其他')}</span></div>
           <button class="cb-toggle" type="button" data-tools-toggle aria-expanded="${toolsOpen}" title="${toolsOpen ? '收起视图与排序' : '展开视图与排序'}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 15l6-6 6 6"/></svg></button>${toolsOpen ? `${browseToolsHtml({ sorts: [['name', '名称'], ['date', '日期'], ['size', '大小']], value: smartSortValue })}` : ''}
-          <div class="cb-group" style="margin-left:auto">${smartRunHtml('plain')}<span class="badge file">仅图片</span></div>`;
-        return;
+          <div class="cb-group" style="margin-left:auto">${smartRunHtml('plain')}<span class="badge file">仅图片</span></div>`;        return;
       }
       const hasResult = !!(smartData && smartData.items && Object.keys(smartData.items).length);
       bar.innerHTML = `<div class="cb-group"><span class="cb-label">智能分类</span><span style="font-size:12px;color:var(--ink-2)">按图片内容归类，与人物分类互不影响</span></div>
-        <div class="cb-group" style="margin-left:auto">${smartRunHtml('primary')}<span class="badge file">仅图片</span></div>`;
+        <div class="cb-group" style="margin-left:auto"><button class="btn calib-cta" type="button" data-act="calib-open" title="用你手动改过的分类训练本库专属的分类偏好"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" style="width:15px;height:15px"><path d="M4 19V5"/><path d="M4 19h16"/><path d="M7.5 15.5l3.6-4.4 3 2.6 4.4-6"/></svg><span>本库校准${smartData?.calibration?.ready ? `（${Number(smartData.calibration.samples || 0)}）` : ''}</span></button>${smartRunHtml('primary')}<span class="badge file">仅图片</span></div>`;
       return;
     } else {
       const person = activePersonObj();
@@ -2064,36 +2168,32 @@
     } catch (error) { setStatus(`视频补全失败：${error.message}`, 'error'); }
     finally { const again = $('supplementVideos'); if (again) again.disabled = false; }
   }
-  async function recognize() {
+  async function recognize(mode) {
     if (currentJob) { setStatus('人物识别正在进行中，请等待当前任务完成。'); return; }
     if (activeSourceObj()?.kind === 'organized-category') { setStatus('人物整理目录仅用于浏览；请切回原始文件源再运行人物识别。', 'error'); return; }
     const assets = sourceAssets(); if (!assets.length) { setStatus('请先添加并扫描文件夹', 'error'); return; }
-    updateRecognizeButton(true); setProgress(0); setStatus(`准备识别当前文件源：${activeSourceObj()?.label || '全部文件源'}…`);
-    try { const result = await readJson(await fetch('/api/recognize', {method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify({sourceId: browseSourceId(), type: type === 'all' ? null : type})})); if (result.jobId) await pollJob(result.jobId); else { db.people = result.people || []; if (result.recognitionRun) { db.recognitionRuns = {...(db.recognitionRuns || {}), [activeSource]: result.recognitionRun}; } setProgress(100); setStatus(`识别完成：检测到 ${result.faces ?? result.faceCount ?? 0} 张人脸，形成 ${db.people.length} 个候选分组（不是最终人数）`); setView('people'); } }
+    const want = mode === 'full' ? 'full' : 'incremental';
+    closeSmartRunMenu();
+    updateRecognizeButton(true); setProgress(0); setStatus(`${want === 'full' ? '准备全量识别' : '准备增量识别'}当前文件源：${activeSourceObj()?.label || '全部文件源'}…`);
+    try {
+      const result = await readJson(await fetch('/api/recognize', {method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify({sourceId: browseSourceId(), type: type === 'all' ? null : type, mode: want})}));
+      if (result.upToDate) { updateRecognizeButton(false); setStatus(result.message || '没有新的文件需要识别，人物分组已是最新'); toast('没有新的文件需要识别', 2400); return; }
+      if (result.fallback) setStatus('首次增量需要先建立识别台账，本次自动按全量执行…');
+      if (result.jobId) await pollJob(result.jobId);
+      else { db.people = result.people || []; if (result.recognitionRun) { db.recognitionRuns = {...(db.recognitionRuns || {}), [activeSource]: result.recognitionRun}; } setProgress(100); setStatus(`识别完成：检测到 ${result.faces ?? result.faceCount ?? 0} 张人脸，形成 ${db.people.length} 个候选分组（不是最终人数）`); setView('people'); }
+    }
     catch (error) { currentJob = null; setProgress(0); setStatus(`识别失败：${error.message}`, 'error'); } finally { updateRecognizeButton(false); }
   }
   function updateRecognizeButton(running) {
-    const box = $('recogBox'), text = $('recogText');
-    if (!box || !text) return;
-    box.classList.toggle('running', running);
-    box.setAttribute('aria-disabled', running ? 'true' : 'false');
-    text.textContent = running ? '识别中…' : '识别人物';
-    let btn = $('cancelRecog');
-    if (running && !btn) { btn = document.createElement('button'); btn.id = 'cancelRecog'; btn.className = 'cta-cancel'; btn.type = 'button'; btn.title = '取消人物识别'; btn.textContent = '取消'; box.insertAdjacentElement('afterend', btn); }
-    if (!running && btn) btn.remove();
+    personBusy = !!running;
+    // 按钮现在在各 tab 的视图栏里，重绘视图栏即可切换「识别中 / 取消」状态
+    if (view === 'people') renderContext();
   }
   function smartRunning() {
     return !!(smartProgress && ['queued', 'running'].includes(smartProgress.status));
   }
-  function updateSmartButton(running) {
-    const box = $('smartBox'), text = $('smartText');
-    if (!box || !text) return;
-    box.classList.toggle('running', running);
-    box.setAttribute('aria-disabled', running ? 'true' : 'false');
-    text.textContent = running ? '分类中…' : '智能分类';
-    let btn = $('cancelSmart');
-    if (running && !btn) { btn = document.createElement('button'); btn.id = 'cancelSmart'; btn.className = 'cta-cancel'; btn.type = 'button'; btn.title = '取消智能分类'; btn.textContent = '取消'; box.insertAdjacentElement('afterend', btn); }
-    if (!running && btn) btn.remove();
+  function updateSmartButton() {
+    if (view === 'smart') renderContext();
   }
   async function cancelRecognition() {
     if (!currentJob) { setStatus('当前没有进行中的识别任务'); return; }
@@ -2580,9 +2680,33 @@
   }
   function showAsset(asset) {
     const raw = ['.cr2','.cr3','.nef','.arw','.dng','.raf','.rw2','.orf','.pef','.srw'].includes(String(asset.extension || '').toLowerCase());
-    const preview = asset.type === 'video' ? `<video class="preview" controls autoplay src="${esc(mediaUrl('media', asset))}"></video>` : `<img class="preview" src="${esc(mediaUrl(raw ? 'thumbnail' : 'media', asset))}" alt="${esc(asset.fileName)}" onerror="this.insertAdjacentHTML('afterend','<div class=error>预览不可用，请双击使用系统程序打开。</div>')">`;
+    // 超大图（体积大或像素多）不直读原图，改用服务端解码缩放的兼容预览：
+    // 12 MB / 5300×4000 这类 JPEG 直读时容易在快速切换中被打断，进而误报「预览不可用」。
+    const bigImage = !raw && (Number(asset.size || 0) > 5 * 1024 * 1024 || (Number(asset.width || 0) * Number(asset.height || 0) > 12e6));
+    const previewSrc = raw ? mediaUrl('thumbnail', asset) : bigImage ? thumbnailUrl(asset, 2560) : mediaUrl('media', asset);
+    const preview = asset.type === 'video' ? `<video class="preview" controls autoplay src="${esc(mediaUrl('media', asset))}"></video>` : `<img class="preview" src="${esc(previewSrc)}" alt="${esc(asset.fileName)}" decoding="async">`;
     $('selected').innerHTML = `${preview}<strong>${esc(asset.fileName)}</strong><p class="sub file-meta">${esc(asset.path)}<br>${asset.size ? fmtSize(asset.size) : ''}${dimsText(asset) ? ` · ${dimsText(asset)}` : ''} · ${asset.type === 'video' ? '视频' : '图片'}<br>文件夹：${esc(asset.folder || '根目录')}</p><div class="detail-actions"><button id="openAsset" class="primary">打开文件</button><button id="openFolder" class="secondary">打开所在文件夹</button><button id="copyAssetPath" class="secondary">复制路径</button><button id="renameAsset" class="secondary">重命名</button><button id="deleteAsset" class="danger">移入回收站</button></div><p class="file-operation-hint">重命名会保留原文件夹；删除会调用 Windows 回收站，并同步移除分类结果。</p>`;
+    if (asset.type !== 'video') wirePreviewImage($('selected').querySelector('img.preview'), asset, raw);
     $('openAsset').onclick = () => openAsset(asset.path); $('openFolder').onclick = () => openAsset(asset.path, true); $('copyAssetPath').onclick = () => copyAssetPath(asset); $('renameAsset').onclick = () => renameAsset(asset); $('deleteAsset').onclick = () => deleteAsset(asset);
+  }
+  const thumbnailUrl = (asset, width) => `/api/thumbnail?path=${pathQuery(asset.path)}&w=${width}`;
+  // 预览失败逐级降级：同源重试一次 → 服务端 2560 预览 → 420 缩略图 → 才提示不可用。
+  // 之前一次性报错，快速切换或大图传输中断时就会留下「预览不可用」的假失败。
+  function wirePreviewImage(img, asset, raw) {
+    if (!img) return;
+    let stage = 0;
+    img.addEventListener('error', () => {
+      const current = img.getAttribute('src') || '';
+      if (stage === 0) { stage = 1; img.src = `${current}${current.includes('?') ? '&' : '?'}retry=${Date.now()}`; return; }
+      if (stage === 1 && !raw) { stage = 2; img.src = thumbnailUrl(asset, 2560); return; }
+      if (stage === 2) { stage = 3; img.src = thumbnailUrl(asset, 420); return; }
+      stage = 4;
+      img.style.visibility = 'hidden';
+      if (!img.nextElementSibling?.classList?.contains('preview-fallback')) img.insertAdjacentHTML('afterend', '<div class="error preview-fallback">预览不可用：这张图可能已损坏或格式不受支持，可点「打开文件」用系统程序查看。</div>');
+    });
+    img.addEventListener('load', () => {
+      if (stage >= 2) setStatus('已用兼容预览显示这张图片，原图可点「打开文件」查看');
+    });
   }
   async function openAsset(filePath, folderOnly = false) { try { await readJson(await fetch('/api/open', {method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify({path:filePath, folderOnly})})); } catch (error) { $('selected').insertAdjacentHTML('beforeend', `<div class="error">打开失败：${esc(error.message)}</div>`); } }
   function showBrowseFolderPreview(entry) {
@@ -2736,7 +2860,7 @@
       ? '这个位置是网络盘，没有 Windows 回收站，删除后无法恢复。'
       : '会移入 Windows 回收站，并从当前索引和人物分类中移除。';
     const permanent = network;
-    const runningRecog = !!$('recogBox')?.classList.contains('running');
+    const runningRecog = !!(currentJob || personBusy);
     const confirmed = await confirmAsk({
       title: permanent ? '确认永久删除' : '确认删除',
       desc: `将删除 ${summary}。${caveat}${runningRecog ? '当前有识别任务在运行，删除会先停止该任务。' : ''}`,
@@ -3367,10 +3491,7 @@
     const smartMenuBtn = event.target.closest('[data-act="smart-menu"]');
     if (smartMenuBtn) {
       event.stopPropagation();
-      const menu = smartMenuBtn.parentElement.querySelector('.splitmenu');
-      const open = !!(menu && !menu.hidden);
-      closeSmartRunMenu();
-      if (menu && !open) { menu.hidden = false; smartMenuBtn.setAttribute('aria-expanded', 'true'); }
+      toggleSplitMenu(smartMenuBtn);
       return;
     }
     const smartRunBtn = event.target.closest('[data-act="smart-run"]');
@@ -3569,8 +3690,7 @@
     const bdTarget = event.target.closest('[data-bd-target]'); if (bdTarget) { if (browseDialogState) { browseDialogState.target = bdTarget.dataset.bdTarget; renderBrowseDialog(); } return; }
     if (event.target.closest('.dirpick [data-blocked]')) { setStatus('不能把文件夹放进它自己里面', 'error'); return; }
     const typeButton = event.target.closest('[data-type]'); if (typeButton) { type = typeButton.dataset.type; saveSettings({ mediaType: pickOne(type, ['all', 'image', 'video'], 'all') }); document.querySelectorAll('[data-type]').forEach(x => x.classList.toggle('active', x === typeButton)); return render(); }
-    const cancelRecog = event.target.closest('#cancelRecog'); if (cancelRecog) { event.stopPropagation(); cancelRecognition(); return; }
-    const cancelSmartCta = event.target.closest('#cancelSmart'); if (cancelSmartCta) { event.stopPropagation(); setStatus('正在取消智能分类…'); cancelSmartRun(); return; }
+    const cancelRecogCta = event.target.closest('[data-act="recog-cancel"]'); if (cancelRecogCta) { event.stopPropagation(); setStatus('正在取消人物识别…'); cancelRecognition(); return; }
     const dupeCta = event.target.closest('#dupeBox');
     if (dupeCta) {
       event.stopPropagation();
@@ -3578,12 +3698,32 @@
       if (!activeSource) toast('请先选择文件源', 1600);
       return;
     }
-    const smartCta = event.target.closest('#smartBox'); if (smartCta) { event.stopPropagation(); if (smartRunning()) { if (view !== 'smart') setView('smart'); setStatus('智能分类正在进行中，请等待当前任务完成。'); return; } if (view !== 'smart') setView('smart'); if (!activeSource) { toast('请先选择文件源', 1600); return; } if (!smartData || smartData.sourceId !== activeSource) await loadSmart(); const hasSmart = !!(smartData && smartData.items && Object.keys(smartData.items).length); if (!hasSmart) startSmartRun(); return; }
+    const recogMenuBtn = event.target.closest('[data-act="recog-menu"]');
+    if (recogMenuBtn) { event.stopPropagation(); toggleSplitMenu(recogMenuBtn); return; }
+    const recogRunBtn = event.target.closest('[data-act="recog-run"]');
+    if (recogRunBtn) {
+      event.stopPropagation();
+      closeSmartRunMenu();
+      if (currentJob) { setStatus('人物识别正在进行中，请等待当前任务完成。'); return; }
+      if (!activeSource) { toast('请先选择文件源', 1600); return; }
+      recognize(recogRunBtn.dataset.mode);
+      return;
+    }
+    const calibOpenBtn = event.target.closest('[data-act="calib-open"]');
+    if (calibOpenBtn) { event.stopPropagation(); openCalibDialog(); return; }
+    const calibRerunBtn = event.target.closest('[data-act="calib-rerun"]');
+    if (calibRerunBtn) {
+      event.stopPropagation();
+      const dialog = $('calibDialog'); if (dialog?.open) dialog.close();
+      setView('smart');
+      startSmartRun('full');
+      return;
+    }
     const newFolderBtn = event.target.closest('[data-act="new-folder"]'); if (newFolderBtn) { event.stopPropagation(); createFolderHere(); return; }
     const browseOpenBtn = event.target.closest('[data-browse-open]'); if (browseOpenBtn) { const picked = browseSelectedEntries(); if (picked.length === 1) openBrowseEntry(picked[0]); return; }
     const browseRenameBtn = event.target.closest('[data-browse-rename]'); if (browseRenameBtn) { const picked = browseSelectedEntries(); if (picked.length === 1) renameBrowseEntry(picked[0]); return; }
     const browseDeleteBtn = event.target.closest('[data-browse-delete]'); if (browseDeleteBtn) { deleteBrowseEntries(browseSelectedEntries()); return; }
-    const recognizeCta = event.target.closest('#recogBox'); if (recognizeCta) { event.stopPropagation(); if (currentJob) { setStatus('人物识别正在进行中，请等待当前任务完成。'); return; } if (view !== 'people') setView('people'); recognize(); return; }
+    const recognizeCta = event.target.closest('#recogBox'); if (recognizeCta) { event.stopPropagation(); if (currentJob) { setStatus('人物识别正在进行中，请等待当前任务完成。'); return; } if (view !== 'people') setView('people'); recognize('incremental'); return; }
     const supplementVideosBtn = event.target.closest('#supplementVideos'); if (supplementVideosBtn) { event.stopPropagation(); if (currentJob) setStatus('已有识别任务进行中'); else supplementVideos(); return; }
     const sourceRescan = event.target.closest('.sourceRescan'); if (sourceRescan) { event.stopPropagation(); const s = sourceById(sourceRescan.dataset.source); if (s) { activeSource = s.id; render(); scan(s.path); } return; }
     const remove = event.target.closest('.removeSource'); if (remove) { event.stopPropagation(); const source = sourceById(remove.dataset.source); const managed = source?.kind === 'organized-category'; if (await confirmAsk({ title: managed ? '移除整理目录' : '移除文件源', desc: managed ? '只从浏览列表移除这个人物整理目录，不会删除实际文件；人物分类仍保留与真实目录的改名联动。' : '只移除这个文件源的索引和分类结果，不会删除原文件。', confirmText: '移除' }) === false) return; try { db = await readJson(await fetch('/api/source/remove', {method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify({sourceId:remove.dataset.source})})); if (activeSource === remove.dataset.source) activeSource = null; activeFolder = null; activePerson = null; setStatus(managed ? '已从浏览列表移除整理目录，实际文件和人物目录绑定保留' : '文件源已移除，原文件未删除'); render(); } catch (error) { setStatus(`移除失败：${error.message}`, 'error'); } return; }
@@ -3719,6 +3859,8 @@
   function bindAboutUi() {
     const btn = $('aboutBtn');
     const dialog = $('aboutDialog');
+    const calibDialog = $('calibDialog');
+    if (calibDialog) calibDialog.querySelectorAll('[data-close-calib]').forEach((item) => { item.onclick = () => { clearTimeout(calibTimer); calibDialog.close(); }; });
     if (!btn || !dialog) return;
     btn.addEventListener('click', () => { openAbout(); });
     dialog.querySelectorAll('[data-close-about]').forEach((item) => { item.onclick = () => dialog.close(); });

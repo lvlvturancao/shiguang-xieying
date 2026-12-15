@@ -10,20 +10,7 @@
 <body>
 <header class="topbar">
   <div class="crumb">当前范围：<b id="crumbSource">全部文件源</b><span class="sep">/</span><span id="crumbFolder">全部媒体</span></div>
-  <div class="recog-group">
-    <button class="recognize-cta" id="recogBox" type="button" title="识别当前文件源中的人物（Ctrl+R），识别后按人物分组浏览">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8.2" r="3.5"/><path d="M4.6 20c0-3.7 3.3-6.4 7.4-6.4s7.4 2.7 7.4 6.4"/></svg>
-      <span id="recogText">识别人物</span>
-    </button>
-    <button class="smart-cta" id="smartBox" type="button" title="把当前文件源的图片按内容归类：风景、人物自拍、美食、票据等">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3.4" y="3.4" width="7.2" height="7.2" rx="1.8"/><rect x="13.4" y="3.4" width="7.2" height="7.2" rx="1.8"/><rect x="3.4" y="13.4" width="7.2" height="7.2" rx="1.8"/><path d="M17 13.6v6.8M13.6 17h6.8"/></svg>
-      <span id="smartText">智能分类</span>
-    </button>
-    <button class="smart-cta" id="dupeBox" type="button" title="扫描当前文件源里重复的图片和视频，按清晰度给出保留建议">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7.5c0-1.7 3.6-3 8-3s8 1.3 8 3-3.6 3-8 3-8-1.3-8-3z"/><path d="M4 7.5v9c0 1.7 3.6 3 8 3s8-1.3 8-3v-9"/><path d="M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/></svg>
-      <span id="dupeText">重复清理</span>
-    </button>
-  </div>
+  <div class="topbar-spacer"></div>
   <div class="theme-wrap">
     <button class="theme-btn" id="themeBtn" type="button" aria-haspopup="menu" aria-expanded="false" title="外观：跟随系统">
       <svg class="ti ti-system" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="12" cy="12" r="7.6"/><path d="M12 4.4v15.2" /><path d="M12 4.4a7.6 7.6 0 0 1 0 15.2z" fill="currentColor" stroke="none" opacity=".85"/></svg>
@@ -63,11 +50,17 @@
   </aside>
   <main class="main">
     <div class="main-head">
-    <nav class="tabs">
-      <button class="active" data-view="browse">浏览 <span id="count"></span></button>
-      <button data-view="people" title="按人物分组浏览（Ctrl+1）">人物分类 <span id="countPeople"></span></button>
-      <button data-view="smart" title="按图片内容归类浏览（Ctrl+2）">智能分类 <span id="countSmart"></span></button>
-    </nav>
+    <div class="tab-row">
+      <nav class="tabs">
+        <button class="active" data-view="browse">浏览 <span id="count"></span></button>
+        <button data-view="people" title="按人物分组浏览（Ctrl+1）">人物分类 <span id="countPeople"></span></button>
+        <button data-view="smart" title="按图片内容归类浏览（Ctrl+2）">智能分类 <span id="countSmart"></span></button>
+      </nav>
+      <button class="dupe-cta" id="dupeBox" type="button" title="扫描当前文件源里重复的图片和视频，按清晰度给出保留建议">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7.5c0-1.7 3.6-3 8-3s8 1.3 8 3-3.6 3-8 3-8-1.3-8-3z"/><path d="M4 7.5v9c0 1.7 3.6 3 8 3s8-1.3 8-3v-9"/><path d="M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/></svg>
+        <span id="dupeText">重复清理</span>
+      </button>
+    </div>
     <section class="context-bar" id="contextBar"></section>
     <div class="progress" aria-hidden="true"><i id="progressBar"></i></div>
     <div class="status-row">
@@ -173,6 +166,24 @@
     <div class="transfer-head"><div class="transfer-title"><span>确认是不是同一个人</span><button class="dialog-close" type="button" data-close-suggest>关闭</button></div></div>
     <div class="transfer-body"><div class="cmp" id="sgBody"></div></div>
     <div class="transfer-foot"><div class="sum" id="sgSum"></div><button class="btn" type="button" data-close-suggest>先不处理</button><button class="btn" type="button" id="sgSkip">不是同一人</button><button class="btn primary" type="button" id="sgMerge">是同一个人，合并</button></div>
+  </div>
+</dialog>
+<dialog id="calibDialog" class="about-dialog">
+  <div class="about-inner">
+    <button class="dialog-close about-close" type="button" data-close-calib aria-label="关闭">关闭</button>
+    <div class="about-head">
+      <div class="about-title">
+        <div class="about-name">本库校准</div>
+        <div class="about-tagline">用你自己的照片教会分类器，越用越准</div>
+      </div>
+    </div>
+    <p class="about-desc">分类器出厂时用的是通用提示词，合格门槛是按别人的照片标定的。你在「智能分类」里每手动改一次分类，就是一条只属于你这个库的标注：校准会统计这些标注，把每类的门槛往你照片的实际分布上靠。它只调门槛，不改识别逻辑；样本不够的类别继续用出厂值兜底。全部在本机计算，不上传任何照片。</p>
+    <div class="calib-body" id="calibBody">读取中…</div>
+    <div class="dialog-actions">
+      <button type="button" id="calibHintBtn">怎么用？</button>
+      <button type="button" id="calibRebuild">重新校准</button>
+      <button type="button" class="primary" data-close-calib>好</button>
+    </div>
   </div>
 </dialog>
 <dialog id="aboutDialog" class="about-dialog">

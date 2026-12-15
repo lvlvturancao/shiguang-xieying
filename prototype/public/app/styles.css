@@ -58,8 +58,8 @@
     .recog{margin-left:auto;display:flex;align-items:center;gap:8px;font-size:12px;background:var(--hover);border:1px solid var(--line);padding:5px 12px;border-radius:20px;color:var(--ink2)}
     .recog .dot{width:7px;height:7px;border-radius:50%;background:var(--src)}
     .recog.running .dot{background:var(--danger);animation:pulse 1.1s infinite}
-    /* 识别是主打功能，顶栏常驻两个并列入口：识别人物 / 智能分类，都是一步直达 */
-    .recog-group{margin-left:auto;display:flex;align-items:center;gap:8px}
+    /* 识别入口已下沉到各自 tab 的视图栏，顶栏只留面包屑与工具按钮 */
+    .topbar-spacer{margin-left:auto;flex:1 1 auto}
     .recognize-cta{display:inline-flex;align-items:center;gap:7px;height:34px;padding:0 16px 0 13px;border-radius:10px;background:var(--person);color:#f7fbf7;font-size:13px;font-weight:600;letter-spacing:.2px;box-shadow:0 1px 2px rgba(40,60,45,.24),inset 0 1px 0 rgba(255,255,255,.14);white-space:nowrap}
     .recognize-cta svg{width:16px;height:16px;flex:none}
     .recognize-cta:hover{filter:brightness(1.08)}
@@ -154,6 +154,12 @@
     .main-head{display:flex;flex-direction:column;gap:12px;flex:none;padding-bottom:2px}
     #content{flex:1;min-height:0;overflow-y:auto;align-content:start;grid-auto-rows:max-content;padding-bottom:26px;overscroll-behavior:contain}
     .tabs{display:flex;gap:3px;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:4px;width:fit-content;box-shadow:var(--shadow)}
+    /* tab 行：左侧切视图，右侧放跨视图的独立动作（重复清理） */
+    .tab-row{display:flex;align-items:center;gap:12px}
+    .dupe-cta{margin-left:auto;display:inline-flex;align-items:center;gap:7px;height:34px;padding:0 14px 0 11px;border-radius:10px;background:var(--panel);border:1px solid var(--line-2);color:var(--ink-2);font-size:13px;font-weight:600;white-space:nowrap;box-shadow:var(--shadow)}
+    .dupe-cta svg{width:16px;height:16px;flex:none}
+    .dupe-cta:hover{color:var(--ink);border-color:var(--src);background:var(--hover)}
+    .dupe-cta.active{color:var(--src);border-color:var(--src);background:var(--src-bg)}
     .tabs button{padding:7px 22px;border-radius:7px;background:transparent;color:var(--ink2);font-size:13px;font-weight:500}
     .tabs button:hover{color:var(--ink);background:var(--hover)}
     .tabs button.active{background:var(--src);color:var(--on-accent);font-weight:600;box-shadow:0 1px 3px rgba(var(--src-rgb),.35)}
@@ -738,3 +744,25 @@ select{font-size:12px;padding:6px 9px;border:1px solid var(--line);border-radius
 @media (max-width:560px){.about-tech{grid-template-columns:1fr}.about-points li{grid-template-columns:1fr;gap:3px}}
 
 
+
+/* ===== 本库校准 ===== */
+.calib-cta{gap:6px}
+.calib-cta svg{flex:none}
+.calib-body{margin-top:14px;font-size:12.5px;color:var(--ink-2)}
+.calib-status{display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--ink);margin-bottom:12px}
+.calib-status .dot{width:8px;height:8px;border-radius:50%;background:var(--line-2);flex:none}
+.calib-status .dot.on{background:var(--person)}
+.calib-running{margin:0 0 12px;padding:8px 12px;border-radius:9px;background:var(--person-bg);color:var(--person);font-size:12.5px}
+.calib-table{width:100%;border-collapse:collapse;font-size:12.5px}
+.calib-scroll{max-height:236px;overflow:auto;border-bottom:1px solid var(--line)}
+.calib-table thead th{position:sticky;top:0;background:var(--panel);z-index:1}
+.calib-table th{text-align:left;font-weight:600;color:var(--ink-3);padding:6px 8px;border-bottom:1px solid var(--line)}
+.calib-table td{padding:6px 8px;border-bottom:1px solid var(--line);color:var(--ink-2)}
+.calib-table td:nth-child(2){width:64px;font-variant-numeric:tabular-nums}
+.calib-table td.ok{color:var(--person)}
+.calib-table td.warn{color:var(--ink)}
+.calib-table td.muted{color:var(--ink-3)}
+.calib-note{margin:12px 0 0;line-height:1.7;color:var(--ink-3);font-size:12px}
+.calib-how{margin-top:14px;padding:12px 14px;border:1px solid var(--line);border-radius:10px;background:var(--panel-2);font-size:12.5px;line-height:1.75}
+.calib-how ol{margin:6px 0 0;padding-left:18px;color:var(--ink-2)}
+.calib-how li{margin-bottom:4px}
