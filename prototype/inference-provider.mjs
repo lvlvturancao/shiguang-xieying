@@ -7,7 +7,13 @@ import { fileURLToPath } from 'node:url';
 
 const prototypeRoot = path.dirname(fileURLToPath(import.meta.url));
 const projectRoot = path.resolve(prototypeRoot, '..');
-const dependencyRoot = path.join(projectRoot, 'work', 'python-deps');
+// 发行包自带运行时：runtime\python 是嵌入式 Python 3.12，依赖放在它的 Lib\site-packages。
+// 开发目录里同时保留 work\python-deps 的老写法，两者取其一即可，不再要求用户装 Python。
+const runtimeRoot = path.join(projectRoot, 'runtime', 'python');
+const runtimePython = path.join(runtimeRoot, 'python.exe');
+const runtimeDeps = path.join(runtimeRoot, 'Lib', 'site-packages');
+const hasRuntimeDeps = existsSync(path.join(runtimeDeps, 'cv2')) && existsSync(path.join(runtimeDeps, 'onnxruntime'));
+const dependencyRoot = hasRuntimeDeps ? runtimeDeps : path.join(projectRoot, 'work', 'python-deps');
 const modelsRoot = path.join(projectRoot, 'models');
 const cacheFile = path.join(projectRoot, 'work', 'recognition-cache.json');
 const bundledPython = path.join(process.env.USERPROFILE || '', '.cache', 'codex-runtimes', 'codex-primary-runtime', 'dependencies', 'python', 'python.exe');
@@ -32,7 +38,9 @@ function pythonEnvironment() {
 }
 
 function resolvePython() {
-  const candidates = [process.env.PYTHON, bundledPython, systemPython];
+  // 自带运行时排在系统 Python 前面：发行包里 3.12 的二进制依赖只认它，
+  // 用户机器上装的是 3.13 或根本没装都不影响。需要临时换解释器时用 SGY_PYTHON。
+  const candidates = [process.env.SGY_PYTHON, runtimePython, process.env.PYTHON, bundledPython, systemPython];
   for (const candidate of candidates) {
     if (candidate && path.isAbsolute(candidate) && existsSync(candidate)) return candidate;
   }
@@ -102,6 +110,7 @@ export class LocalInferenceProvider {
       cache: { entries: this._cache.size, file: cacheFile },
       models: { yunet, sface },
       python: this.python,
+      runtime: existsSync(runtimePython) && hasRuntimeDeps ? 'bundled' : 'system',
       dependencies: this.dependencies,
       reason: yunet && sface ? 'YuNet + SFace 已加载，使用本地相似度聚类' : '缺少 models/yunet.onnx 或 models/sface.onnx',
     };

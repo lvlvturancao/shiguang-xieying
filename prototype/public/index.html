@@ -52,7 +52,6 @@
     <div id="sources"></div>
     <div class="src-actions">
       <button class="add" id="browseSidebar" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg>添加文件源</button>
-      <label class="check"><input id="includeFolder" type="checkbox">识别命中后把所在文件夹加入人物分类</label>
     </div>
     <div class="tree-box">
       <div class="tree-head">目录 <button id="expandAllTree" type="button">全部展开</button></div>
@@ -63,13 +62,8 @@
     <div class="main-head">
     <nav class="tabs">
       <button class="active" data-view="browse">浏览 <span id="count"></span></button>
-      <div class="vwrap">
-        <button class="vmenu-btn" id="vmenuBtn" type="button" aria-haspopup="menu" aria-expanded="false" title="切换分类视图"><span id="vmenuLabel">人物分类</span><span id="vmenuCount"></span><svg class="vchev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg></button>
-        <div class="vmenu" id="vmenu" role="menu" aria-label="分类视图">
-          <button type="button" role="menuitemradio" data-view="people" aria-checked="true"><span>人物分类</span></button>
-          <button type="button" role="menuitemradio" data-view="smart" aria-checked="false"><span>智能分类</span></button>
-        </div>
-      </div>
+      <button data-view="people" title="按人物分组浏览（Ctrl+1）">人物分类 <span id="countPeople"></span></button>
+      <button data-view="smart" title="按图片内容归类浏览（Ctrl+2）">智能分类 <span id="countSmart"></span></button>
     </nav>
     <section class="context-bar" id="contextBar"></section>
     <div class="progress" aria-hidden="true"><i id="progressBar"></i></div>
@@ -79,6 +73,7 @@
     </div>
     </div>
     <div id="content" class="grid"><div class="empty">请先添加文件源</div></div>
+    <div class="bselbar" id="browseBulkBar"></div>
     <div class="bselbar" id="detailSelbar"></div>
   </main>
   <aside class="detail">

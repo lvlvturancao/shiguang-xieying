@@ -93,7 +93,7 @@ h1{font-size:18px;margin:0 0 12px}p{font-size:13px;line-height:1.8;color:#475569
 code{background:#f1f5f9;padding:2px 6px;border-radius:5px;font-size:12px;color:#334155;word-break:break-all}</style>
 <div class="box"><h1>服务没有启动起来</h1>
 <p>${reason}</p><p>日志文件：<code>${logFile}</code></p>
-<p>常见原因：端口 ${PORT} 被其它程序占用，或 Python 识别环境缺失（首次在新电脑运行需要 Python 3.12 + work/python-deps）。</p></div>`;
+<p>常见原因：端口 ${PORT} 被其它程序占用，或程序目录里的 <code>resources\\app\\runtime\\python</code> 被删除（发行包自带 Python，不需要另外安装）。</p></div>`;
   if (mainWindow) mainWindow.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(html));
 }
 

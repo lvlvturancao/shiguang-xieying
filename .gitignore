@@ -9,7 +9,9 @@ _shots/
 
 # 模型权重与打包产物（体积大，按 README 指引自行下载/构建）
 models/
+# 打包产物与自带的 Python 运行时（约 316 MB，由 desktop/prepare-runtime.ps1 生成）
 dist/
+runtime/
 desktop/_download/
 desktop/_shots/
 desktop/assets/rcedit.exe

@@ -2,7 +2,7 @@
   'use strict';
   const $ = id => document.getElementById(id);
   const SETTINGS_KEY = 'shiguang-xieying.settings.v1';
-  const SETTINGS_DEFAULTS = { detailTab: 'photos', sortPerson: 'media-desc', faceFilter: 0, showIgnored: false, sortFolder: 'count', dirFolder: 'desc', mediaType: 'all', transferScope: 'photos', transferScopeTouched: false, transferMode: 'move', transferKeepName: true, transferTarget: '', browseView: 'grid', browseSort: 'name', browseDir: 'asc', detailView: 'grid', detailSort: 'date', detailDir: 'desc', detailFSort: 'count', detailFDir: 'desc', browseDensity: 'normal', detailDensity: 'normal', peopleView: 'grid', peopleType: 'all', peopleDensity: 'normal', toolsOpen: true, browseSearchScope: 'dir', listColWidths: {}, layoutLeft: 258, layoutRight: 320, collapseLeft: false, collapseRight: false, theme: 'system', smartView: 'grid', smartDensity: 'normal', smartSort: 'date', smartDir: 'desc' };
+  const SETTINGS_DEFAULTS = { detailTab: 'photos', sortPerson: 'media-desc', faceFilter: 0, showIgnored: false, sortFolder: 'count', dirFolder: 'desc', mediaType: 'all', transferScope: 'photos', transferScopeTouched: false, transferMode: 'move', transferKeepName: true, transferTarget: '', browseView: 'grid', browseSort: 'name', browseDir: 'asc', detailView: 'grid', detailSort: 'date', detailDir: 'desc', detailFSort: 'count', detailFDir: 'desc', browseDensity: 'normal', detailDensity: 'normal', peopleView: 'grid', peopleType: 'all', peopleDensity: 'normal', toolsOpen: true, browseSearchScope: 'dir', listColWidths: {}, layoutLeft: 258, layoutRight: 320, collapseLeft: false, collapseRight: false, theme: 'system', smartView: 'grid', smartDensity: 'normal', smartSort: 'date', smartDir: 'desc', resFilter: 'all' };
   let settings = (() => { try { return { ...SETTINGS_DEFAULTS, ...(JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}') || {}) }; } catch { return { ...SETTINGS_DEFAULTS }; } })();
   function saveSettings(patch) {
     if (patch) Object.assign(settings, patch);
@@ -95,10 +95,6 @@
     peopleView = pickOne(settings.peopleView, ['grid', 'list', 'wall'], 'grid');
     peopleType = pickOne(settings.peopleType, ['all', 'image', 'video'], 'all');
     peopleDensity = pickOne(settings.peopleDensity, ['compact', 'normal', 'comfy'], 'normal');
-    smartView = pickOne(settings.smartView, ['grid', 'list', 'wall'], 'grid');
-    smartDensity = pickOne(settings.smartDensity, ['compact', 'normal', 'comfy'], 'normal');
-    smartSort = pickOne(settings.smartSort, ['date', 'name', 'size'], 'date');
-    smartDir = pickOne(settings.smartDir, ['asc', 'desc'], 'desc');
     toolsOpen = settings.toolsOpen !== false;
     searchScope = pickOne(settings.browseSearchScope, ['dir', 'source'], 'dir');
     listColWidths = { ...(settings.listColWidths || {}) };
@@ -155,15 +151,21 @@
   let browseDensity = pickOne(settings.browseDensity, ['compact', 'normal', 'comfy'], 'normal'), detailDensity = pickOne(settings.detailDensity, ['compact', 'normal', 'comfy'], 'normal');
   let peopleView = pickOne(settings.peopleView, ['grid', 'list', 'wall'], 'grid'), peopleType = pickOne(settings.peopleType, ['all', 'image', 'video'], 'all'), peopleDensity = pickOne(settings.peopleDensity, ['compact', 'normal', 'comfy'], 'normal');
   let toolsOpen = settings.toolsOpen !== false;
+  // 清晰度筛选：按短边判定，方便把低分辨率图片筛出来清理。
+  const RES_LIMITS = { all: 0, sd: 720, fhd: 1080, qhd: 1440, uhd: 2160 };
+  let resFilter = pickOne(settings.resFilter, ['all', 'sd', 'fhd', 'qhd', 'uhd'], 'all');
+  let resJobId = null, resProgress = null;
+  const assetDims = (asset) => (asset && asset.width > 0 && asset.height > 0 ? { w: Math.round(asset.width), h: Math.round(asset.height) } : null);
+  const dimsText = (asset) => { const d = assetDims(asset); return d ? `${d.w}×${d.h}` : ''; };
+  const shortSide = (asset) => { const d = assetDims(asset); return d ? Math.min(d.w, d.h) : 0; };
+  const resFilterActive = () => RES_LIMITS[resFilter] > 0;
   // 智能分类：与人物分类并列的独立视图，只按图片内容归类，不做人物区分。
-  const CATEGORY_KEYS = ['landscape', 'plant', 'food', 'animal', 'digital', 'selfie', 'receipt', 'card', 'qrcode', 'other'];
-  const CATEGORY_LABELS = { landscape: '风景', plant: '植物', food: '美食', animal: '动物', digital: '数码', selfie: '自拍', receipt: '票据', card: '卡证', qrcode: '二维码', other: '其他' };
+  const CATEGORY_KEYS = ['landscape', 'plant', 'food', 'animal', 'digital', 'person', 'selfie', 'group', 'anime', 'art', 'architecture', 'scan', 'receipt', 'card', 'qrcode', 'other'];
+  const CATEGORY_LABELS = { landscape: '风景', plant: '植物', food: '美食', animal: '动物', digital: '数码', person: '人物', selfie: '自拍', group: '合影', anime: '二次元', art: '艺术', architecture: '建筑', scan: '文档扫描', receipt: '票据', card: '卡证', qrcode: '二维码', other: '其他' };
   let smartData = null, smartCategory = null, smartLoading = false, smartJobId = null, smartProgress = null;
   // 重复清理：不预扫描，点按钮才分析；keeps 记录每组用户指定的保留项，skips 记录被用户取消勾选的文件
   let dupeData = null, dupeJobId = null, dupeProgress = null, dupeKeeps = new Map(), dupeSkips = new Set(), dupeForced = new Set(), dupeLimit = 30, dupeType = 'all';
   let dupeDelete = null, dupeDeleteTimer = null;
-  let smartView = pickOne(settings.smartView, ['grid', 'list', 'wall'], 'grid'), smartDensity = pickOne(settings.smartDensity, ['compact', 'normal', 'comfy'], 'normal');
-  let smartSort = pickOne(settings.smartSort, ['date', 'name', 'size'], 'date'), smartDir = pickOne(settings.smartDir, ['asc', 'desc'], 'desc');
   let searchQuery = '', searchScope = pickOne(settings.browseSearchScope, ['dir', 'source'], 'dir'), personQuery = '';
   let navStack = [], navPos = -1, navQuiet = false;
   let clipboard = null, lastIssueDetail = null;
@@ -216,8 +218,6 @@
   function setView(next) {
     view = next;
     document.querySelectorAll('[data-view]').forEach(button => button.classList.toggle('active', button.dataset.view === next));
-    const menuBtn = $('vmenuBtn');
-    if (menuBtn) menuBtn.classList.toggle('active', next === 'people' || next === 'smart');
     const smartBox = $('smartBox');
     if (smartBox) smartBox.classList.toggle('active', next === 'smart');
     const dupeBox = $('dupeBox');
@@ -225,18 +225,6 @@
     if (next === 'dupes' && !dupeData) loadDupes();
     if (next === 'smart' && !smartData) loadSmart();
     render();
-  }
-  function closeViewMenu() {
-    const menu = $('vmenu'); const btn = $('vmenuBtn');
-    if (menu) menu.classList.remove('show');
-    if (btn) btn.setAttribute('aria-expanded', 'false');
-  }
-  function toggleViewMenu() {
-    const menu = $('vmenu'); const btn = $('vmenuBtn');
-    if (!menu || !btn) return;
-    const show = !menu.classList.contains('show');
-    menu.classList.toggle('show', show);
-    btn.setAttribute('aria-expanded', String(show));
   }
   function refreshScope() {
     const source = activeSourceObj();
@@ -249,6 +237,8 @@
         : activeFolder ? `文件夹：${activeFolder}` : (view === 'people' ? '人物候选' : '全部媒体');
     $('crumbFolder').dataset.detail = personDetail ? '1' : '';
   }
+  // 「识别命中后把所在文件夹加入人物分类」是文件源级选项：不同相册的存放习惯不同（有的按人物分文件夹，有的按日期）。
+  const FOLDER_OPT_TIP = '适用于已经按人物分好文件夹的相册（例如「爸爸」「妈妈」各一个文件夹）。开启后，识别到某人时会把这张照片所在的文件夹记进这个人物，方便在人物详情里按文件夹整体移动、复制；文件夹里混着别人的照片也会一起被算进来，所以只有按人物分文件夹存放时才需要开启。关闭后只按单张照片归类。';
   function renderSources() {
     const sources = (db.sources || []).filter(source => source.kind !== 'organized-category');
     $('sources').innerHTML = sources.length ? sources.map(source => {
@@ -256,8 +246,13 @@
       const count = assets.length, videos = assets.filter(a => a.type === 'video').length;
       const firstAsset = assets[0];
       const thumb = firstAsset ? mediaUrl('thumbnail', firstAsset) : '';
+      const includeFolder = Boolean(source.includeFolderOnMatch ?? db.settings?.includeFolderOnMatch);
       return `<div class="source-card ${activeSource === source.id ? 'active' : ''}" data-source="${esc(source.id)}">
         <div class="source-top"><div class="source-ico">${thumb ? `<img src="${esc(thumb)}" alt="" onerror="this.style.display='none'">` : ''}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 5h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1z"/><circle cx="9" cy="9" r="1.6"/><path d="M3 15l5-4 4 3 4-3 5 4"/></svg></div><div><div class="source-name"><span>${esc(source.label || source.path)}</span><span class="count">${count} 项${videos ? ` · ${videos} 视频` : ''}</span></div><div class="source-path">${esc(source.path)}</div></div></div>
+        <div class="source-extra">
+          <label class="src-opt" title="${esc(FOLDER_OPT_TIP)}"><input type="checkbox" data-src-include="${esc(source.id)}"${includeFolder ? ' checked' : ''}><span>识别命中后把所在文件夹<br>加入人物分类</span></label>
+          <button class="src-info" type="button" data-src-info="${esc(source.id)}" title="${esc(FOLDER_OPT_TIP)}" aria-label="说明">i</button>
+        </div>
         <div class="source-actions"><button class="sourceRescan" data-source="${esc(source.id)}">重新扫描</button><button class="removeSource" data-source="${esc(source.id)}">移除</button></div>
       </div>`;
     }).join('') : '<div class="sub">还没有文件源，请选择一个文件夹。</div>';
@@ -869,7 +864,10 @@
   function browseVisibleEntries(index) {
     const base = searchQuery && searchScope === 'source' ? browseAllEntries(index) : browseEntries(index);
     const keyword = searchQuery.trim().toLowerCase();
-    const rows = keyword ? base.filter(entry => String(entry.name).toLowerCase().includes(keyword)) : base;
+    let rows = keyword ? base.filter(entry => String(entry.name).toLowerCase().includes(keyword)) : base;
+    // 清晰度筛选只作用于文件；文件夹保留，方便继续往下钻。
+    const limit = RES_LIMITS[resFilter] || 0;
+    if (limit) rows = rows.filter(entry => entry.kind === 'folder' || (entry.asset && shortSide(entry.asset) > 0 && shortSide(entry.asset) < limit));
     if (keyword && searchScope === 'source') return rows.sort(browseCompare);
     return rows;
   }
@@ -986,40 +984,52 @@
     return buttons.join('');
   }
 
-  function browseCellHtml(entry, index) {
-    const selected = browseSel.has(entry.id);
-    if (entry.kind === 'folder') return `<div class="bcell fcell ${selected ? 'sel' : ''}" data-bentry="${esc(entry.id)}" data-drop="1" draggable="true" title="双击进入 · 可拖入文件">
-      <div class="thumb">${folderIcon}<span class="tag">${entry.count} 项</span><span class="pick"><svg viewBox="0 0 24 24"><path d="M5 13l4 4L19 7"/></svg></span></div>
+  // 统一卡片渲染：attr 决定点击用的数据属性（浏览用 data-bentry，智能分类用 data-smart-id）；
+  // pick=false 时不渲染左上角勾选框；manual=true 时显示“手动”标记。
+  function entryAttr(entry, opts) { return `${opts.attr || 'data-bentry'}="${esc(entry.id)}"`; }
+  function entryPick(opts) { return opts.pick === false ? '' : '<span class="pick"><svg viewBox="0 0 24 24"><path d="M5 13l4 4L19 7"/></svg></span>'; }
+  function entryManual(entry, opts) { return opts.manual && smartManualOf(entry.asset.id) ? '<span class="badge manual">手动</span>' : ''; }
+
+  function browseCellHtml(entry, index, opts = {}) {
+    const selected = opts.pick === false ? false : browseSel.has(entry.id);
+    const attrs = entryAttr(entry, opts);
+    const pick = entryPick(opts);
+    if (entry.kind === 'folder') return `<div class="bcell fcell ${selected ? 'sel' : ''}" ${attrs} data-drop="1" draggable="true" title="双击进入 · 可拖入文件">
+      <div class="thumb">${folderIcon}<span class="tag">${entry.count} 项</span>${pick}</div>
       <div class="meta"><div class="n">${esc(entry.name)}</div><div class="d"><span>${entry.peopleCount ? `${entry.peopleCount} 位人物` : '未识别人物'}</span><span>${fmtDate(entry.dateMs)}</span></div></div>
     </div>`;
     const asset = entry.asset; const people = entry.people || [];
-    return `<div class="bcell ${selected ? 'sel' : ''}" data-bentry="${esc(entry.id)}" draggable="true" title="${esc(asset.fileName)}">
-      <div class="thumb"><img loading="lazy" src="${esc(mediaUrl('thumbnail', asset))}" alt="${esc(asset.fileName)}" onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'broken',textContent:'缩略图不可用'}))">${asset.type === 'video' ? '<span class="tag">▶ 视频</span>' : ''}<span class="pick"><svg viewBox="0 0 24 24"><path d="M5 13l4 4L19 7"/></svg></span></div>
-      <div class="meta"><div class="n">${esc(asset.fileName)}</div><div class="d"><span>${fmtSize(entry.size)}</span>${people.length ? `<span>${esc(people[0])}</span>` : ''}<span>${fmtDate(entry.dateMs)}</span></div></div>
+    const manual = entryManual(entry, opts);
+    const title = opts.manual ? ` title="${esc(asset.fileName)}${manual ? '（手动分类）' : ''}"` : ` title="${esc(asset.fileName)}"`;
+    return `<div class="bcell ${selected ? 'sel' : ''}" ${attrs} draggable="true"${title}>
+      <div class="thumb"><img loading="lazy" src="${esc(mediaUrl('thumbnail', asset))}" alt="${esc(asset.fileName)}" onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'broken',textContent:'缩略图不可用'}))">${asset.type === 'video' ? '<span class="tag">▶ 视频</span>' : ''}${manual}${pick}</div>
+      <div class="meta"><div class="n">${esc(asset.fileName)}</div><div class="d"><span>${fmtSize(entry.size)}</span>${dimsText(asset) ? `<span${shortSide(asset) && shortSide(asset) < 720 ? ' style="color:var(--warn)"' : ''}>${dimsText(asset)}</span>` : ''}${people.length ? `<span>${esc(people[0])}</span>` : ''}<span>${fmtDate(entry.dateMs)}</span></div></div>
     </div>`;
   }
 
-  function browseRowHtml(entry) {
-    const selected = browseSel.has(entry.id);
+  function browseRowHtml(entry, opts = {}) {
+    const selected = opts.pick === false ? false : browseSel.has(entry.id);
+    const attrs = entryAttr(entry, opts);
     const people = entry.kind === 'folder' ? [] : (entry.people || []);
+    const manual = entry.kind === 'folder' ? '' : entryManual(entry, opts);
     const name = entry.kind === 'folder'
       ? `<span class="fname">${folderIcon}${esc(entry.name)}</span>`
-      : `<span class="fname media"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 15l5-4 4 3 4-3 5 4"/></svg>${esc(entry.name)}</span>`;
+      : `<span class="fname media"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 15l5-4 4 3 4-3 5 4"/></svg>${esc(entry.name)}</span>${manual}`;
     const typeText = entry.kind === 'folder' ? '文件夹' : entry.asset.type === 'video' ? '视频' : '图片';
     const sizeText = entry.kind === 'folder' ? `${entry.count} 项` : fmtSize(entry.size);
     const peopleText = entry.kind === 'folder'
       ? (entry.peopleCount ? `<span class="chip">${entry.peopleCount} 位人物</span>` : '<span class="chip gray">未识别</span>')
       : (people.length ? people.slice(0, 2).map(name => `<span class="chip">${esc(name)}</span>`).join('') : '<span class="chip gray">未识别</span>');
-    return `<tr class="${selected ? 'sel' : ''}" data-bentry="${esc(entry.id)}" ${entry.kind === 'folder' ? 'data-drop="1"' : ''} draggable="true">
-      <td style="width:38px"><span class="cbox"></span></td>
+    return `<tr class="${selected ? 'sel' : ''}" ${attrs} ${entry.kind === 'folder' ? 'data-drop="1"' : ''} draggable="true">
+      ${opts.pick === false ? '' : '<td style="width:38px"><span class="cbox"></span></td>'}
       <td>${name}</td>
       <td style="width:76px">${typeText}</td>
+      <td class="num" style="width:96px">${entry.kind === 'folder' ? '' : (dimsText(entry.asset) || '<span class="sub">未探测</span>')}</td>
       <td class="num" style="width:92px">${sizeText}</td>
       <td class="num" style="width:108px">${fmtDate(entry.dateMs)}</td>
       <td style="width:150px">${peopleText}</td>
     </tr>`;
   }
-
   function wallFit(img) {
     const frame = img.closest('.wthumb');
     if (frame && img.naturalWidth && img.naturalHeight) frame.style.aspectRatio = `${img.naturalWidth} / ${img.naturalHeight}`;
@@ -1031,18 +1041,46 @@
     img.remove();
     if (frame) frame.classList.add('broken');
   };
-  function wallCellHtml(entry) {
-    const selected = browseSel.has(entry.id);
-    if (entry.kind === 'folder') return `<div class="wcell fcell ${selected ? 'sel' : ''}" data-bentry="${esc(entry.id)}" data-drop="1" draggable="true" title="双击进入 · 可拖入文件">
-      <div class="wthumb fold">${folderIcon}<span class="wcount">${entry.count} 项</span><span class="pick"><svg viewBox="0 0 24 24"><path d="M5 13l4 4L19 7"/></svg></span></div>
+  function wallCellHtml(entry, opts = {}) {
+    const selected = opts.pick === false ? false : browseSel.has(entry.id);
+    const attrs = entryAttr(entry, opts);
+    const pick = entryPick(opts);
+    if (entry.kind === 'folder') return `<div class="wcell fcell ${selected ? 'sel' : ''}" ${attrs} data-drop="1" draggable="true" title="双击进入 · 可拖入文件">
+      <div class="wthumb fold">${folderIcon}<span class="wcount">${entry.count} 项</span>${pick}</div>
       <div class="wname"><span>${esc(entry.name)}</span><span class="wsub">${entry.peopleCount ? `${entry.peopleCount} 位人物` : '未识别'}</span></div>
     </div>`;
     const asset = entry.asset; const people = entry.people || [];
+    const manual = entryManual(entry, opts);
     const ratio = asset.type === 'video' ? '16 / 9' : '3 / 4';
-    return `<div class="wcell ${selected ? 'sel' : ''}" data-bentry="${esc(entry.id)}" draggable="true" title="${esc(asset.fileName)}">
-      <div class="wthumb" style="aspect-ratio:${ratio}"><img loading="lazy" src="${esc(mediaUrl('thumbnail', asset))}" alt="${esc(asset.fileName)}" onload="window.wallFit(this)" onerror="window.wallBroken(this)">${asset.type === 'video' ? '<span class="tag">▶ 视频</span>' : ''}<span class="pick"><svg viewBox="0 0 24 24"><path d="M5 13l4 4L19 7"/></svg></span></div>
-      <div class="wname"><span>${esc(asset.fileName)}</span><span class="wsub">${fmtSize(entry.size)}${people.length ? ` · ${esc(people[0])}` : ''}</span></div>
+    return `<div class="wcell ${selected ? 'sel' : ''}" ${attrs} draggable="true" title="${esc(asset.fileName)}${manual ? '（手动分类）' : ''}">
+      <div class="wthumb" style="aspect-ratio:${ratio}"><img loading="lazy" src="${esc(mediaUrl('thumbnail', asset))}" alt="${esc(asset.fileName)}" onload="window.wallFit(this)" onerror="window.wallBroken(this)">${asset.type === 'video' ? '<span class="tag">▶ 视频</span>' : ''}${manual}${pick}</div>
+      <div class="wname"><span>${esc(asset.fileName)}</span><span class="wsub">${fmtSize(entry.size)}${dimsText(asset) ? ` · ${dimsText(asset)}` : ''}${people.length ? ` · ${esc(people[0])}` : ''}</span></div>
     </div>`;
+  }
+
+  // 浏览与智能分类共用的三种视图渲染，opts 透传到卡片渲染器。
+  function renderEntryCollection(content, entries, opts = {}) {
+    content.className = 'browse';
+    if (!entries.length) return;
+    if (browseView === 'list') {
+      const arrow = browseDir === 'asc' ? '↑' : '↓';
+      const withPick = opts.pick !== false;
+      const widths = listColWidths.browse || {};
+      const colDefs = [...(withPick ? [['sel', 38]] : []), ['name', widths.name || 0], ['type', widths.type || 76], ['res', widths.res || 96], ['size', widths.size || 92], ['date', widths.date || 108], ['people', widths.people || 150]];
+      const colgroup = `<colgroup>${colDefs.map(([key, w]) => `<col data-col="${key}" ${w ? `style="width:${w}px"` : ''}>`).join('')}</colgroup>`;
+      const th = (key, label, sortKey = key) => `<th class="sortable" data-bsort="${sortKey}">${label}${browseSort === sortKey ? `<span class="arw">${arrow}</span>` : ''}<span class="rz" data-rz="${key}" title="拖动调整列宽"></span></th>`;
+      const row = entry => browseRowHtml(entry, opts);
+      content.innerHTML = `<table class="btable bz">${colgroup}<thead><tr>${withPick ? '<th></th>' : ''}${th('name', '名称')}${th('type', '类型', 'name')}${th('res', '分辨率')}${th('size', '大小 / 张数')}${th('date', '修改日期')}${th('people', '含人物')}</tr></thead><tbody>${entries.slice(0, PAGE_SIZE).map(row).join('')}</tbody></table>`;
+      setPage(content.querySelector('tbody'), entries.slice(PAGE_SIZE).map(row), 0);
+    } else if (browseView === 'wall') {
+      const cell = entry => wallCellHtml(entry, opts);
+      content.innerHTML = `<div class="bwall">${entries.slice(0, PAGE_SIZE).map(cell).join('')}</div>`;
+      setPage(content.querySelector('.bwall'), entries.slice(PAGE_SIZE).map(cell), 0);
+    } else {
+      const cell = entry => browseCellHtml(entry, 0, opts);
+      content.innerHTML = `<div class="bgrid">${entries.slice(0, PAGE_SIZE).map(cell).join('')}</div>`;
+      setPage(content.querySelector('.bgrid'), entries.slice(PAGE_SIZE).map(cell), 0);
+    }
   }
 
   function renderBrowse() {
@@ -1058,29 +1096,19 @@
     const entries = browseVisibleEntries(index);
     const node = index.map.get(browsePath);
     const keyword = searchQuery.trim();
-    const meta = index.source ? (keyword ? `匹配 ${entries.length} 项 · ${searchScope === 'source' ? '当前文件源' : '当前目录'}` : `${node ? node.count : 0} 项 · ${browsePath === '.' ? '根目录' : browsePath}`) : '';
+    const resNote = resFilterActive() ? ` · ${RES_LIMITS[resFilter]}p 以下，本目录筛出 ${entries.filter(entry => entry.kind !== 'folder').length} 个文件${resProbeRunning() ? '（读取中）' : ''}` : '';
+    const meta = index.source ? (keyword ? `匹配 ${entries.length} 项 · ${searchScope === 'source' ? '当前文件源' : '当前目录'}` : `${node ? node.count : 0} 项 · ${browsePath === '.' ? '根目录' : browsePath}`) + resNote : '';
     const metaEl = document.getElementById('browseMeta');
     if (metaEl) metaEl.textContent = meta;
     content.className = 'browse';
     if (!index.source) { content.innerHTML = '<div class="empty">请先添加文件源并扫描。</div>'; renderBrowseSelbar(); return; }
-    if (!entries.length) { content.innerHTML = keyword ? `<div class="empty">没有名称包含“${esc(keyword)}”的${searchScope === 'source' ? '文件或文件夹' : '条目'}，可切换到“全部文件源”再试。</div>` : '<div class="empty">这个目录下还没有被索引的媒体。</div>'; renderBrowseSelbar(); return; }
-    if (browseView === 'list') {
-      const arrow = browseDir === 'asc' ? '↑' : '↓';
-      const widths = listColWidths.browse || {};
-      const colDefs = [['sel', 38], ['name', widths.name || 0], ['type', widths.type || 76], ['size', widths.size || 92], ['date', widths.date || 108], ['people', widths.people || 150]];
-      const colgroup = `<colgroup>${colDefs.map(([key, w]) => `<col data-col="${key}" ${w ? `style="width:${w}px"` : ''}>`).join('')}</colgroup>`;
-      const th = (key, label, sortKey = key) => `<th class="sortable" data-bsort="${sortKey}">${label}${browseSort === sortKey ? `<span class="arw">${arrow}</span>` : ''}<span class="rz" data-rz="${key}" title="拖动调整列宽"></span></th>`;
-      content.innerHTML = `<table class="btable bz">${colgroup}<thead><tr><th></th>${th('name', '名称')}${th('type', '类型', 'name')}${th('size', '大小 / 张数')}${th('date', '修改日期')}${th('people', '含人物')}</tr></thead><tbody>${entries.slice(0, PAGE_SIZE).map(browseRowHtml).join('')}</tbody></table>`;
-      setPage(content.querySelector('tbody'), entries.slice(PAGE_SIZE).map(browseRowHtml), 0);
-    } else if (browseView === 'wall') {
-      content.innerHTML = `<div class="bwall">${entries.slice(0, PAGE_SIZE).map(wallCellHtml).join('')}</div>`;
-      setPage(content.querySelector('.bwall'), entries.slice(PAGE_SIZE).map(wallCellHtml), 0);
-    } else {
-      content.innerHTML = `<div class="bgrid">${entries.slice(0, PAGE_SIZE).map(entry => browseCellHtml(entry, index)).join('')}</div>`;
-      const grid = content.querySelector('.bgrid');
-      const rest = entries.slice(PAGE_SIZE);
-      setPage(grid, rest.map(entry => browseCellHtml(entry, index)), 0);
+    if (!entries.length) {
+      const hidden = node && (node.files.length + node.children.length) > 0;
+      const hint = hidden ? `当前筛选条件把这里的 ${node.count} 项都挡住了，把类型或清晰度切回“全部”试试。` : '这个目录下还没有被索引的媒体。';
+      content.innerHTML = keyword ? `<div class="empty">没有名称包含“${esc(keyword)}”的${searchScope === 'source' ? '文件或文件夹' : '条目'}，可切换到“全部文件源”再试。</div>` : `<div class="empty">${hint}</div>`;
+      renderBrowseSelbar(); return;
     }
+    renderEntryCollection(content, entries);
     renderBrowseSelbar();
   }
 
@@ -1089,17 +1117,33 @@
     return browseVisibleEntries(index).filter(entry => browseSel.has(entry.id));
   }
 
-  // 选中状态只占状态行右侧，不再用浮在内容上的底部操作条；批量操作走右键菜单。
+  // 多选时在内容区底部浮出批量操作栏：常用动作外放，其余收进“更多”。
   function renderBrowseSelbar() {
-    const box = $('selInfo');
+    const info = $('selInfo');
+    if (info) { info.classList.remove('show'); info.innerHTML = ''; }
+    const box = $('browseBulkBar');
     if (!box) return;
     const count = browseSel.size;
     if (view !== 'browse' || !count) { box.classList.remove('show'); box.innerHTML = ''; return; }
+    const visible = browseVisibleEntries(buildDirIndex());
+    const allPicked = visible.length > 0 && visible.every(entry => browseSel.has(entry.id));
     const lastMove = [...(db.organizationMoves || [])].reverse().find(item => item.kind === 'browse-move' && item.status === 'completed');
+    const picked = browseSelectedEntries();
+    const folderCount = picked.filter(entry => entry.kind === 'folder').length;
     box.classList.add('show');
-    box.innerHTML = `<span>已选 <b>${count}</b> 项</span>
-      <button type="button" class="link" data-browse-clear>取消选择</button>
-      ${lastMove ? `<button type="button" data-browse-undo="${esc(lastMove.id)}">撤销上次移动</button>` : ''}`;
+    box.innerHTML = `<span>已选 <b>${count}</b> 项${folderCount ? `（含 ${folderCount} 个文件夹）` : ''}</span>
+      <button type="button" data-bulk="all" ${allPicked ? 'disabled' : ''}>全选</button>
+      <button type="button" data-bulk="invert">反选</button>
+      <button type="button" class="primary" data-bulk="move">移动…</button>
+      <button type="button" data-bulk="copy">复制…</button>
+      <button type="button" class="danger" data-bulk="delete">删除</button>
+      <div class="bulk-more"><button type="button" data-bulk="more">更多 ▾</button><div class="bulk-menu">
+        ${lastMove ? `<button type="button" data-browse-undo="${esc(lastMove.id)}">撤销上次移动</button>` : ''}
+        ${count === 1 && picked.length === 1 ? '<button type="button" data-bulk="open">打开</button>' : ''}
+        <button type="button" data-bulk="paste">粘贴到当前目录</button>
+        <button type="button" data-bulk="clear">取消选择</button>
+      </div></div>
+      <button type="button" class="ghost" data-bulk="close" title="取消选择">×</button>`;
   }
 
   function updateBrowseSelection() {
@@ -1369,17 +1413,46 @@
     const text = box.querySelector('[data-smart-status-text]');
     if (text) text.textContent = job.status === 'queued' ? '排队中…' : '正在分类…';
   }
-  async function startSmartRun() {
+  async function startSmartRun(mode) {
     if (!activeSource) { toast('请先选择文件源', 1600); return; }
     if (smartRunning()) { setStatus('智能分类正在进行中，请等待当前任务完成。'); return; }
+    const want = mode === 'full' ? 'full' : 'incremental';
+    closeSmartRunMenu();
     try {
-      const result = await readJson(await fetch('/api/categories/run', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sourceId: activeSource }) }));
-      smartProgress = { id: result.jobId, status: result.status || 'queued', total: result.total || 0, processed: 0 };
+      const result = await readJson(await fetch('/api/categories/run', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sourceId: activeSource, mode: want }) }));
+      if (result.status === 'up-to-date') {
+        setStatus('没有需要增量识别的图片，分类结果已是最新');
+        toast('没有新增或未分类的图片，已是最新', 2400);
+        await loadSmart();
+        return;
+      }
+      smartProgress = { id: result.jobId, status: result.status || 'queued', total: result.total || 0, processed: 0, mode: result.mode || want };
       smartJobId = null;
       updateSmartButton(true);
       if (view === 'smart') render();
       pollSmartJob(result.jobId);
     } catch (error) { updateSmartButton(false); setStatus(`启动智能分类失败：${error.message}`, 'error'); toast(`启动智能分类失败：${error.message}`, 2600); }
+  }
+  function closeSmartRunMenu() {
+    document.querySelectorAll('.splitmenu').forEach((menu) => { menu.hidden = true; });
+    document.querySelectorAll('[data-act="smart-menu"]').forEach((btn) => btn.setAttribute('aria-expanded', 'false'));
+  }
+  function smartRunHtml(variant) {
+    const running = !!(smartProgress && ['queued', 'running'].includes(smartProgress.status));
+    const hasResult = !!(smartData && smartData.items && Object.keys(smartData.items).length);
+    const cls = variant === 'primary' ? 'btn primary' : 'btn';
+    if (running) return `<button class="${cls}" type="button" disabled>正在分类…</button>`;
+    const total = Number(smartData?.imageTotal || 0) || Number(smartData?.total || 0);
+    const minutes = Math.max(1, Math.round(total * 0.155 / 60));
+    const label = hasResult ? '增量识别' : '开始智能分类';
+    return `<div class="splitbtn">
+        <button class="${cls}" type="button" data-act="smart-run" data-mode="incremental" title="只识别新增或还没分类的图片，几秒到一两分钟">${label}</button>
+        <button class="${cls} splitcaret" type="button" data-act="smart-menu" aria-haspopup="true" aria-expanded="false" title="更多识别方式">▾</button>
+        <div class="splitmenu" hidden>
+          <button type="button" data-act="smart-run" data-mode="incremental"><b>增量识别</b><small>只处理新增或未分类的图片，速度最快</small></button>
+          <button type="button" data-act="smart-run" data-mode="full"><b>全量重新识别</b><small>重新分析全部 ${total ? total.toLocaleString() : ''} 张图片${total ? `，约 ${minutes} 分钟` : ''}</small></button>
+        </div>
+      </div>`;
   }
   async function cancelSmartRun() {
     try { await readJson(await fetch('/api/categories/cancel', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sourceId: activeSource }) })); } catch (error) { setStatus(`取消失败：${error.message}`, 'error'); }
@@ -1389,9 +1462,9 @@
     if (!count) return '';
     const ids = (previews[key] || []).slice(0, 3);
     const images = ids.map(id => { const asset = assetById(id); return asset ? `<img loading="lazy" src="${esc(mediaUrl('thumbnail', asset))}" alt="">` : ''; }).join('');
-    return `<article class="cat-card" data-smartcat="${key}" title="查看「${CATEGORY_LABELS[key]}」">
+    return `<article class="cat-card" data-smartcat="${key}" title="查看「${CATEGORY_LABELS[key]}」${key === 'person' ? '全集（含自拍、合影）' : ''}">
       <div class="cat-cover" data-n="${Math.max(1, ids.length)}">${images || '<span class="ph">暂无预览</span>'}</div>
-      <div class="cat-body"><b>${CATEGORY_LABELS[key]}</b><span>${count.toLocaleString()} 张</span></div>
+      <div class="cat-body"><b>${CATEGORY_LABELS[key]}</b><span>${count.toLocaleString()} 张${key === 'person' ? ' · 含自拍/合影' : ''}</span></div>
     </article>`;
   }
   /* ===== 重复文件清理 ===== */
@@ -1737,45 +1810,78 @@
       if (asset.sourceId !== activeSource || asset.type !== 'image') continue;
       const value = items[asset.id];
       const key = Array.isArray(value) ? value[0] : null;
+      // 「人物」是全集：除通用人物照外，自拍和合影也归到这一页看。
+      if (smartCategory === 'person') { if (key === 'person' || key === 'selfie' || key === 'group') list.push(asset); continue; }
       if (smartCategory === 'other' ? (!key || key === 'other') : key === smartCategory) list.push(asset);
     }
-    const cmp = {
-      name: (a, b) => String(a.fileName || '').localeCompare(String(b.fileName || ''), 'zh', { numeric: true }),
-      date: (a, b) => (Date.parse(a.modifiedAt || '') || 0) - (Date.parse(b.modifiedAt || '') || 0),
-      size: (a, b) => (Number(a.size) || 0) - (Number(b.size) || 0),
-    }[smartSort];
-    if (cmp) list.sort(cmp);
-    return smartDir === 'desc' ? list.reverse() : list;
+    return list;
   }
-  function smartWallCell(asset) {
-    return `<div class="wcell" data-smart-id="${esc(asset.id)}" title="${esc(asset.fileName)}">
-      <div class="wthumb" style="aspect-ratio:3 / 4"><img loading="lazy" src="${esc(mediaUrl('thumbnail', asset))}" alt="" onload="window.wallFit(this)" onerror="window.wallBroken(this)"></div>
-      <div class="wname"><span>${esc(asset.fileName)}</span><span class="wsub">${esc(folderTailOf(asset.folder))}</span></div>
-    </div>`;
+  function smartManualOf(assetId) {
+    return (smartData?.manual || {})[assetId] || '';
   }
-  function smartRowHtml(asset) {
-    return `<tr data-smart-id="${esc(asset.id)}"><td>${esc(asset.fileName)}</td><td>${fmtSize(asset.size)}</td><td>${esc(new Date(asset.modifiedAt).toLocaleDateString())}</td><td>${esc(asset.folder || '根目录')}</td></tr>`;
+  function smartManualBadge(asset) {
+    return smartManualOf(asset.id) ? '<span class="badge manual">手动</span>' : '';
+  }
+  function smartEntryOf(asset, owners) {
+    // 智能分类卡片沿用原始 assetId 作为 data-smart-id，预览/右键改分类都按它索引
+    return { kind: 'file', id: asset.id, asset, path: asset.path, abs: asset.path, name: asset.fileName, count: 1, size: Number(asset.size) || 0, dateMs: Date.parse(asset.modifiedAt || '') || 0, people: (owners && owners.get(asset.id)) || [] };
+  }
+  function smartCategoryEntries() {
+    const source = browseSourceObj();
+    const owners = source && source.id === activeSource ? buildDirIndex().owners : null;
+    return smartCategoryAssets().map(asset => smartEntryOf(asset, owners)).sort(browseCompare);
   }
   function renderSmartCategory(content, data) {
-    const assets = smartCategoryAssets();
+    const entries = smartCategoryEntries();
     const label = CATEGORY_LABELS[smartCategory] || '其他';
-    if (!assets.length) { content.className = ''; content.innerHTML = `<div class="empty">「${label}」下暂时没有图片。</div>`; return; }
-    if (smartView === 'list') {
-      content.className = '';
-      content.innerHTML = `<table class="btable"><thead><tr><th>名称</th><th style="width:92px">大小</th><th style="width:118px">日期</th><th style="width:200px">所在文件夹</th></tr></thead><tbody>${assets.slice(0, PAGE_SIZE).map(smartRowHtml).join('')}</tbody></table>`;
-      setPage(content.querySelector('tbody'), assets.slice(PAGE_SIZE).map(smartRowHtml), 0);
-    } else if (smartView === 'wall') {
-      content.className = '';
-      content.innerHTML = `<div class="bwall">${assets.slice(0, PAGE_SIZE).map(smartWallCell).join('')}</div>`;
-      setPage(content.querySelector('.bwall'), assets.slice(PAGE_SIZE).map(smartWallCell), 0);
-    } else {
-      content.className = 'grid';
-      const cards = assets.map(asset => assetCardHtml(asset, 'data-smart-id'));
-      content.innerHTML = cards.slice(0, PAGE_SIZE).join('');
-      setPage(content, cards, PAGE_SIZE);
-    }
+    if (!entries.length) { content.className = ''; content.innerHTML = `<div class="empty">「${label}」下暂时没有图片。</div>`; return; }
+    renderEntryCollection(content, entries, { attr: 'data-smart-id', pick: false, manual: true });
   }
 
+  async function setSmartCategory(assetId, category) {
+    if (!assetId || !activeSource) return;
+    try {
+      const result = await postJson('/api/categories/override', { sourceId: activeSource, assetId, category });
+      smartData = { ...smartData, items: result.items || smartData.items, manual: result.manual || {}, counts: result.counts || smartData.counts, previews: result.previews || smartData.previews };
+      render();
+      toast(category === 'auto' ? '已恢复为自动分类' : `已改为「${CATEGORY_LABELS[category] || category}」`, 1800);
+    } catch (error) {
+      toast(`修改分类失败：${error.message}`, 2600);
+    }
+  }
+  function showSmartMenu(x, y, assetId) {
+    const menu = menuBox();
+    const manual = smartManualOf(assetId);
+    const current = manual || (smartData?.items?.[assetId]?.[0] || '');
+    const rows = CATEGORY_KEYS.map(key => `<button type="button" data-smenu-cat="${key}" ${key === current ? 'disabled' : ''}>${CATEGORY_LABELS[key] || key}${key === current ? ' ✓' : ''}</button>`).join('');
+    menu.innerHTML = [
+      '<button type="button" data-smenu="open">打开</button>',
+      '<button type="button" data-smenu="reveal">在资源管理器中显示</button>',
+      '<div class="sep"></div>',
+      `<div class="mlabel">修改分类为（当前：${esc(CATEGORY_LABELS[current] || '未知')}${manual ? ' · 手动' : ''}）</div>`,
+      `<div class="mcat">${rows}</div>`,
+      manual ? '<div class="sep"></div><button type="button" data-smenu="auto">恢复自动分类</button>' : '',
+    ].join('');
+    menu.dataset.entry = '';
+    menu.dataset.tree = '';
+    menu.dataset.person = '';
+    menu.dataset.asset = assetId || '';
+    menu.dataset.smart = '1';
+    placeMenu(menu, x, y);
+  }
+  document.addEventListener('click', async event => {
+    const button = event.target.closest('[data-smenu], [data-smenu-cat]');
+    if (!button) return;
+    const menu = $('browseMenu');
+    if (!menu || !menu.classList.contains('show') || !menu.contains(button)) return;
+    const assetId = menu.dataset.asset;
+    event.preventDefault(); event.stopPropagation();
+    hideBrowseMenu();
+    if (button.dataset.smenu === 'open') { const asset = assetById(assetId); if (asset) openAsset(asset.path); return; }
+    if (button.dataset.smenu === 'reveal') { const asset = assetById(assetId); if (asset?.path) postJson('/api/reveal', { path: asset.path }).then(() => toast('已在资源管理器中定位')).catch((error) => toast(`定位失败：${error.message}`)); return; }
+    if (button.dataset.smenu === 'auto') { await setSmartCategory(assetId, 'auto'); return; }
+    if (button.dataset.smenuCat) await setSmartCategory(assetId, button.dataset.smenuCat);
+  });
   function renderMedia() {
     const assets = visibleAssets(); $('content').className = 'grid';
     const person = activePersonObj();
@@ -1788,6 +1894,11 @@
     setPage($('content'), cards, PAGE_SIZE);
   }
   const densitySegHtml = (attr, value, disabled) => `<div class="cb-group"><span class="cb-label">密度</span><div class="seg"><button type="button" data-${attr}="compact" class="${value === 'compact' ? 'active' : ''}" ${disabled ? 'disabled' : ''}>紧凑</button><button type="button" data-${attr}="normal" class="${value === 'normal' ? 'active' : ''}" ${disabled ? 'disabled' : ''}>标准</button><button type="button" data-${attr}="comfy" class="${value === 'comfy' ? 'active' : ''}" ${disabled ? 'disabled' : ''}>宽松</button></div></div>`;
+  function browseToolsHtml({ sorts = [['name', '名称'], ['date', '日期'], ['count', '文件数'], ['size', '大小'], ['people', '人物数']], value = browseSort } = {}) {
+    const arrow = browseDir === 'asc' ? '↑' : '↓';
+    return `<div class="cb-group"><span class="cb-label">视图</span><div class="seg"><button data-bview="grid" class="${browseView === 'grid' ? 'active' : ''}">网格</button><button data-bview="list" class="${browseView === 'list' ? 'active' : ''}">列表</button><button data-bview="wall" class="${browseView === 'wall' ? 'active' : ''}">瀑布流</button></div></div>${densitySegHtml('bdensity', browseDensity, browseView === 'list')}
+        <div class="cb-group"><span class="cb-label">排序</span><select id="browseSort">${sorts.map(([key, label]) => `<option value="${key}" ${value === key ? 'selected' : ''}>${label}</option>`).join('')}</select><button class="btn" id="browseDirBtn" title="切换正序 / 倒序">${arrow} ${browseDir === 'asc' ? '正序' : '倒序'}</button></div>`;
+  }
   function renderContext() {
     const bar = $('contextBar');
     if (view === 'browse') {
@@ -1795,10 +1906,9 @@
       bar.innerHTML = `
         <div class="cb-group" style="${toolsOpen ? 'flex:1 1 100%' : 'flex:1 1 0;min-width:120px'};border-right:none;padding-right:0;gap:8px;min-width:0;overflow:hidden"><button class="btn" type="button" data-nav="-1" title="后退（Alt+←）">←</button><button class="btn" type="button" data-nav="1" title="前进（Alt+→）">→</button><div class="bcrumb" id="browseCrumbs" style="overflow:hidden;flex-wrap:nowrap"></div><span class="bmeta" id="browseMeta" style="${toolsOpen ? '' : 'display:none'}"></span></div>
         <button class="cb-toggle" type="button" data-tools-toggle aria-expanded="${toolsOpen}" title="${toolsOpen ? '收起视图与排序' : '展开视图与排序'}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 15l6-6 6 6"/></svg></button>
-        <div class="cb-group" style="gap:6px${toolsOpen ? '' : ';display:none'}"><input id="browseSearch" type="text" value="${esc(searchQuery)}" placeholder="搜索名称（Ctrl+F）" title="按名称筛选；可按当前目录或整个文件源搜索" style="width:158px;padding:6px 9px;border:1px solid var(--line);border-radius:8px;background:var(--panel);font-size:12.5px;outline:none">${searchQuery ? '<button class="btn" type="button" data-search-clear title="清除搜索">×</button>' : ''}<button class="btn" type="button" data-search-scope title="切换搜索范围">${searchScope === 'source' ? '当前文件源' : '当前目录'}</button></div>${toolsOpen ? `
-        <div class="cb-group"><span class="cb-label">视图</span><div class="seg"><button data-bview="grid" class="${browseView === 'grid' ? 'active' : ''}">网格</button><button data-bview="list" class="${browseView === 'list' ? 'active' : ''}">列表</button><button data-bview="wall" class="${browseView === 'wall' ? 'active' : ''}">瀑布流</button></div></div>${densitySegHtml('bdensity', browseDensity, browseView === 'list')}
-        <div class="cb-group"><span class="cb-label">排序</span><select id="browseSort"><option value="name" ${browseSort === 'name' ? 'selected' : ''}>名称</option><option value="date" ${browseSort === 'date' ? 'selected' : ''}>日期</option><option value="count" ${browseSort === 'count' ? 'selected' : ''}>文件数</option><option value="size" ${browseSort === 'size' ? 'selected' : ''}>大小</option><option value="people" ${browseSort === 'people' ? 'selected' : ''}>人物数</option></select><button class="btn" id="browseDirBtn" title="切换正序 / 倒序">${dirArrow} ${browseDir === 'asc' ? '正序' : '倒序'}</button></div>` : ''}
-        <div class="cb-group"><span class="cb-label">类型</span><div class="seg">${['all', 'image', 'video'].map(t => `<button class="${type === t ? 'active' : ''}" data-type="${t}">${t === 'all' ? '全部' : t === 'image' ? '图片' : '视频'}</button>`).join('')}</div></div>${toolsOpen ? `<div class="cb-group"><button class="btn" data-act="new-folder">新建文件夹</button><span class="badge file">文件级</span></div>` : ''}`;
+        <div class="cb-group" style="gap:6px${toolsOpen ? '' : ';display:none'}"><input id="browseSearch" type="text" value="${esc(searchQuery)}" placeholder="搜索名称（Ctrl+F）" title="按名称筛选；可按当前目录或整个文件源搜索" style="width:158px;padding:6px 9px;border:1px solid var(--line);border-radius:8px;background:var(--panel);font-size:12.5px;outline:none">${searchQuery ? '<button class="btn" type="button" data-search-clear title="清除搜索">×</button>' : ''}<button class="btn" type="button" data-search-scope title="切换搜索范围">${searchScope === 'source' ? '当前文件源' : '当前目录'}</button></div>${toolsOpen ? browseToolsHtml() : ''}
+        <div class="cb-group"><span class="cb-label">类型</span><div class="seg">${['all', 'image', 'video'].map(t => `<button class="${type === t ? 'active' : ''}" data-type="${t}">${t === 'all' ? '全部' : t === 'image' ? '图片' : '视频'}</button>`).join('')}</div></div>
+        <div class="cb-group"><span class="cb-label">清晰度</span><div class="seg res">${[['all', '全部', '不按清晰度筛选'], ['sd', '<720p', '短边低于 720p'], ['fhd', '<1080p', '短边低于 1080p'], ['qhd', '<1440p', '短边低于 1440p'], ['uhd', '<4K', '短边低于 4K']].map(([value, label, tip]) => `<button class="${resFilter === value ? 'active' : ''}" data-res="${value}" title="${tip}">${label}</button>`).join('')}</div>${resFilterActive() ? '<button class="btn" type="button" data-res-selectall title="选中当前筛选出的全部文件">全选筛出</button>' : ''}${resPendingCount() ? `<button class="btn" type="button" data-res-probe title="读取文件头补全分辨率信息">探测分辨率（${resPendingCount()}）</button>` : ''}</div>${toolsOpen ? `<div class="cb-group"><button class="btn" data-act="new-folder">新建文件夹</button><span class="badge file">文件级</span></div>` : ''}`;
       updateNavButtons();
     } else if (view === 'media') {
       bar.innerHTML = `<div class="cb-group"><span class="cb-label">媒体类型筛选</span><div class="seg">${['all','image','video'].map(t => `<button class="${type === t ? 'active' : ''}" data-type="${t}">${t === 'all' ? '全部' : t === 'image' ? '图片' : '视频'}</button>`).join('')}</div></div>
@@ -1827,18 +1937,16 @@
     } else if (view === 'smart') {
       const running = !!(smartProgress && ['queued', 'running'].includes(smartProgress.status));
       if (smartCategory) {
-        const arrow = smartDir === 'asc' ? '↑' : '↓';
+        const smartSortValue = ['name', 'date', 'size'].includes(browseSort) ? browseSort : 'date';
         bar.innerHTML = `<div class="cb-group"><button class="btn" type="button" data-smart-back>← 返回类别</button></div>
           <div class="cb-group"><span class="cb-label">当前类别</span><span>${esc(CATEGORY_LABELS[smartCategory] || '其他')}</span></div>
-          <button class="cb-toggle" type="button" data-tools-toggle aria-expanded="${toolsOpen}" title="${toolsOpen ? '收起视图与排序' : '展开视图与排序'}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 15l6-6 6 6"/></svg></button>${toolsOpen ? `
-          <div class="cb-group"><span class="cb-label">视图</span><div class="seg"><button type="button" data-sview="grid" class="${smartView === 'grid' ? 'active' : ''}">网格</button><button type="button" data-sview="list" class="${smartView === 'list' ? 'active' : ''}">列表</button><button type="button" data-sview="wall" class="${smartView === 'wall' ? 'active' : ''}">瀑布流</button></div></div>${densitySegHtml('sdensity', smartDensity, smartView === 'list')}
-          <div class="cb-group"><span class="cb-label">排序</span><select id="smartSort"><option value="date" ${smartSort === 'date' ? 'selected' : ''}>日期</option><option value="name" ${smartSort === 'name' ? 'selected' : ''}>名称</option><option value="size" ${smartSort === 'size' ? 'selected' : ''}>大小</option></select><button class="btn" id="smartDirBtn" title="切换正序 / 倒序">${arrow} ${smartDir === 'asc' ? '正序' : '倒序'}</button></div>` : ''}
-          <div class="cb-group" style="margin-left:auto"><button class="btn" type="button" data-act="smart-run" ${running ? 'disabled' : ''}>${running ? '正在分类…' : '重新分类'}</button><span class="badge file">仅图片</span></div>`;
+          <button class="cb-toggle" type="button" data-tools-toggle aria-expanded="${toolsOpen}" title="${toolsOpen ? '收起视图与排序' : '展开视图与排序'}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 15l6-6 6 6"/></svg></button>${toolsOpen ? `${browseToolsHtml({ sorts: [['name', '名称'], ['date', '日期'], ['size', '大小']], value: smartSortValue })}` : ''}
+          <div class="cb-group" style="margin-left:auto">${smartRunHtml('plain')}<span class="badge file">仅图片</span></div>`;
         return;
       }
       const hasResult = !!(smartData && smartData.items && Object.keys(smartData.items).length);
       bar.innerHTML = `<div class="cb-group"><span class="cb-label">智能分类</span><span style="font-size:12px;color:var(--ink-2)">按图片内容归类，与人物分类互不影响</span></div>
-        <div class="cb-group" style="margin-left:auto"><button class="btn primary" type="button" data-act="smart-run" ${running ? 'disabled' : ''}>${running ? '正在分类…' : hasResult ? '重新分类' : '开始智能分类'}</button><span class="badge file">仅图片</span></div>`;
+        <div class="cb-group" style="margin-left:auto">${smartRunHtml('primary')}<span class="badge file">仅图片</span></div>`;
       return;
     } else {
       const person = activePersonObj();
@@ -1858,7 +1966,7 @@
   function applyDensityClass() {
     const el = $('content');
     if (!el) return;
-    const value = view === 'browse' ? browseDensity : view === 'people' ? (personDetail ? detailDensity : peopleDensity) : view === 'smart' ? smartDensity : 'normal';
+    const value = view === 'browse' ? browseDensity : view === 'people' ? (personDetail ? detailDensity : peopleDensity) : view === 'smart' ? browseDensity : 'normal';
     el.classList.remove('density-compact', 'density-normal', 'density-comfy');
     el.classList.add(`density-${pickOne(value, ['compact', 'normal', 'comfy'], 'normal')}`);
   }
@@ -1866,16 +1974,17 @@
     const visibleSourceCount = scopedAssets().length; const visiblePeopleCount = personRecords().filter(person => personInSource(person) && !personIgnored(person)).length;
     $('count').textContent = visibleSourceCount ? `(${visibleSourceCount})` : '';
     const smartTotal = smartData && smartData.counts ? Object.values(smartData.counts).reduce((sum, value) => sum + Number(value || 0), 0) : 0;
-    const menuLabel = view === 'smart' ? '智能分类' : view === 'people' ? '人物分类' : '分类';
-    if ($('vmenuLabel')) $('vmenuLabel').textContent = menuLabel;
-    if ($('vmenuCount')) $('vmenuCount').textContent = view === 'smart' ? (smartTotal ? `(${smartTotal})` : '') : view === 'people' && visiblePeopleCount ? `(${visiblePeopleCount})` : '';
+    if ($('countPeople')) $('countPeople').textContent = visiblePeopleCount ? `(${visiblePeopleCount})` : '';
+    if ($('countSmart')) $('countSmart').textContent = smartTotal ? `(${smartTotal})` : '';
     renderSources(); refreshScope(); renderContext();
-    const viewKey = `${view}|${activeSource || ''}|${activeFolder || ''}|${personDetail ? activePerson : ''}|${personDetailTab}|${type}|${browsePath}|${browseView}|${browseSort}|${browseDir}|${detailView}|${detailSort}|${detailDir}|${detailFSort}|${detailFDir}|${smartCategory || ''}|${smartView}|${smartSort}|${smartDir}`;
+    const viewKey = `${view}|${activeSource || ''}|${activeFolder || ''}|${personDetail ? activePerson : ''}|${personDetailTab}|${type}|${browsePath}|${browseView}|${browseSort}|${browseDir}|${detailView}|${detailSort}|${detailDir}|${detailFSort}|${detailFDir}|${smartCategory || ''}`;
     const keyChanged = viewKey !== lastViewKey;
     if (keyChanged && lastViewKey) scrollMemo.set(lastViewKey, $('content').scrollTop);
     pageState = null;
     if (view === 'folders') renderFolders(); else if (view === 'people') { if (personDetail && activePerson) renderPersonDetail(); else renderPeople(); } else if (view === 'smart') renderSmart(); else if (view === 'dupes') renderDupes(); else if (view === 'browse') renderBrowse(); else renderMedia();
     applyDensityClass();
+    // 非浏览视图像素里不保留浏览多选条，避免浮层串到别的视图
+    if (view !== 'browse') renderBrowseSelbar();
     if (keyChanged) {
       lastViewKey = viewKey;
       // 筛选/排序/视图切换回顶部；同一位置（人物列表、目录、文件源）返回时恢复原滚动位置
@@ -1960,7 +2069,7 @@
     if (activeSourceObj()?.kind === 'organized-category') { setStatus('人物整理目录仅用于浏览；请切回原始文件源再运行人物识别。', 'error'); return; }
     const assets = sourceAssets(); if (!assets.length) { setStatus('请先添加并扫描文件夹', 'error'); return; }
     updateRecognizeButton(true); setProgress(0); setStatus(`准备识别当前文件源：${activeSourceObj()?.label || '全部文件源'}…`);
-    try { const result = await readJson(await fetch('/api/recognize', {method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify({sourceId: browseSourceId(), type: type === 'all' ? null : type, includeFolderOnMatch: !!db.settings?.includeFolderOnMatch})})); if (result.jobId) await pollJob(result.jobId); else { db.people = result.people || []; if (result.recognitionRun) { db.recognitionRuns = {...(db.recognitionRuns || {}), [activeSource]: result.recognitionRun}; } setProgress(100); setStatus(`识别完成：检测到 ${result.faces ?? result.faceCount ?? 0} 张人脸，形成 ${db.people.length} 个候选分组（不是最终人数）`); setView('people'); } }
+    try { const result = await readJson(await fetch('/api/recognize', {method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify({sourceId: browseSourceId(), type: type === 'all' ? null : type})})); if (result.jobId) await pollJob(result.jobId); else { db.people = result.people || []; if (result.recognitionRun) { db.recognitionRuns = {...(db.recognitionRuns || {}), [activeSource]: result.recognitionRun}; } setProgress(100); setStatus(`识别完成：检测到 ${result.faces ?? result.faceCount ?? 0} 张人脸，形成 ${db.people.length} 个候选分组（不是最终人数）`); setView('people'); } }
     catch (error) { currentJob = null; setProgress(0); setStatus(`识别失败：${error.message}`, 'error'); } finally { updateRecognizeButton(false); }
   }
   function updateRecognizeButton(running) {
@@ -1990,6 +2099,48 @@
     if (!currentJob) { setStatus('当前没有进行中的识别任务'); return; }
     try { const result = await readJson(await fetch('/api/recognize/cancel', {method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify({sourceId: browseSourceId()})})); setStatus(result.cancelled ? '正在取消识别…' : '当前没有进行中的识别任务'); }
     catch (error) { setStatus(`取消失败：${error.message}`, 'error'); }
+  }
+  function resPendingCount() {
+    const sid = browseSourceId() || activeSource;
+    if (!sid) return 0;
+    return (db.assets || []).filter(asset => asset.sourceId === sid && !(asset.width > 0)).length;
+  }
+  function resProbeRunning() { return !!(resProgress && ['queued', 'running'].includes(resProgress.status)); }
+  async function startResProbe() {
+    if (resProbeRunning()) { setStatus('正在读取分辨率，请稍候…'); return; }
+    const sid = browseSourceId() || activeSource;
+    if (!sid) { toast('请先选择文件源', 1600); return; }
+    try {
+      const started = await readJson(await fetch('/api/resolution/scan', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sourceId: sid }) }));
+      if (started.status === 'done') { toast('当前文件源的分辨率已经全部读取过', 2000); await refreshIndex(sid); render(); return; }
+      resProgress = { id: started.id, status: started.status || 'queued', total: started.total || 0, processed: 0 };
+      setStatus(`正在读取分辨率：0/${resProgress.total}`);
+      pollResJob(started.id);
+    } catch (error) { toast(`读取分辨率失败：${error.message}`, 2600); }
+  }
+  async function pollResJob(jobId) {
+    for (;;) {
+      let job;
+      try { job = await readJson(await fetch(`/api/jobs/${encodeURIComponent(jobId)}`)); } catch { resProgress = null; resJobId = null; render(); return; }
+      resJobId = jobId; resProgress = job;
+      setStatus(job.message || `正在读取分辨率：${job.processed || 0}/${job.total || 0}`);
+      if (job.status === 'completed' || job.status === 'failed' || job.status === 'cancelled') {
+        resProgress = null; resJobId = null;
+        if (job.status === 'completed') toast(job.message || '分辨率读取完成', 2400);
+        await refreshIndex(browseSourceId() || activeSource);
+        render();
+        return;
+      }
+      renderContext();
+      await new Promise(resolve => setTimeout(resolve, 900));
+    }
+  }
+  function selectFilteredEntries() {
+    const entries = browseVisibleEntries(buildDirIndex()).filter(entry => entry.kind !== 'folder');
+    browseSel = new Set(entries.map(entry => entry.id));
+    browseAnchor = null;
+    updateBrowseSelection();
+    setStatus(`已选中 ${entries.length} 个文件，可右键批量处理`);
   }
   async function refreshIndex(keepSource = activeSource) {
     const index = await readJson(await fetch(`/api/index?ts=${Date.now()}`));
@@ -2430,7 +2581,7 @@
   function showAsset(asset) {
     const raw = ['.cr2','.cr3','.nef','.arw','.dng','.raf','.rw2','.orf','.pef','.srw'].includes(String(asset.extension || '').toLowerCase());
     const preview = asset.type === 'video' ? `<video class="preview" controls autoplay src="${esc(mediaUrl('media', asset))}"></video>` : `<img class="preview" src="${esc(mediaUrl(raw ? 'thumbnail' : 'media', asset))}" alt="${esc(asset.fileName)}" onerror="this.insertAdjacentHTML('afterend','<div class=error>预览不可用，请双击使用系统程序打开。</div>')">`;
-    $('selected').innerHTML = `${preview}<strong>${esc(asset.fileName)}</strong><p class="sub file-meta">${esc(asset.path)}<br>${asset.size ? fmtSize(asset.size) : ''}<br>文件夹：${esc(asset.folder || '根目录')}</p><div class="detail-actions"><button id="openAsset" class="primary">打开文件</button><button id="openFolder" class="secondary">打开所在文件夹</button><button id="copyAssetPath" class="secondary">复制路径</button><button id="renameAsset" class="secondary">重命名</button><button id="deleteAsset" class="danger">移入回收站</button></div><p class="file-operation-hint">重命名会保留原文件夹；删除会调用 Windows 回收站，并同步移除分类结果。</p>`;
+    $('selected').innerHTML = `${preview}<strong>${esc(asset.fileName)}</strong><p class="sub file-meta">${esc(asset.path)}<br>${asset.size ? fmtSize(asset.size) : ''}${dimsText(asset) ? ` · ${dimsText(asset)}` : ''} · ${asset.type === 'video' ? '视频' : '图片'}<br>文件夹：${esc(asset.folder || '根目录')}</p><div class="detail-actions"><button id="openAsset" class="primary">打开文件</button><button id="openFolder" class="secondary">打开所在文件夹</button><button id="copyAssetPath" class="secondary">复制路径</button><button id="renameAsset" class="secondary">重命名</button><button id="deleteAsset" class="danger">移入回收站</button></div><p class="file-operation-hint">重命名会保留原文件夹；删除会调用 Windows 回收站，并同步移除分类结果。</p>`;
     $('openAsset').onclick = () => openAsset(asset.path); $('openFolder').onclick = () => openAsset(asset.path, true); $('copyAssetPath').onclick = () => copyAssetPath(asset); $('renameAsset').onclick = () => renameAsset(asset); $('deleteAsset').onclick = () => deleteAsset(asset);
   }
   async function openAsset(filePath, folderOnly = false) { try { await readJson(await fetch('/api/open', {method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify({path:filePath, folderOnly})})); } catch (error) { $('selected').insertAdjacentHTML('beforeend', `<div class="error">打开失败：${esc(error.message)}</div>`); } }
@@ -2826,6 +2977,13 @@
       showPersonMenu(event.clientX, event.clientY, assetId);
       return;
     }
+    if (view === 'smart') {
+      const cell = event.target.closest('[data-smart-id]');
+      if (!cell || event.target.closest('input, textarea, select, dialog')) return;
+      event.preventDefault();
+      showSmartMenu(event.clientX, event.clientY, cell.dataset.smartId);
+      return;
+    }
     if (view !== 'browse') return;
     if (event.target.closest('input, textarea, select, dialog')) return;
     const inContent = event.target.closest('#content');
@@ -2870,7 +3028,6 @@
     if (event.target.id === 'personSearch' && event.key === 'Escape') { event.preventDefault(); personQuery = ''; event.target.value = ''; renderContext(); renderPeople(); return; }
     if (view === 'people' && event.key === 'Escape' && personSelectMode) { personSelectMode = false; selectedMergePeople.clear(); render(); return; }
     if (event.key === 'Escape' && view === 'smart' && smartCategory) { smartCategory = null; render(); return; }
-    if (event.key === 'Escape') closeViewMenu();
     if (view !== 'browse') return;
     if (document.querySelector('dialog[open]')) return;
     if (event.altKey && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) { event.preventDefault(); goNav(event.key === 'ArrowLeft' ? -1 : 1); return; }
@@ -3162,7 +3319,16 @@
   $('transferDialog').addEventListener('close', () => { transfer = null; });
   $('transferDialog').addEventListener('change', event => { if (event.target.id === 'transferKeepName' && transfer) { transfer.keepName = event.target.checked; saveSettings({ transferKeepName: transfer.keepName }); } });
   $('folderPicker').onchange = () => setStatus('请使用“添加文件源”打开 Windows 原生选择器。');
-  $('includeFolder').onchange = async event => { try { db.settings = await readJson(await fetch('/api/settings', {method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify({includeFolderOnMatch:event.target.checked})})); } catch (error) { event.target.checked = !event.target.checked; setStatus(`保存设置失败：${error.message}`, 'error'); } };
+  // 命中文件夹是否计入人物：跟随文件源保存，每个文件源各自决定。
+  document.addEventListener('change', async event => {
+    const box = event.target.closest('[data-src-include]'); if (!box) return;
+    const sourceId = box.dataset.srcInclude, checked = box.checked;
+    try {
+      db = await readJson(await fetch('/api/source/settings', {method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify({sourceId, includeFolderOnMatch: checked})}));
+      const label = sourceById(sourceId)?.label || '当前文件源';
+      toast(checked ? `已为「${label}」开启：识别到某人时记录所在文件夹` : `已为「${label}」关闭：只记录照片，不记录所在文件夹`, 2200);
+    } catch (error) { box.checked = !checked; setStatus(`保存文件源设置失败：${error.message}`, 'error'); }
+  });
   document.addEventListener('change', event => {
     const checkbox = event.target.closest('.selectOrganizationAsset'); if (!checkbox) return;
     if (checkbox.checked) selectedOrganizationAssets.add(checkbox.dataset.asset); else selectedOrganizationAssets.delete(checkbox.dataset.asset);
@@ -3180,12 +3346,6 @@
       saveSettings({ browseSort, browseDir }); render(); return;
     }
     const folderSortSel = event.target.closest('#folderSort'); if (folderSortSel) { folderSort = folderSortSel.value; saveSettings({ sortFolder: folderSort }); renderFolders(); return; }
-    const smartSortSel = event.target.closest('#smartSort');
-    if (smartSortSel) {
-      const next = smartSortSel.value;
-      if (smartSort !== next) { smartSort = pickOne(next, ['date', 'name', 'size'], 'date'); smartDir = smartSort === 'name' ? 'asc' : 'desc'; }
-      saveSettings({ smartSort, smartDir }); render(); return;
-    }
     const detailSortSel = event.target.closest('#detailSort');
     if (detailSortSel) {
       const next = detailSortSel.value;
@@ -3200,13 +3360,26 @@
     }    const folderDirSel = event.target.closest('#folderDir'); if (folderDirSel) { folderDir = folderDirSel.value; saveSettings({ dirFolder: folderDir }); renderFolders(); return; }
   });
   document.addEventListener('click', async event => {
-    if (!event.target.closest('#vmenu') && !event.target.closest('#vmenuBtn')) closeViewMenu();
-    const vmenuBtn = event.target.closest('#vmenuBtn'); if (vmenuBtn) { event.stopPropagation(); toggleViewMenu(); return; }
     const selectedAsset = event.target.closest('.selectOrganizationAsset'); if (selectedAsset) { event.stopPropagation(); return; }
     const catCard = event.target.closest('[data-smartcat]'); if (catCard) { event.stopPropagation(); smartCategory = catCard.dataset.smartcat; render(); return; }
     if (event.target.closest('[data-smart-back]')) { event.stopPropagation(); smartCategory = null; render(); return; }
-    if (event.target.closest('[data-act="smart-run"]')) { event.stopPropagation(); startSmartRun(); return; }
+    if (!event.target.closest('.splitbtn')) closeSmartRunMenu();
+    const smartMenuBtn = event.target.closest('[data-act="smart-menu"]');
+    if (smartMenuBtn) {
+      event.stopPropagation();
+      const menu = smartMenuBtn.parentElement.querySelector('.splitmenu');
+      const open = !!(menu && !menu.hidden);
+      closeSmartRunMenu();
+      if (menu && !open) { menu.hidden = false; smartMenuBtn.setAttribute('aria-expanded', 'true'); }
+      return;
+    }
+    const smartRunBtn = event.target.closest('[data-act="smart-run"]');
+    if (smartRunBtn) { event.stopPropagation(); startSmartRun(smartRunBtn.dataset.mode || 'incremental'); return; }
     if (event.target.closest('[data-act="smart-cancel"]')) { event.stopPropagation(); cancelSmartRun(); return; }
+    const resSeg = event.target.closest('[data-res]');
+    if (resSeg) { event.stopPropagation(); resFilter = pickOne(resSeg.dataset.res, ['all', 'sd', 'fhd', 'qhd', 'uhd'], 'all'); saveSettings({ resFilter }); render(); return; }
+    if (event.target.closest('[data-res-probe]')) { event.stopPropagation(); startResProbe(); return; }
+    if (event.target.closest('[data-res-selectall]')) { event.stopPropagation(); selectFilteredEntries(); return; }
     if (event.target.closest('[data-act="dupe-quick"]')) { event.stopPropagation(); startDupeScan(false); return; }
     if (event.target.closest('[data-act="dupe-deep"]')) { event.stopPropagation(); startDupeScan(true); return; }
     if (event.target.closest('[data-act="dupe-cancel"]')) { event.stopPropagation(); readJson(await fetch('/api/duplicates/cancel', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sourceId: activeSource }) })).catch(() => {}); return; }
@@ -3259,11 +3432,8 @@
       }
       return;
     }
-    const smartViewBtn = event.target.closest('[data-sview]'); if (smartViewBtn) { event.stopPropagation(); smartView = pickOne(smartViewBtn.dataset.sview, ['grid', 'list', 'wall'], 'grid'); saveSettings({ smartView }); render(); return; }
-    const smartDensityBtn = event.target.closest('[data-sdensity]'); if (smartDensityBtn) { event.stopPropagation(); smartDensity = pickOne(smartDensityBtn.dataset.sdensity, ['compact', 'normal', 'comfy'], 'normal'); saveSettings({ smartDensity }); render(); return; }
-    const smartDirBtn = event.target.closest('#smartDirBtn'); if (smartDirBtn) { event.stopPropagation(); smartDir = smartDir === 'asc' ? 'desc' : 'asc'; saveSettings({ smartDir }); render(); return; }
     const smartEntry = event.target.closest('[data-smart-id]'); if (smartEntry) { const asset = assetById(smartEntry.dataset.smartId); if (asset) showAsset(asset); return; }
-    const viewButton = event.target.closest('[data-view]'); if (viewButton) { const next = viewButton.dataset.view; closeViewMenu(); if (next === 'smart') smartCategory = null; if (next === 'people' || next === 'media' || next === 'browse') { activePerson = null; personDetail = false; } if (next === 'people' || next === 'media' || next === 'folders' || next === 'browse') activeFolder = null; selectedMergePeople.clear(); personSelectMode = false; setView(next); if (next === 'people') showLatestRecognitionRun('当前范围还没有人物结果。请先扫描目录，再点击文件源卡片上的“识别此文件源”。'); if (next === 'smart' && smartData && smartData.sourceId !== activeSource) loadSmart(); return; }
+    const viewButton = event.target.closest('[data-view]'); if (viewButton) { const next = viewButton.dataset.view; if (next === 'smart') smartCategory = null; if (next === 'people' || next === 'media' || next === 'browse') { activePerson = null; personDetail = false; } if (next === 'people' || next === 'media' || next === 'folders' || next === 'browse') activeFolder = null; selectedMergePeople.clear(); personSelectMode = false; setView(next); if (next === 'people') showLatestRecognitionRun('当前范围还没有人物结果。请先扫描目录，再点击文件源卡片上的“识别此文件源”。'); if (next === 'smart' && smartData && smartData.sourceId !== activeSource) loadSmart(); return; }
     const toolsToggle = event.target.closest('[data-tools-toggle]'); if (toolsToggle) { event.stopPropagation(); toolsOpen = !toolsOpen; saveSettings({ toolsOpen }); renderContext(); if (view === 'browse') { const index = buildDirIndex(); const crumbBox = document.getElementById('browseCrumbs'); if (crumbBox) crumbBox.innerHTML = renderBrowseCrumbs(index); const metaEl = document.getElementById('browseMeta'); if (metaEl) { const node = index.map.get(browsePath); metaEl.textContent = index.source ? `${node ? node.count : 0} 项 · ${browsePath === '.' ? '根目录' : browsePath}` : ''; } } return; }
     const navBtn = event.target.closest('[data-nav]'); if (navBtn) { event.stopPropagation(); if (!navBtn.disabled) goNav(Number(navBtn.dataset.nav)); return; }
     const searchClear = event.target.closest('[data-search-clear]'); if (searchClear) { event.stopPropagation(); searchQuery = ''; renderContext(); renderBrowse(); return; }
@@ -3339,6 +3509,20 @@
     const treeTwist = event.target.closest('[data-tw]'); if (treeTwist) { event.stopPropagation(); const rel = treeTwist.closest('.tnode')?.dataset.treePath; if (rel) { if (browseOpen.has(rel)) browseOpen.delete(rel); else browseOpen.add(rel); renderBrowseTree(buildDirIndex()); } return; }
     const treeNode = event.target.closest('.tnode'); if (treeNode) { if (treeNode.classList.contains('ghost')) { setStatus(`「${treeNode.dataset.treePath || ''}」在磁盘上是空的（还没有被索引的媒体），可以把文件或文件夹拖到这里`); return; } enterBrowseDir(treeNode.dataset.treePath); return; }
     const crumbBtn = event.target.closest('[data-crumb-path]'); if (crumbBtn) { enterBrowseDir(crumbBtn.dataset.crumbPath); return; }
+    // 点击卡片左上角勾选框：只切换该项，保留已有勾选（真正的多选）
+    const pickEl = event.target.closest('.pick, .cbox');
+    if (pickEl) {
+      const cell = pickEl.closest('[data-bentry]');
+      if (cell) {
+        event.preventDefault(); event.stopPropagation();
+        const id = cell.dataset.bentry;
+        if (browseSel.has(id)) browseSel.delete(id); else browseSel.add(id);
+        browseAnchor = id;
+        updateBrowseSelection();
+        return;
+      }
+    }
+
     const browseEntryEl = event.target.closest('[data-bentry]');
     if (browseEntryEl) {
       const id = browseEntryEl.dataset.bentry;
@@ -3361,6 +3545,23 @@
       else if (picked && picked.kind === 'folder') showBrowseFolderPreview(picked);
       return;
     }
+    const bulkBtn = event.target.closest('[data-bulk]');
+    if (bulkBtn) {
+      const action = bulkBtn.dataset.bulk;
+      event.preventDefault(); event.stopPropagation();
+      document.querySelectorAll('.bulk-more.open').forEach(node => node.classList.remove('open'));
+      const visible = browseVisibleEntries(buildDirIndex());
+      if (action === 'more') { bulkBtn.parentElement.classList.add('open'); return; }
+      if (action === 'all') { for (const entry of visible) browseSel.add(entry.id); updateBrowseSelection(); return; }
+      if (action === 'invert') { for (const entry of visible) { if (browseSel.has(entry.id)) browseSel.delete(entry.id); else browseSel.add(entry.id); } updateBrowseSelection(); return; }
+      if (action === 'clear' || action === 'close') { browseSel.clear(); browseAnchor = null; updateBrowseSelection(); return; }
+      if (action === 'move' || action === 'copy') { openBrowseTransfer(action); return; }
+      if (action === 'delete') { await deleteBrowseEntries(browseSelectedEntries()); return; }
+      if (action === 'paste') { await pasteClipboard(browsePath); return; }
+      if (action === 'open') { const picked = browseSelectedEntries(); if (picked.length) openBrowseEntry(picked[0]); return; }
+      return;
+    }
+
     const browseTransferBtn = event.target.closest('[data-browse-transfer]'); if (browseTransferBtn) { openBrowseTransfer(browseTransferBtn.dataset.browseTransfer); return; }
     const browseClearBtn = event.target.closest('[data-browse-clear]'); if (browseClearBtn) { browseSel.clear(); browseAnchor = null; updateBrowseSelection(); return; }
     const browseUndoBtn = event.target.closest('[data-browse-undo]'); if (browseUndoBtn) { await undoOrganization(browseUndoBtn.dataset.browseUndo); browseSel.clear(); render(); return; }
@@ -3386,6 +3587,8 @@
     const supplementVideosBtn = event.target.closest('#supplementVideos'); if (supplementVideosBtn) { event.stopPropagation(); if (currentJob) setStatus('已有识别任务进行中'); else supplementVideos(); return; }
     const sourceRescan = event.target.closest('.sourceRescan'); if (sourceRescan) { event.stopPropagation(); const s = sourceById(sourceRescan.dataset.source); if (s) { activeSource = s.id; render(); scan(s.path); } return; }
     const remove = event.target.closest('.removeSource'); if (remove) { event.stopPropagation(); const source = sourceById(remove.dataset.source); const managed = source?.kind === 'organized-category'; if (await confirmAsk({ title: managed ? '移除整理目录' : '移除文件源', desc: managed ? '只从浏览列表移除这个人物整理目录，不会删除实际文件；人物分类仍保留与真实目录的改名联动。' : '只移除这个文件源的索引和分类结果，不会删除原文件。', confirmText: '移除' }) === false) return; try { db = await readJson(await fetch('/api/source/remove', {method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify({sourceId:remove.dataset.source})})); if (activeSource === remove.dataset.source) activeSource = null; activeFolder = null; activePerson = null; setStatus(managed ? '已从浏览列表移除整理目录，实际文件和人物目录绑定保留' : '文件源已移除，原文件未删除'); render(); } catch (error) { setStatus(`移除失败：${error.message}`, 'error'); } return; }
+    const srcInfo = event.target.closest('[data-src-info]'); if (srcInfo) { event.stopPropagation(); toast(FOLDER_OPT_TIP, 9000); return; }
+    const srcExtra = event.target.closest('.source-extra'); if (srcExtra) { event.stopPropagation(); return; }
     const source = event.target.closest('.source-card'); if (source) { const nextSource = source.dataset.source; if (nextSource === activeSource) return; const staySmart = view === 'smart'; const stayDupe = view === 'dupes'; activeSource = nextSource; activeFolder = null; activePerson = null; selectedMergePeople.clear(); browsePath = '.'; browseSel.clear(); smartData = null; smartCategory = null; dupeData = null; dupeKeeps.clear(); dupeSkips.clear(); dupeLimit = 30; if (stayDupe) { render(); loadDupes(); return; } if (staySmart) { render(); loadSmart(); } else { setView('browse'); showLatestRecognitionRun(); } return; }
     const folder = event.target.closest('.folder'); if (folder) { activeSource = folder.dataset.source || activeSource; browsePath = folder.dataset.folder || '.'; browseSel.clear(); setView('browse'); return; }
     const clearPerson = event.target.closest('[data-action="clear-person"]'); if (clearPerson) { activePerson = null; activeFolder = null; setView('people'); showLatestRecognitionRun(); return; }
@@ -3484,5 +3687,6 @@
     if (card) { const asset = assetById(card.dataset.id); if (asset) openAsset(asset.path); }
   });
   bindThemeUi();
-  Promise.all([fetch('/api/inference/status').then(readJson).then(status => { $('modelStatus').textContent = status.modelLoaded ? `模型已加载：${status.provider || '本地 OpenCV'}` : `模型未加载：${status.reason || '请检查模型文件和 Python 依赖'}`; }), fetch('/api/ui-settings').then(readJson).then(remote => { if (remote && typeof remote === 'object' && Object.keys(remote).length) { Object.assign(settings, remote); applyRuntimeSettings(); applyLayoutWidths(); try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch { /* 忽略 */ } if ((db.assets || []).length) render(); } }).catch(() => {}), fetch('/api/index').then(readJson).then(index => { db = {...db, ...index}; $('includeFolder').checked = !!db.settings?.includeFolderOnMatch; if (!activeSource && db.sources?.length) { const ordered = [...db.sources].sort((a, b) => String(a.scannedAt || '').localeCompare(String(b.scannedAt || ''))); activeSource = ordered.at(-1).id; } showLatestRecognitionRun(db.assets?.length ? `已恢复 ${db.sources.length} 个文件源，共 ${db.assets.length} 项媒体；当前默认使用最近扫描文件源` : '请先添加文件源'); render(); restoreJobs(); })]).catch(error => setStatus(`读取索引失败：${error.message}`, 'error'));
+  Promise.all([fetch('/api/inference/status').then(readJson).then(status => { $('modelStatus').textContent = status.modelLoaded ? `模型已加载：${status.provider || '本地 OpenCV'}` : `模型未加载：${status.reason || '请检查模型文件和 Python 依赖'}`; }), fetch('/api/ui-settings').then(readJson).then(remote => { if (remote && typeof remote === 'object' && Object.keys(remote).length) { Object.assign(settings, remote); applyRuntimeSettings(); applyLayoutWidths(); try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch { /* 忽略 */ } if ((db.assets || []).length) render(); } }).catch(() => {}), fetch('/api/index').then(readJson).then(index => { db = {...db, ...index}; if (!activeSource && db.sources?.length) { const ordered = [...db.sources].sort((a, b) => String(a.scannedAt || '').localeCompare(String(b.scannedAt || ''))); activeSource = ordered.at(-1).id; } showLatestRecognitionRun(db.assets?.length ? `已恢复 ${db.sources.length} 个文件源，共 ${db.assets.length} 项媒体；当前默认使用最近扫描文件源` : '请先添加文件源'); render(); restoreJobs(); })]).catch(error => setStatus(`读取索引失败：${error.message}`, 'error'));
 })();
+

@@ -15,7 +15,7 @@ import { pruneCacheDir } from './cache-prune.mjs';
 const root = path.dirname(fileURLToPath(import.meta.url));
 const dataFile = path.join(root, 'data', 'index.json');
 const uiSettingsFile = path.join(root, 'data', 'ui-settings.json');
-const uiSettingKeys = ['detailTab', 'sortPerson', 'faceFilter', 'showIgnored', 'sortFolder', 'dirFolder', 'mediaType', 'transferScope', 'transferScopeTouched', 'transferMode', 'transferKeepName', 'transferTarget', 'browseView', 'browseSort', 'browseDir', 'detailView', 'detailSort', 'detailDir', 'detailFSort', 'detailFDir', 'browseDensity', 'detailDensity', 'peopleView', 'peopleType', 'peopleDensity', 'toolsOpen', 'browseSearchScope', 'listColWidths', 'layoutLeft', 'layoutRight', 'collapseLeft', 'collapseRight', 'theme', 'smartView', 'smartDensity', 'smartSort', 'smartDir'];
+const uiSettingKeys = ['detailTab', 'sortPerson', 'faceFilter', 'showIgnored', 'sortFolder', 'dirFolder', 'mediaType', 'transferScope', 'transferScopeTouched', 'transferMode', 'transferKeepName', 'transferTarget', 'browseView', 'browseSort', 'browseDir', 'detailView', 'detailSort', 'detailDir', 'detailFSort', 'detailFDir', 'browseDensity', 'detailDensity', 'peopleView', 'peopleType', 'peopleDensity', 'toolsOpen', 'browseSearchScope', 'listColWidths', 'layoutLeft', 'layoutRight', 'collapseLeft', 'collapseRight', 'theme', 'smartView', 'smartDensity', 'smartSort', 'smartDir', 'resFilter'];
 const port = Number(process.env.PORT || 4173);
 const inference = new LocalInferenceProvider();
 const jobs = new Map();
@@ -124,14 +124,62 @@ function slimPersonRecord(person) {
   const { hits, centroid, ...rest } = person;
   return rest;
 }
+// 分辨率单独存一份旁挂表：索引随时会被扫描、整理、换分类重写，宽高写进 index.json 很容易被旧进程覆盖掉。
+const dimsFile = path.join(root, 'data', 'resolutions.json');
+let dimsCache = new Map();
+let dimsRevision = 0;
+let dimsSaveChain = Promise.resolve();
+try {
+  const stored = JSON.parse(fsSync.readFileSync(dimsFile, 'utf8'));
+  for (const [assetId, pair] of Object.entries(stored || {})) {
+    if (Array.isArray(pair) && Number(pair[0]) > 0 && Number(pair[1]) > 0) dimsCache.set(assetId, [Math.round(Number(pair[0])), Math.round(Number(pair[1]))]);
+  }
+} catch { /* 还没有探测过 */ }
+function queueDimsSave() {
+  dimsRevision += 1;
+  const payload = JSON.stringify(Object.fromEntries(dimsCache));
+  dimsSaveChain = dimsSaveChain.then(() => fs.writeFile(dimsFile, payload, 'utf8')).catch(() => {});
+  return dimsSaveChain;
+}
+// 老数据里 person.folders 只有视频合并那条路会写，照片聚类出来的分组是空的；
+// 这里统一按 assetIds 现算一遍，前端“疑似同一人”等地方才有文件夹线索可用。
+function personFolderIndex(assets) {
+  const index = new Map();
+  for (const asset of assets || []) {
+    const folder = asset.folder && asset.folder !== '.' ? asset.folder : '根目录';
+    index.set(asset.id, folder);
+  }
+  return index;
+}
+function foldersOfPerson(person, folderIndex) {
+  if (Array.isArray(person.folders) && person.folders.length) return person.folders;
+  const out = new Set();
+  for (const assetId of person.assetIds || []) {
+    const folder = folderIndex.get(assetId);
+    if (folder) out.add(folder);
+  }
+  return [...out];
+}
 function publicDb(db) {
   const { people, ignoredPeople, ...rest } = db || {};
-  return { ...rest, people: (people || []).map(slimPersonRecord), ignoredPeople: (ignoredPeople || []).map(slimPersonRecord) };
+  const assets = (rest.assets || []).map((asset) => {
+    const dims = dimsCache.get(asset.id);
+    return dims ? { ...asset, width: dims[0], height: dims[1] } : asset;
+  });
+  const folderIndex = personFolderIndex(rest.assets);
+  const withFolders = (person) => {
+    const record = slimPersonRecord(person);
+    if (!record || typeof record !== 'object') return record;
+    if (Array.isArray(record.folders) && record.folders.length) return record;
+    return { ...record, folders: foldersOfPerson(record, folderIndex) };
+  };
+  return { ...rest, assets, people: (people || []).map(withFolders), ignoredPeople: (ignoredPeople || []).map(withFolders) };
 }
 function indexPayloads(db) {
-  if (indexCache.rev !== dbRevision) {
+  const rev = `${dbRevision}|${dimsRevision}`;
+  if (indexCache.rev !== rev) {
     const json = Buffer.from(JSON.stringify(publicDb(db)), 'utf8');
-    indexCache = { rev: dbRevision, json, gzip: null };
+    indexCache = { rev, json, gzip: null };
   }
   if (!indexCache.gzip) indexCache.gzip = gzipSync(indexCache.json);
   return indexCache;
@@ -1056,8 +1104,8 @@ setInterval(() => { scheduleCategoriesPrune(); }, 10 * 60 * 1000).unref();
 
 // ---------- 智能分类（图片场景类别，CLIP 零样本） ----------
 // 与人物识别相互独立：人物识别回答“这是谁”，智能分类回答“这是什么类型”，同一条素材可同时属于一个人物和一个类别。
-const categoryKeys = ['landscape', 'plant', 'food', 'animal', 'digital', 'selfie', 'receipt', 'card', 'qrcode', 'other'];
-const categoryLabels = { landscape: '风景', plant: '植物', food: '美食', animal: '动物', digital: '数码', selfie: '自拍', receipt: '票据', card: '卡证', qrcode: '二维码', other: '其他' };
+const categoryKeys = ['landscape', 'plant', 'food', 'animal', 'digital', 'person', 'selfie', 'group', 'anime', 'art', 'architecture', 'scan', 'receipt', 'card', 'qrcode', 'other'];
+const categoryLabels = { landscape: '风景', plant: '植物', food: '美食', animal: '动物', digital: '数码', person: '人物', selfie: '自拍', group: '合影', anime: '二次元', art: '艺术', architecture: '建筑', scan: '文档扫描', receipt: '票据', card: '卡证', qrcode: '二维码', other: '其他' };
 const categoriesDir = path.join(root, 'data', 'categories');
 const categoryTaskDir = path.join(root, 'data', 'category-tasks');
 const CATEGORY_THREADS = Math.max(2, Math.min(12, Number(process.env.SGY_CATEGORY_THREADS || 8)));
@@ -1111,11 +1159,20 @@ async function pruneCategories() {
     let data;
     try { data = JSON.parse(await fs.readFile(file, 'utf8')); } catch { continue; }
     if (!data || !data.items) continue;
+    // 只处理“<sourceId>.json”这种正式结果；.before-xxx.json 之类备份不能被当成结果回写
+    if (name !== `${data.sourceId}.json`) continue;
     let removed = 0;
     for (const assetId of Object.keys(data.items)) {
       if (alive.has(assetId)) continue;
       delete data.items[assetId];
       removed += 1;
+    }
+    if (data.manual) {
+      for (const assetId of Object.keys(data.manual)) {
+        if (alive.has(assetId)) continue;
+        delete data.manual[assetId];
+        removed += 1;
+      }
     }
     if (!removed) continue;
     await writeCategories(data);
@@ -1126,22 +1183,51 @@ async function pruneCategories() {
 }
 function categorySummary(data, assets) {
   const items = data?.items || {};
+  const manual = data?.manual || {};
   const counts = Object.fromEntries(categoryKeys.map((key) => [key, 0]));
-  const previews = Object.fromEntries(categoryKeys.map((key) => [key, []]));  const byId = new Map(assets.map((asset) => [asset.id, asset]));
-  for (const [assetId, value] of Object.entries(items)) {
-    const asset = byId.get(assetId);
-    if (!asset) continue;
-    const key = categoryKeys.includes(value[0]) ? value[0] : 'other';
+  const previews = Object.fromEntries(categoryKeys.map((key) => [key, []]));
+  const byId = new Map(assets.map((asset) => [asset.id, asset]));
+  const seen = new Set();
+  const add = (assetId, raw) => {
+    const key = categoryKeys.includes(raw) ? raw : 'other';
     counts[key] += 1;
     if (previews[key].length < 4) previews[key].push(assetId);
+  };
+  // 人物是全集口径：自动结果里的人物 + 自拍 + 合影都算“人物”页的内容，
+  // count/preview 在这里合并，别处仍按单标签存储，避免一张照片同时落两个类别文件。
+  const personParts = ['person', 'selfie', 'group'];
+  for (const [assetId, value] of Object.entries(items)) {
+    if (!byId.has(assetId)) continue;
+    seen.add(assetId);
+    add(assetId, manual[assetId] || (Array.isArray(value) ? value[0] : value));
   }
+  // 只有手动标注、自动结果缺失的素材也要计数
+  for (const [assetId, cat] of Object.entries(manual)) {
+    if (seen.has(assetId) || !byId.has(assetId)) continue;
+    add(assetId, cat);
+  }
+  counts.person = personParts.reduce((sum, key) => sum + counts[key], 0);
+  previews.person = [...previews.person, ...previews.selfie, ...previews.group].slice(0, 4);
   return { counts, previews };
+}
+// 手动分类覆盖自动结果，接口统一下发合并后的 items（第三位标记 manual）
+function mergedCategoryItems(data) {
+  const items = { ...(data?.items || {}) };
+  for (const [assetId, cat] of Object.entries(data?.manual || {})) {
+    items[assetId] = [cat, 1, 'manual'];
+  }
+  return items;
+}
+function categoryImages(sourceId) {
+  return (dbCache?.assets || []).filter((asset) => asset.sourceId === sourceId && asset.type === 'image');
 }
 async function runCategoryJob(job, assets, sourceId, options = {}) {
   await fs.mkdir(categoryTaskDir, { recursive: true });
   const taskFile = path.join(categoryTaskDir, `${job.id}.json`);
   await fs.writeFile(taskFile, JSON.stringify({ paths: assets.map((asset) => asset.path), threshold: CATEGORY_THRESHOLD }), 'utf8');
   const previous = await readCategories(sourceId);
+  // 手动改过分类的素材，自动分类结果不覆盖；重新分类、增量补跑都保持用户的选择
+  const manual = { ...(previous?.manual || {}) };
   const version = classifierVersion();
   // 全量重跑从头计算（避免沿用旧模型/旧阈值的结果）；增量补跑则保留已有结果，只覆盖这次分析的图片。
   // 分类器版本变了就说明旧结果不可信，连增量也不复用。
@@ -1166,11 +1252,12 @@ async function runCategoryJob(job, assets, sourceId, options = {}) {
       updatedAt: new Date().toISOString(),
       threshold: CATEGORY_THRESHOLD,
       version,
-      total: assets.length,
+      total: Math.max(assets.length, result.size),
       done: job.processed || 0,
       errors: job.errors || 0,
       partial,
       items: Object.fromEntries(result),
+      manual,
     };
     writing = writing.then(() => writeCategories(snapshot)).catch(() => {});
     return writing;
@@ -1190,7 +1277,7 @@ async function runCategoryJob(job, assets, sourceId, options = {}) {
           if (payload.done) continue;
           if (typeof payload.i !== 'number' || !assets[payload.i]) continue;
           job.processed = (job.processed || 0) + 1;
-          if (payload.c) result.set(assets[payload.i].id, [payload.c, payload.s ?? null]);
+          if (payload.c) { const assetId = assets[payload.i].id; if (!manual[assetId]) result.set(assetId, [payload.c, payload.s ?? null]); }
           else job.errors = (job.errors || 0) + 1;
           if (job.processed % 20 === 0) job.message = `正在分析：${job.processed}/${job.total}`;
           flush(false);
@@ -1212,7 +1299,7 @@ async function runCategoryJob(job, assets, sourceId, options = {}) {
       apiLog(`  categories: cancelled source=${sourceId} processed=${job.processed}\n`);
       return;
     }
-    const payload = { sourceId, updatedAt: new Date().toISOString(), threshold: CATEGORY_THRESHOLD, version, total: assets.length, done: job.processed, errors: job.errors || 0, partial: false, items: Object.fromEntries(result) };
+    const payload = { sourceId, updatedAt: new Date().toISOString(), threshold: CATEGORY_THRESHOLD, version, total: Math.max(assets.length, result.size), done: job.processed, errors: job.errors || 0, partial: false, items: Object.fromEntries(result), manual };
     await flush(true);
     await writing;
     // 结果汇总要用全库的最新素材，不能依赖调用方作用域里的 db（后台自动补分类时并不存在该变量）。
@@ -1227,6 +1314,67 @@ async function runCategoryJob(job, assets, sourceId, options = {}) {
     job.child = null;
     fs.rm(taskFile, { force: true }).catch(() => {});
   }
+}
+
+// ---------- 分辨率（清晰度）探测 ----------
+// 索引里原本只有文件大小，没有宽高，无法按清晰度筛选。这里按文件源批量读文件头，
+// 结果写回索引的 width/height；只读文件头不解码整图，网络盘上约每张 50ms。
+const resolutionTaskDir = path.join(root, 'data', 'resolution-tasks');
+const RESOLUTION_WORKERS = Math.max(1, Math.min(6, Number(process.env.SGY_DIMS_WORKERS || 4)));
+async function runResolutionBatch(script, batch, job) {
+  const taskFile = path.join(resolutionTaskDir, `${job.id}-${process.pid}-${Math.random().toString(36).slice(2, 8)}.json`);
+  const outFile = `${taskFile}.out`;
+  try {
+    await fs.writeFile(taskFile, JSON.stringify(batch.map((asset) => ({ p: asset.path }))), 'utf8');
+    await runPython([script, taskFile, outFile], 900000);
+    const raw = await fs.readFile(outFile, 'utf8').catch(() => '');
+    const found = new Map();
+    for (const line of raw.split('\n')) {
+      const text = line.trim();
+      if (!text) continue;
+      try {
+        const item = JSON.parse(text);
+        if (item && item.p && item.w > 0 && item.h > 0) found.set(item.p, item);
+      } catch { /* 单行损坏忽略 */ }
+    }
+    return found;
+  } finally {
+    fs.rm(taskFile, { force: true }).catch(() => {});
+    fs.rm(outFile, { force: true }).catch(() => {});
+  }
+}
+async function runResolutionScan(job, sourceId, assets) {
+  await fs.mkdir(resolutionTaskDir, { recursive: true });
+  const script = path.join(prototypeRoot, 'media_dims.py');
+  job.status = 'running';
+  job.message = `正在读取分辨率 0/${assets.length}`;
+  // 每片一次只喂一小批：进度能持续跳动，也避免长时间不落盘。
+  const shardSize = Math.max(1, Math.min(Number(process.env.SGY_DIMS_CHUNK || 200), Math.ceil(assets.length / RESOLUTION_WORKERS)));
+  for (let start = 0; start < assets.length; start += shardSize * RESOLUTION_WORKERS) {
+    if (job.cancelled) break;
+    const shards = [];
+    for (let index = 0; index < RESOLUTION_WORKERS; index += 1) {
+      const slice = assets.slice(start + index * shardSize, start + (index + 1) * shardSize);
+      if (slice.length) shards.push(slice);
+    }
+    const maps = await Promise.all(shards.map((slice) => runResolutionBatch(script, slice, job).catch(() => new Map())));
+    let miss = 0;
+    shards.forEach((slice, index) => {
+      const found = maps[index];
+      for (const asset of slice) {
+        const hit = found.get(asset.path);
+        if (hit) dimsCache.set(asset.id, [Math.round(hit.w), Math.round(hit.h)]); else miss += 1;
+      }
+    });
+    job.processed = Math.min(assets.length, start + shards.reduce((sum, slice) => sum + slice.length, 0));
+    job.errors = (job.errors || 0) + miss;
+    job.message = `已读取分辨率 ${job.processed}/${assets.length}`;
+    await queueDimsSave();
+  }
+  job.status = job.cancelled ? 'cancelled' : 'completed';
+  job.finishedAt = new Date().toISOString();
+  if (job.status === 'completed') job.message = `分辨率读取完成：${job.processed} 个文件，${job.errors || 0} 个读不到`;
+  apiLog(`  resolution: ${job.status} source=${sourceId} done=${job.processed}/${assets.length} miss=${job.errors || 0}\n`);
 }
 
 // 新增图片自动补分类：只跑增量，成本约每张几十毫秒；同一源已有分类任务时直接跳过，等这轮结束再说。
@@ -2605,7 +2753,7 @@ const server = http.createServer(async (req, res) => {
         sourceId: person.sourceId,
         name: person.name || '待确认人物',
         faceCount: Number(person.faceCount || person.hits?.length || 0),
-        folders: [...new Set(person.folders || person.hits?.map((hit) => hit.folder).filter(Boolean) || [])],
+        folders: foldersOfPerson(person, personFolderIndex(db.assets || [])),
         hits: person.hits || [],
         faceKeys: [...new Set((person.hits || []).map(faceKey))],
         centroid: Array.isArray(person.centroid) ? person.centroid : null,
@@ -2688,7 +2836,7 @@ const server = http.createServer(async (req, res) => {
         if (!source || activeJobForSource(source.id)) continue;
         const ignoredPerson = {
           id: `ignored-${source.id}-${person.id}`, personId: person.id, sourceId: person.sourceId, name: person.name || '待确认人物',
-          faceCount: Number(person.faceCount || person.hits?.length || 0), folders: [...new Set(person.folders || person.hits?.map((hit) => hit.folder).filter(Boolean) || [])],
+          faceCount: Number(person.faceCount || person.hits?.length || 0), folders: foldersOfPerson(person, personFolderIndex(db.assets || [])),
           hits: person.hits || [], faceKeys: [...new Set((person.hits || []).map(faceKey))], centroid: Array.isArray(person.centroid) ? person.centroid : null,
           assetIds: [...new Set(person.assetIds || [])], representativeAssetId: person.representativeAssetId, representativePath: person.representativePath,
           representativeBox: person.representativeBox, representativeFrameIndex: person.representativeFrameIndex, ignoredAt: new Date().toISOString(),
@@ -2718,18 +2866,20 @@ const server = http.createServer(async (req, res) => {
         }
       }
       pairs.sort((x, y) => y.score - x.score);
+      const folderIndex = personFolderIndex(db.assets || []);
+      const foldersFull = (person) => foldersOfPerson(person, folderIndex);
       const brief = (person) => ({
         id: person.id, name: person.name, faceCount: person.faceCount || 0, sourceId: person.sourceId,
         representativeAssetId: person.representativeAssetId, representativePath: person.representativePath,
         representativeBox: person.representativeBox, representativeFrameIndex: person.representativeFrameIndex,
         assetIds: (person.assetIds || []).slice(0, 3),
-        folders: (person.folders || []).slice(0, 4), folderCount: (person.folders || []).length,
+        folders: foldersFull(person).slice(0, 4), folderCount: foldersFull(person).length,
         assetCount: (person.assetIds || []).length,
       });
       const embeddingIndex = await faceEmbeddingsByPath();
       const rows = pairs.slice(0, limit).map((pair) => {
         const faceScore = facePairScore(personFaceVectors(embeddingIndex, pair.a), personFaceVectors(embeddingIndex, pair.b));
-        const foldersA = new Set(pair.a.folders || []); const foldersB = new Set(pair.b.folders || []);
+        const foldersA = new Set(foldersFull(pair.a)); const foldersB = new Set(foldersFull(pair.b));
         const sharedFolders = [...foldersA].filter((folder) => foldersB.has(folder)).length;
         return { a: brief(pair.a), b: brief(pair.b), score: Math.round(pair.score * 1000) / 1000, faceScore: faceScore == null ? null : Math.round(faceScore * 1000) / 1000, sharedFolders };
       });
@@ -3067,6 +3217,16 @@ const server = http.createServer(async (req, res) => {
       for (const job of jobs.values()) if (job.sourceId === value.sourceId && ['queued', 'running'].includes(job.status)) job.cancelled = true;
       await saveDb(db); return json(res, 200, publicDb(db));
     }
+    if (req.method === 'POST' && url.pathname === '/api/source/settings') {
+      const value = await body(req);
+      const source = (db.sources || []).find((item) => item.id === value.sourceId);
+      if (!source) return json(res, 404, { error: '文件源不存在，请刷新后重试' });
+      // 命中文件夹是否计入人物是「每个文件源」各自的整理习惯，不跟随全局设置。
+      if (value.includeFolderOnMatch !== undefined) source.includeFolderOnMatch = Boolean(value.includeFolderOnMatch);
+      await saveDb(db);
+      apiLog(`  source/settings: source=${source.id} includeFolderOnMatch=${source.includeFolderOnMatch}\n`);
+      return json(res, 200, publicDb(db));
+    }
     if (req.method === 'POST' && url.pathname === '/api/scan') {
       const value = await body(req);
       // 空路径会退化成扫描服务进程的当前目录（把程序目录整个塞进索引），必须挡掉。
@@ -3097,10 +3257,70 @@ const server = http.createServer(async (req, res) => {
         errors: data?.errors ?? 0,
         counts: summary.counts,
         previews: summary.previews,
-        items: data?.items || {},
+        items: mergedCategoryItems(data),
+        manual: data?.manual || {},
+        manualCount: Object.keys(data?.manual || {}).length,
         imageTotal: images.length,
         labels: categoryLabels,
       });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/categories/override') {
+      const value = await body(req);
+      const sourceId = selectedSourceId(db, value.sourceId);
+      if (!sourceId) return json(res, 400, { error: '请先选择文件源' });
+      const ids = Array.isArray(value.assetIds) ? value.assetIds.filter(Boolean) : [value.assetId].filter(Boolean);
+      if (!ids.length) return json(res, 400, { error: '缺少要修改的素材' });
+      const data = await readCategories(sourceId);
+      if (!data) return json(res, 409, { error: '这个文件源还没有智能分类结果，先跑一次分类' });
+      const target = String(value.category || '').trim();
+      if (target && target !== 'auto' && !categoryKeys.includes(target)) return json(res, 400, { error: `未知类别：${target}` });
+      const allowed = new Set((db.assets || []).filter((asset) => asset.sourceId === sourceId).map((asset) => asset.id));
+      const manual = { ...(data.manual || {}) };
+      let changed = 0;
+      for (const assetId of ids) {
+        if (!allowed.has(assetId)) continue;
+        if (!target || target === 'auto') delete manual[assetId];
+        else manual[assetId] = target;
+        changed += 1;
+      }
+      if (!changed) return json(res, 404, { error: '没有找到可修改的素材' });
+      data.manual = manual;
+      data.updatedAt = new Date().toISOString();
+      await writeCategories(data);
+      const summary = categorySummary(data, categoryImages(sourceId));
+      apiLog(`  categories: override source=${sourceId} n=${changed} category=${target || 'auto'}\n`);
+      return json(res, 200, { sourceId, manual, items: mergedCategoryItems(data), counts: summary.counts, previews: summary.previews });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/resolution/scan') {
+      const value = await body(req);
+      const sourceId = selectedSourceId(db, value.sourceId);
+      if (!sourceId) return json(res, 400, { error: '请先选择文件源' });
+      const active = [...jobs.values()].find((item) => item.kind === 'resolution' && item.sourceId === sourceId && ['queued', 'running'].includes(item.status));
+      if (active) return json(res, 202, { ...jobSnapshot(active), reused: true });
+      const pool = (db.assets || []).filter((asset) => asset.sourceId === sourceId && !dimsCache.has(asset.id));
+      if (!pool.length) {
+        const known = (db.assets || []).filter((asset) => asset.sourceId === sourceId && dimsCache.has(asset.id)).length;
+        return json(res, 200, { status: 'done', total: 0, measured: known, pending: 0 });
+      }
+      const jobId = id(`${sourceId}|resolution|${Date.now()}`);
+      const job = { id: jobId, sourceId, kind: 'resolution', total: pool.length, processed: 0, errors: 0, status: 'queued', message: `待读取 ${pool.length} 个文件的分辨率`, startedAt: new Date().toISOString() };
+      jobs.set(jobId, job);
+      runResolutionScan(job, sourceId, pool).catch((error) => {
+        job.status = 'failed'; job.error = error.message; job.message = `读取分辨率失败：${error.message}`; job.finishedAt = new Date().toISOString();
+      });
+      apiLog(`  resolution: start source=${sourceId} pending=${pool.length} job=${jobId}\n`);
+      return json(res, 202, jobSnapshot(job));
+    }
+    if (req.method === 'POST' && url.pathname === '/api/resolution/cancel') {
+      const value = await body(req);
+      const sourceId = selectedSourceId(db, value.sourceId);
+      let cancelled = 0;
+      for (const item of jobs.values()) {
+        if (item.kind !== 'resolution' || item.sourceId !== sourceId) continue;
+        if (!['queued', 'running'].includes(item.status)) continue;
+        item.cancelled = true; cancelled += 1;
+      }
+      return json(res, 200, { cancelled });
     }
     if (req.method === 'POST' && url.pathname === '/api/categories/run') {
       const value = await body(req);
@@ -3108,22 +3328,39 @@ const server = http.createServer(async (req, res) => {
       if (!sourceId) return json(res, 400, { error: '请先选择文件源' });
       const source = (db.sources || []).find((item) => item.id === sourceId);
       if (source?.kind === 'organized-category') return json(res, 409, { error: '人物整理目录用于分类浏览；请在原始文件源运行智能分类' });
-      const images = (db.assets || []).filter((asset) => asset.sourceId === sourceId && asset.type === 'image');
-      if (!images.length) return json(res, 400, { error: '当前文件源没有可分类的图片' });
+      const allImages = (db.assets || []).filter((asset) => asset.sourceId === sourceId && asset.type === 'image');
+      if (!allImages.length) return json(res, 400, { error: '当前文件源没有可分类的图片' });
       const active = [...jobs.values()].find((item) => item.sourceId === sourceId && item.kind === 'category' && ['queued', 'running'].includes(item.status));
-      if (active) return json(res, 202, { jobId: active.id, total: active.total, status: active.status, reused: true });
+      if (active) return json(res, 202, { jobId: active.id, total: active.total, status: active.status, reused: true, mode: active.mode || 'full' });
+      // mode=incremental（默认）只补跑新增/未分类的图片；mode=full 才重新分析全部图片
+      const requested = String(value.mode || '').toLowerCase();
+      let mode = requested === 'full' || value.force ? 'full' : 'incremental';
+      let images = allImages;
+      if (mode === 'incremental') {
+        const previous = await readCategories(sourceId);
+        const version = classifierVersion();
+        if (!previous || previous.version !== version) {
+          // 首次分类，或分类器版本变了导致旧结果不可信，增量自动升级为全量
+          mode = 'full';
+        } else {
+          const items = previous.items || {};
+          const manual = previous.manual || {};
+          images = allImages.filter((asset) => !items[asset.id] && !manual[asset.id]);
+          if (!images.length) return json(res, 200, { sourceId, mode: 'incremental', status: 'up-to-date', pending: 0, total: allImages.length });
+        }
+      }
       const jobId = id(`${sourceId}|category|${Date.now()}`);
-      const job = { id: jobId, sourceId, kind: 'category', total: images.length, processed: 0, errors: 0, status: 'queued', message: '智能分类已排队', startedAt: new Date().toISOString() };
+      const job = { id: jobId, sourceId, kind: 'category', mode, total: images.length, processed: 0, errors: 0, status: 'queued', message: mode === 'incremental' ? `增量识别 ${images.length} 张` : '智能分类已排队', startedAt: new Date().toISOString() };
       jobs.set(jobId, job);
-      runCategoryJob(job, images, sourceId).catch((error) => {
+      runCategoryJob(job, images, sourceId, { incremental: mode === 'incremental' }).catch((error) => {
         job.status = 'failed';
         job.error = error.message;
         job.message = `智能分类失败：${error.message}`;
         job.finishedAt = new Date().toISOString();
         apiLog(`  categories: failed source=${sourceId} ${error.message}\n`);
       });
-      apiLog(`  categories: start source=${sourceId} images=${images.length} job=${jobId}\n`);
-      return json(res, 202, { jobId, sourceId, total: images.length, status: job.status });
+      apiLog(`  categories: start source=${sourceId} mode=${mode} images=${images.length} job=${jobId}\n`);
+      return json(res, 202, { jobId, sourceId, mode, total: images.length, status: job.status });
     }
     if (req.method === 'POST' && url.pathname === '/api/categories/cancel') {
       const value = await body(req);
@@ -3230,7 +3467,8 @@ const server = http.createServer(async (req, res) => {
       const jobId = id(`${sourceId}|${Date.now()}|${Math.random()}`);
       const job = { id: jobId, sourceId, total: candidates.length, processed: 0, faces: 0, errors: 0, filterStats: emptyFilterStats(), current: '', message: '识别任务已排队', status: 'queued', startedAt: new Date().toISOString(), people: [] };
       jobs.set(jobId, job);
-      runRecognitionJob(job, candidates, value.includeFolderOnMatch ?? db.settings.includeFolderOnMatch).catch(async (error) => {
+      const includeFoldersForSource = value.includeFolderOnMatch ?? selectedSource?.includeFolderOnMatch ?? db.settings.includeFolderOnMatch;
+      runRecognitionJob(job, candidates, includeFoldersForSource).catch(async (error) => {
         job.status = 'failed'; job.error = error.message; job.message = `识别失败：${error.message}`; job.finishedAt = new Date().toISOString(); jobs.set(jobId, job);
         try {
           const latest = await loadDb();
