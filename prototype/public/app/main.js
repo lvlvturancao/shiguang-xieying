@@ -152,12 +152,20 @@
   let toolsOpen = settings.toolsOpen !== false;
   // 清晰度筛选：按短边判定，方便把低分辨率图片筛出来清理。
   const RES_LIMITS = { all: 0, sd: 720, fhd: 1080, qhd: 1440, uhd: 2160 };
-  let resFilter = pickOne(settings.resFilter, ['all', 'sd', 'fhd', 'qhd', 'uhd'], 'all');
+  const RES_MIN = { uhdplus: 2160 };
+  let resFilter = pickOne(settings.resFilter, ['all', 'sd', 'fhd', 'qhd', 'uhd', 'uhdplus'], 'all');
   let resJobId = null, resProgress = null;
   const assetDims = (asset) => (asset && asset.width > 0 && asset.height > 0 ? { w: Math.round(asset.width), h: Math.round(asset.height) } : null);
   const dimsText = (asset) => { const d = assetDims(asset); return d ? `${d.w}×${d.h}` : ''; };
   const shortSide = (asset) => { const d = assetDims(asset); return d ? Math.min(d.w, d.h) : 0; };
-  const resFilterActive = () => RES_LIMITS[resFilter] > 0;
+  // 低清档按「短边 < N」筛，最后一档反过来按「短边 ≥ 4K」筛高清。
+  const resMatch = (asset) => {
+    if (RES_MIN[resFilter]) return shortSide(asset) >= RES_MIN[resFilter];
+    const limit = RES_LIMITS[resFilter] || 0;
+    return !limit || (shortSide(asset) > 0 && shortSide(asset) < limit);
+  };
+  const resFilterActive = () => RES_LIMITS[resFilter] > 0 || Boolean(RES_MIN[resFilter]);
+  const resFilterText = () => (RES_MIN[resFilter] ? `≥${RES_MIN[resFilter] === 2160 ? '4K' : RES_MIN[resFilter] + 'p'}` : `${RES_LIMITS[resFilter]}p 以下`);
   // 智能分类：与人物识别并列的独立视图，只按图片内容归类，不做人物区分。
   const CATEGORY_KEYS = ['landscape', 'plant', 'food', 'animal', 'digital', 'person', 'selfie', 'group', 'anime', 'art', 'architecture', 'scan', 'receipt', 'card', 'qrcode', 'other'];
   const CATEGORY_LABELS = { landscape: '风景', plant: '植物', food: '美食', animal: '动物', digital: '数码', person: '人物', selfie: '自拍', group: '合影', anime: '二次元', art: '艺术', architecture: '建筑', scan: '文档扫描', receipt: '票据', card: '卡证', qrcode: '二维码', other: '其他' };
@@ -863,8 +871,7 @@
     const keyword = searchQuery.trim().toLowerCase();
     const rows = keyword ? base.filter(entry => String(entry.name).toLowerCase().includes(keyword)) : base;
     // 清晰度筛选只作用于文件；文件夹保留，方便继续往下钻。
-    const limit = RES_LIMITS[resFilter] || 0;
-    if (limit) return rows.filter(entry => entry.kind === 'folder' || (entry.asset && shortSide(entry.asset) > 0 && shortSide(entry.asset) < limit));
+    if (resFilterActive()) return rows.filter(entry => entry.kind === 'folder' || (entry.asset && resMatch(entry.asset)));
     return rows;
   }
 
@@ -1092,7 +1099,7 @@
     const entries = browseVisibleEntries(index);
     const node = index.map.get(browsePath);
     const keyword = searchQuery.trim();
-    const resNote = resFilterActive() ? ` · ${RES_LIMITS[resFilter]}p 以下，本目录筛出 ${entries.filter(entry => entry.kind !== 'folder').length} 个文件${resProbeRunning() ? '（读取中）' : ''}` : '';
+    const resNote = resFilterActive() ? ` · ${resFilterText()}，本目录筛出 ${entries.filter(entry => entry.kind !== 'folder').length} 个文件${resProbeRunning() ? '（读取中）' : ''}` : '';
     const meta = index.source ? (keyword ? `本目录匹配 ${entries.length} 项` : `${node ? node.count : 0} 项 · ${browsePath === '.' ? '根目录' : browsePath}`) + resNote : '';
     const metaEl = document.getElementById('browseMeta');
     if (metaEl) metaEl.textContent = meta;
@@ -2006,7 +2013,7 @@
         <button class="cb-toggle" type="button" data-tools-toggle aria-expanded="${toolsOpen}" title="${toolsOpen ? '收起视图与排序' : '展开视图与排序'}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 15l6-6 6 6"/></svg></button>
         <div class="cb-group" style="gap:6px${toolsOpen ? '' : ';display:none'}"><input id="browseSearch" type="text" value="${esc(searchQuery)}" placeholder="搜索" title="在当前目录按名称筛选（Ctrl+F）" style="width:158px;padding:6px 9px;border:1px solid var(--line);border-radius:8px;background:var(--panel);font-size:12.5px;outline:none">${searchQuery ? '<button class="btn" type="button" data-search-clear title="清除搜索">×</button>' : ''}</div>${toolsOpen ? browseToolsHtml() : ''}
         <div class="cb-group"><span class="cb-label">类型</span><div class="seg">${['all', 'image', 'video'].map(t => `<button class="${type === t ? 'active' : ''}" data-type="${t}">${t === 'all' ? '全部' : t === 'image' ? '图片' : '视频'}</button>`).join('')}</div></div>
-        <div class="cb-group"><span class="cb-label">清晰度</span><div class="seg res">${[['all', '全部', '不按清晰度筛选'], ['sd', '<720p', '短边低于 720p'], ['fhd', '<1080p', '短边低于 1080p'], ['qhd', '<1440p', '短边低于 1440p'], ['uhd', '<4K', '短边低于 4K']].map(([value, label, tip]) => `<button class="${resFilter === value ? 'active' : ''}" data-res="${value}" title="${tip}">${label}</button>`).join('')}</div>${resFilterActive() ? '<button class="btn" type="button" data-res-selectall title="选中当前筛选出的全部文件">全选筛出</button>' : ''}${resPendingCount() ? `<button class="btn" type="button" data-res-probe title="读取文件头补全分辨率信息">探测分辨率（${resPendingCount()}）</button>` : ''}<span class="badge file">文件级</span></div>`;
+        <div class="cb-group"><span class="cb-label">清晰度</span><div class="seg res">${[['all', '全部', '不按清晰度筛选'], ['sd', '<720p', '短边低于 720p'], ['fhd', '<1080p', '短边低于 1080p'], ['qhd', '<1440p', '短边低于 1440p'], ['uhd', '<4K', '短边低于 4K'], ['uhdplus', '≥4K', '短边 2160p 及以上']].map(([value, label, tip]) => `<button class="${resFilter === value ? 'active' : ''}" data-res="${value}" title="${tip}">${label}</button>`).join('')}</div>${resFilterActive() ? '<button class="btn" type="button" data-res-selectall title="选中当前筛选出的全部文件">全选筛出</button>' : ''}${resPendingCount() ? `<button class="btn" type="button" data-res-probe title="读取文件头补全分辨率信息">探测分辨率（${resPendingCount()}）</button>` : ''}<span class="badge file">文件级</span></div>`;
       updateNavButtons();
     } else if (view === 'media') {
       bar.innerHTML = `<div class="cb-group"><span class="cb-label">媒体类型筛选</span><div class="seg">${['all','image','video'].map(t => `<button class="${type === t ? 'active' : ''}" data-type="${t}">${t === 'all' ? '全部' : t === 'image' ? '图片' : '视频'}</button>`).join('')}</div></div>
@@ -3498,7 +3505,7 @@
     if (smartRunBtn) { event.stopPropagation(); startSmartRun(smartRunBtn.dataset.mode || 'incremental'); return; }
     if (event.target.closest('[data-act="smart-cancel"]')) { event.stopPropagation(); cancelSmartRun(); return; }
     const resSeg = event.target.closest('[data-res]');
-    if (resSeg) { event.stopPropagation(); resFilter = pickOne(resSeg.dataset.res, ['all', 'sd', 'fhd', 'qhd', 'uhd'], 'all'); saveSettings({ resFilter }); render(); return; }
+    if (resSeg) { event.stopPropagation(); resFilter = pickOne(resSeg.dataset.res, ['all', 'sd', 'fhd', 'qhd', 'uhd', 'uhdplus'], 'all'); saveSettings({ resFilter }); render(); return; }
     if (event.target.closest('[data-res-probe]')) { event.stopPropagation(); startResProbe(); return; }
     if (event.target.closest('[data-res-selectall]')) { event.stopPropagation(); selectFilteredEntries(); return; }
     if (event.target.closest('[data-act="dupe-quick"]')) { event.stopPropagation(); startDupeScan(false); return; }
