@@ -1,11 +1,12 @@
 {
   "name": "shiguang-xieying",
   "productName": "拾光撷影",
-  "version": "0.0.6",
+  "version": "0.1.0",
   "private": true,
   "description": "拾光撷影 · 本地图片视频管理与智能分类工作台",
   "main": "main.cjs"
 }
+
 
 
 
