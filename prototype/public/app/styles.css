@@ -746,8 +746,9 @@ select{font-size:12px;padding:6px 9px;border:1px solid var(--line);border-radius
 
 
 /* ===== 本库校准 ===== */
-.calib-cta{gap:6px}
-.calib-cta svg{flex:none}
+.cb-check{display:inline-flex;align-items:center;gap:5px;font-size:12.5px;color:var(--ink-2);cursor:pointer;white-space:nowrap}
+.cb-check input{margin:0;cursor:pointer}
+.calib-cta{gap:6px}.calib-cta svg{flex:none}
 .calib-body{margin-top:14px;font-size:12.5px;color:var(--ink-2)}
 .calib-status{display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--ink);margin-bottom:12px}
 .calib-status .dot{width:8px;height:8px;border-radius:50%;background:var(--line-2);flex:none}

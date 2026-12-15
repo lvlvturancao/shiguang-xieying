@@ -248,13 +248,8 @@
       const count = assets.length, videos = assets.filter(a => a.type === 'video').length;
       const firstAsset = assets[0];
       const thumb = firstAsset ? mediaUrl('thumbnail', firstAsset) : '';
-      const includeFolder = Boolean(source.includeFolderOnMatch ?? db.settings?.includeFolderOnMatch);
       return `<div class="source-card ${activeSource === source.id ? 'active' : ''}" data-source="${esc(source.id)}">
         <div class="source-top"><div class="source-ico">${thumb ? `<img src="${esc(thumb)}" alt="" onerror="this.style.display='none'">` : ''}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 5h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1z"/><circle cx="9" cy="9" r="1.6"/><path d="M3 15l5-4 4 3 4-3 5 4"/></svg></div><div><div class="source-name"><span>${esc(source.label || source.path)}</span><span class="count">${count} 项${videos ? ` · ${videos} 视频` : ''}</span></div><div class="source-path">${esc(source.path)}</div></div></div>
-        <div class="source-extra">
-          <label class="src-opt" title="${esc(FOLDER_OPT_TIP)}"><input type="checkbox" data-src-include="${esc(source.id)}"${includeFolder ? ' checked' : ''}><span>识别命中后把所在文件夹<br>记进该人物</span></label>
-          <button class="src-info" type="button" data-src-info="${esc(source.id)}" title="${esc(FOLDER_OPT_TIP)}" aria-label="说明">i</button>
-        </div>
         <div class="source-actions"><button class="sourceRescan" data-source="${esc(source.id)}">重新扫描</button><button class="removeSource" data-source="${esc(source.id)}">移除</button></div>
       </div>`;
     }).join('') : '<div class="sub">还没有文件源，请选择一个文件夹。</div>';
@@ -2030,6 +2025,12 @@
       const allPeople = personRecords().filter(personInSource);
       const ignoredCount = allPeople.filter(personIgnored).length;
       const filteredVisible = personFaceFilter ? allPeople.filter(person => !personIgnored(person) && (person.faceCount || 0) < personFaceFilter).length : 0;
+      // 「识别命中后把所在文件夹记进该人物」是人物识别的选项，放在这个视图的视图栏里，跟随当前文件源保存。
+      const srcObj = activeSourceObj();
+      const includeFolder = Boolean(srcObj?.includeFolderOnMatch ?? db.settings?.includeFolderOnMatch);
+      const folderOptHtml = srcObj && srcObj.kind !== 'organized-category'
+        ? `<div class="cb-group"><label class="cb-check" title="${esc(FOLDER_OPT_TIP)}"><input type="checkbox" data-src-include="${esc(srcObj.id)}"${includeFolder ? ' checked' : ''}><span>记录命中文件夹</span></label><button class="src-info" type="button" data-src-info="${esc(srcObj.id)}" title="${esc(FOLDER_OPT_TIP)}" aria-label="说明">i</button></div>`
+        : '';
       bar.innerHTML = `
         <button class="cb-toggle" type="button" data-tools-toggle aria-expanded="${toolsOpen}" title="${toolsOpen ? '收起视图与排序' : '展开视图与排序'}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 15l6-6 6 6"/></svg></button>
         <div class="cb-group" style="gap:6px${toolsOpen ? '' : ';display:none'}"><input id="personSearch" type="text" value="${esc(personQuery)}" placeholder="搜索人物名（Ctrl+F）" title="按人物名筛选候选" style="width:158px;padding:6px 9px;border:1px solid var(--line);border-radius:8px;background:var(--panel);font-size:12.5px;outline:none">${personQuery ? '<button class="btn" type="button" data-person-search-clear title="清除搜索">×</button>' : ''}</div>${toolsOpen ? `
@@ -2038,7 +2039,7 @@
         <div class="cb-group"><span class="cb-label">类型</span><div class="seg">${['all', 'image', 'video'].map(t => `<button type="button" data-ptype="${t}" class="${peopleType === t ? 'active' : ''}" title="${t === 'all' ? '显示全部图片和视频' : `只看${t === 'image' ? '图片' : '视频'}，人物与素材都按这个类型筛选`}">${t === 'all' ? '全部' : t === 'image' ? '图片' : '视频'}</button>`).join('')}</div></div>
         <div class="cb-group"><span class="cb-label">过滤路人</span><select id="personFaceFilter"><option value="0" ${personFaceFilter === 0 ? 'selected' : ''}>全部候选</option><option value="2" ${personFaceFilter === 2 ? 'selected' : ''}>隐藏 1 张人脸</option><option value="3" ${personFaceFilter === 3 ? 'selected' : ''}>隐藏 2 张以内</option><option value="5" ${personFaceFilter === 5 ? 'selected' : ''}>隐藏 4 张以内</option></select></div>
         <div class="cb-group">${personFaceFilter ? `<button class="btn" id="ignoreFilteredPeople" type="button">忽略过滤掉的 ${filteredVisible} 个候选</button>` : ''}<button class="btn primary" id="organizeAll" type="button">一键整理</button><button class="btn" id="supplementVideos" type="button" title="只识别视频里的人物，并增量并入现有分组，不会重排或改名已有分组">补全视频人物</button><button class="btn${personSelectMode ? ' active' : ''}" type="button" data-person-multi>${personSelectMode ? '完成选择' : '选择'}</button>${selectedMergePeople.size > 0 ? `<button class="btn" id="mergePeopleBtn" type="button" ${selectedMergePeople.size < 2 ? 'disabled' : ''}>合并选中（${selectedMergePeople.size}）</button>` : ''}<span class="badge person">人物级</span></div>${ignoredCount ? `<div class="cb-group"><button class="btn toggleIgnored" type="button">${showIgnoredPeople ? '隐藏已忽略' : '显示已忽略'}（${ignoredCount}）</button></div>` : ''}
-        <div class="cb-group" style="margin-left:auto">${personRunHtml('primary')}</div>`;
+        <div class="cb-group" style="margin-left:auto">${folderOptHtml}${personRunHtml('primary')}</div>`;
     } else if (view === 'smart') {
       const running = !!(smartProgress && ['queued', 'running'].includes(smartProgress.status));
       if (smartCategory) {
