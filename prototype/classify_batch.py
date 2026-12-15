@@ -54,6 +54,22 @@ RAW_EXT = (".cr2", ".cr3", ".nef", ".arw", ".dng", ".raf", ".rw2", ".orf", ".pef
 SCALE = float(os.environ.get("SGY_CLIP_SCALE", "22"))       # 余弦相似度→概率的温度
 ABS_MIN = float(os.environ.get("SGY_CLIP_ABS", "0.12"))     # 最高类别概率下限
 MARGIN = float(os.environ.get("SGY_CLIP_MARGIN", "0.02"))   # 与第二名的概率差下限
+# 大类（风景这类“一整个画面都是它”的类别）第二名常常是建筑/植物，概率差天然很小。
+# 给这类单独放宽差距门槛，避免明明是高置信风景却因为多了一个“建筑”候选掉进其它。
+MARGIN_BY_CLASS = {
+    "landscape": float(os.environ.get("SGY_LANDSCAPE_MARGIN", "0.006")),
+    # 动画截图的“二次元”分常常只比美食/数码高一点点，差距门槛单独放宽
+    "anime": float(os.environ.get("SGY_ANIME_DECIDE_MARGIN", "0.01")),
+}
+# 风景是“整幅画面都是它”的大类，绝对分天然偏低（画面里同时有建筑/植物/人，概率被摊薄）。
+# 实测把门槛降到 0.10（乘 CLASS_FACTOR 后约 0.067）这一档，抽检正确率仍有八成以上，
+# 因此单独给它一个更低的绝对门槛，其余类别沿用 ABS_MIN。
+ABS_BY_CLASS = {
+    "landscape": float(os.environ.get("SGY_LANDSCAPE_ABS", "0.10")),
+}
+# 低分风景兜底时，画面太暗的（舞台、夜间霓虹、烟花）多不是风景，退回“其他”。
+LAND_DARK_CUT = float(os.environ.get("SGY_LAND_DARK_CUT", "0.085"))
+LAND_DARK_LEVEL = float(os.environ.get("SGY_LAND_DARK_LEVEL", "42"))
 OTHER_MIN = float(os.environ.get("SGY_CLIP_OTHER", "0.40"))  # “其它”概率达到该值即判其它
 RULE_GATE = float(os.environ.get("SGY_RULE_GATE", "0.20"))   # 视觉规则生效所需的类别先验
 QR_GATE = float(os.environ.get("SGY_QR_GATE", "0.10"))       # 仅检测到结构时二维码所需先验
@@ -63,6 +79,10 @@ FACE_PRIOR = float(os.environ.get("SGY_FACE_PRIOR", "0.08"))  # 人脸提升所�
 SELFIE_FACE_MIN = float(os.environ.get("SGY_SELFIE_FACE_MIN", "0.05"))   # 判定自拍要求的人脸占比
 SELFIE_CLIP_MIN = float(os.environ.get("SGY_SELFIE_CLIP_MIN", "0.24"))   # 判定自拍要求的 CLIP 概率
 ANIMAL_FACE_MAX = float(os.environ.get("SGY_ANIMAL_FACE_MAX", "0.05"))   # 画面有人脸时不当动物
+ANIME_FACE_MAX = float(os.environ.get("SGY_ANIME_FACE_MAX", "0.22"))     # 人脸占比超过该值时不认二次元（画出来的脸也会被检出）
+ANIME_GAP = float(os.environ.get("SGY_ANIME_GAP", "0.058"))               # 二次元要明显压过“真人/自拍/合影”，否则是真人照片被画风吸附
+ANIME_STRONG = float(os.environ.get("SGY_ANIME_STRONG", "0.15"))         # 二次元分数达到该值即使全是大脸也认（动画近景）
+ANIME_RIVAL = float(os.environ.get("SGY_ANIME_RIVAL", "0.13"))           # 二次元分数达到该值就当作“画”，人脸/纸张/合影规则不再改写结论
 OTHER_ALPHA = float(os.environ.get("SGY_OTHER_ALPHA", "0.35"))  # “其它”里最强负样本的权重
 
 # 卡证/二维码/票据是“高精度优先”的类别：宁可漏一点，也不要把风景照、墙面、书本塞进去。
@@ -74,14 +94,14 @@ GUARD = {
     "receipt": float(os.environ.get("SGY_RECEIPT_MIN", "0.28")),
     "animal": float(os.environ.get("SGY_ANIMAL_MIN", "0.24")),
     "group": float(os.environ.get("SGY_GROUP_MIN", "0.26")),
-    "anime": float(os.environ.get("SGY_ANIME_MIN", "0.32")),
+    "anime": float(os.environ.get("SGY_ANIME_MIN", "0.10")),
     "art": float(os.environ.get("SGY_ART_MIN", "0.28")),
     "architecture": float(os.environ.get("SGY_ARCH_MIN", "0.28")),
     "scan": float(os.environ.get("SGY_SCAN_MIN", "0.26")),
 }
 GUARD_MARGIN_BY_CLASS = {
     "animal": float(os.environ.get("SGY_ANIMAL_MARGIN", "0.04")),
-    "anime": float(os.environ.get("SGY_ANIME_MARGIN", "0.06")),
+    "anime": float(os.environ.get("SGY_ANIME_MARGIN", "0.005")),
     "art": float(os.environ.get("SGY_ART_MARGIN", "0.05")),
     "architecture": float(os.environ.get("SGY_ARCH_MARGIN", "0.05")),
     "scan": float(os.environ.get("SGY_SCAN_MARGIN", "0.04")),
@@ -101,14 +121,20 @@ PERSON_GUARD_FACE = float(os.environ.get("SGY_PERSON_GUARD_FACE", "0.13"))     #
 PERSON_GUARD_MIN = float(os.environ.get("SGY_PERSON_GUARD", "0.20"))           # 无人脸时的守卫门槛
 PERSON_MARGIN = float(os.environ.get("SGY_PERSON_MARGIN", "0.02"))             # 人物与第二名的最小差距
 GUARD_MARGIN = float(os.environ.get("SGY_GUARD_MARGIN", "0.05"))          # 与第二名的概率差
+# 守卫否掉第一候选后允许降级的大类：只放“整幅画面都是它”的风景，
+# 否则弱分的食物/数码会把无关照片捡走（实测出现过乌龟、水葫芦被当美食）。
+FALLBACK_CLASSES = {"landscape"}
 CARD_STRUCT_MIN = float(os.environ.get("SGY_CARD_STRUCT_MIN", "0.26"))    # 有卡片比例证据时的 CLIP 门槛
 RECEIPT_STRUCT_MIN = float(os.environ.get("SGY_RECEIPT_STRUCT_MIN", "0.25"))  # 有白纸文本证据时的门槛
 SCAN_STRUCT_MIN = float(os.environ.get("SGY_SCAN_STRUCT_MIN", "0.22"))    # 有白纸文本版面证据时的门槛
 QR_STRUCT_MIN = float(os.environ.get("SGY_QR_STRUCT_MIN", "0.35"))        # 仅检测到二维码结构时的门槛
 
 PROMPTS = {
+    # 风景 = “大场景/户外景致”，含自然风光与城市景观、街景、夜景。
+    # 旧版全是具体地貌（雪山、瀑布、沙丘），结果大量普通观光照、城市夜景、公园小景
+    # 被建筑/植物挤掉，最后掉进“其他”。这里补上通用构图提示词，让类的“方向”更宽。
     "landscape": [
-        "a landscape photograph of mountains and a lake",
+        "a wide landscape photograph of mountains and a lake",
         "a photo of the sea, waves and a sandy beach",
         "a photo of a sunset or sunrise sky over scenery",
         "a photo of a snow covered mountain",
@@ -119,20 +145,31 @@ PROMPTS = {
         "a photo of a river running through a valley",
         "a photo of a lake with boats",
         "a photo of a park with a lake and trees",
-        "a photo of a scenic mountain path",
+        "a photo of a scenic mountain road",
         "a wide shot of countryside fields",
         "a photo of a night sky full of stars",
         "a photo of a tree lined road in autumn",
         "a travel photo of an outdoor scenic spot",
         "a photo of a park or garden path",
-        "a photo of a hillside covered with trees",
         "a photo of a rocky coastline and waves",
-        "a photo of a green field under a blue sky",
         "a photo of a valley with mist",
         "a photo of a scenic lookout point",
-        "a photo of a beach with people far away",
         "a photo of a winding mountain road",
         "a photo of a lake reflecting the sky",
+        "a wide outdoor view of a city skyline across the water",
+        "a photo of a street scene in a town with trees on both sides",
+        "a photo of a city at night with lights and reflections",
+        "a photo of a bridge over a river at dusk",
+        "a photo of a cloudy sky over a city or fields",
+        "a photo of a snow covered street and houses",
+        "a photo of a riverside promenade with willow trees",
+        "a photo of a temple or pavilion seen from a distance",
+        "a panoramic view overlooking a city from a viewpoint",
+        "a photo of a rural village surrounded by mountains",
+        "a photo of a beach with people far away in the distance",
+        "a wide view of an outdoor tourist attraction",
+        "a photo of a park lawn with trees and a walkway",
+        "a photo of a scenic riverside with flowers",
     ],
     "plant": [
         "a close-up photo of a single flower",
@@ -266,6 +303,15 @@ PROMPTS = {
         "a cartoon drawing of a character with big eyes",
         "an illustration of a game character with vivid colors",
         "a 2D animation frame with a drawn character",
+        "a pixiv style anime illustration of a girl",
+        "an anime wallpaper with a character and a colorful background",
+        "a visual novel CG illustration of an anime character",
+        "a chibi anime character drawing",
+        "a hand drawn manga sketch with line art",
+        "an anime screenshot with cel shading and subtitles",
+        "a light novel cover illustration of an anime girl",
+        "an anime character with large eyes and colorful hair",
+        "a cartoon illustration with bold outlines and flat colors",
     ],
     "art": [
         "a photograph of a stone or bronze sculpture",
@@ -280,18 +326,18 @@ PROMPTS = {
         "a photograph of a calligraphy or ink painting work",
     ],
     "architecture": [
-        "a photograph of a modern building facade with windows",
-        "a photograph of a skyscraper or office tower",
+        "a close-up photograph of a building facade filling the frame",
+        "a photograph of a skyscraper towering over the street",
         "a photograph of a Chinese traditional building with carved eaves",
         "a photograph of a temple hall with red columns and tiled roof",
         "a photograph of a house exterior with a roof",
-        "a photograph of a city street with buildings on both sides",
-        "an aerial view of a city skyline",
         "a photograph of a building entrance with steps and pillars",
         "a photograph of a bridge or overpass structure",
         "a photograph of an old town alley with brick walls",
         "a photograph of a pavilion or pagoda",
         "a photograph of a building under construction",
+        "an interior photo of a lobby, hall or staircase",
+        "a photograph of a single house or apartment block",
     ],
 }
 
@@ -316,10 +362,10 @@ NEGATIVES = [
     "a photo of a stage performance with costumes",
     "a photo of a plain wall or ceiling corner",
     "a photo of a restaurant interior with people sitting",
-    "an anime illustration or cartoon character drawing",
     "a cartoon mascot costume character",
     "a photo of a group of people posing together",
     "a photo of a doll, figurine or collectible toy",
+    "a photo of a computer desktop or software window",
 ]
 
 NAMES = list(PROMPTS)
@@ -327,7 +373,7 @@ NAMES = list(PROMPTS)
 # 这样新增类别时不用重新手调 ABS_MIN / GUARD 这些门槛。
 CLASS_FACTOR = 10.0 / max(1, len(NAMES))
 PROMPT_VERSION = hashlib.sha1(
-    json.dumps({"p": PROMPTS, "n": NEGATIVES, "v": 2}, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    json.dumps({"p": PROMPTS, "n": NEGATIVES, "v": 3}, sort_keys=True, ensure_ascii=False).encode("utf-8")
 ).hexdigest()[:12]
 CACHE = DATA / "clip-text-prototypes-v2.json"
 
@@ -579,6 +625,14 @@ class Rules:
         big = sum(1 for area in areas if area / frame >= GROUP_FACE_MIN)
         return biggest / frame, len(areas), biggest / max(1e-6, sum(areas)), big, sum(areas) / frame
 
+    def brightness(self, image):
+        """整幅画面的平均亮度（0~255），用来把舞台、夜间霓虹这类“暗场”排除在风景之外。"""
+        height, width = image.shape[:2]
+        scale = 240 / max(height, width)
+        small = cv2.resize(image, (max(1, int(width * scale)), max(1, int(height * scale)))) if scale < 1 else image
+        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+        return float(gray.mean())
+
     def face_ratio(self, image):
         if self.faces is None:
             return 0.0
@@ -625,17 +679,51 @@ def probabilities(feature, protos, negatives, scale=None, other_min=None):
     return probs[:-1], float(probs[-1])
 
 
+def _passes(name, prior, runner):
+    """某一类“自己够格”的条件：绝对分过门槛 + 与它后面那一名的差距过门槛。"""
+    floor = ABS_BY_CLASS.get(name, ABS_MIN)
+    if name in GUARD:
+        floor = max(floor, GUARD[name])
+    if prior < floor * CLASS_FACTOR:
+        return False
+    need = MARGIN_BY_CLASS.get(name, MARGIN)
+    if name in GUARD:
+        need = max(need, GUARD_MARGIN_BY_CLASS.get(name, GUARD_MARGIN))
+    return (prior - runner) >= need * CLASS_FACTOR
+
+
+def rerank(class_probs, exclude=(), walk=False):
+    """挑一个够格的类别。
+
+    walk=False：只看“排除后排名第一”的那个（原来的行为）。
+    walk=True：按分数往下走，谁先够格就认谁——用在“第一名被否掉/只差一点没拉开”的场景。
+    """
+    ranked = [int(i) for i in np.argsort(class_probs)[::-1] if NAMES[int(i)] not in exclude]
+    if not ranked:
+        return None
+    for pos, idx in enumerate(ranked if walk else ranked[:1]):
+        prior = float(class_probs[idx])
+        rest = [float(class_probs[j]) for j in ranked[pos + 1:]]
+        runner = rest[0] if rest else 0.0
+        if _passes(NAMES[idx], prior, runner):
+            return NAMES[idx], round(prior, 4)
+    return None
+
+
 def decide(feature, protos, negatives):
     """返回 (类别, 概率, 来源)。"""
     class_probs, other_prob = probabilities(feature, protos, negatives)
-    order = np.argsort(class_probs)[::-1]
-    best, second = int(order[0]), int(order[1])
-    best_p, second_p = float(class_probs[best]), float(class_probs[second])
+    best_p = float(class_probs.max())
     if other_prob >= OTHER_MIN and other_prob >= best_p:
         return "other", round(other_prob, 4), "clip"
-    if best_p < ABS_MIN * CLASS_FACTOR or (best_p - second_p) < MARGIN * CLASS_FACTOR:
+    picked = rerank(class_probs)
+    if picked is None:
+        # 第一名没够格时，只让“整幅画面都是它”的大类（风景）兜底，
+        # 否则弱分的数码/植物会把无关照片捡走。
+        picked = rerank(class_probs, set(NAMES) - FALLBACK_CLASSES, walk=True)
+    if picked is None:
         return "other", round(best_p, 4), "clip"
-    return NAMES[best], round(best_p, 4), "clip"
+    return picked[0], picked[1], "clip"
 
 
 def main():
@@ -671,17 +759,22 @@ def main():
             card_struct = qr == 0 and rules.card_like(image)
             paper_struct = qr == 0 and rules.paper_like(image)
             ratio, face_count, face_share, big_faces, face_area = rules.face_stats(image)
+            # 二次元优先：画出来的脸也会被 YuNet 检出，还会被“纸张/合影”这类结构规则误抢。
+            # 只有“像画、而且明显比真人更像”时才成立，避免真人写真被画风吸附后反被这些规则否掉。
+            anime_p = float(class_probs[NAMES.index("anime")])
+            human_p = max(float(class_probs[NAMES.index(k)]) for k in ("person", "selfie", "group"))
+            looks_drawn = anime_p >= ANIME_RIVAL and (anime_p - human_p) >= ANIME_GAP
             if qr == 2:
                 label, score, source = "qrcode", 0.99, "qr"
             elif qr == 1 and class_probs[qr_i] >= QR_STRUCT_MIN * CLASS_FACTOR:
                 label, score, source = "qrcode", 0.9, "qr"
             elif card_struct and class_probs[card_i] >= CARD_STRUCT_MIN * CLASS_FACTOR:
                 label, score, source = "card", 0.9, "rule"
-            elif paper_struct and class_probs[receipt_i] >= RECEIPT_STRUCT_MIN * CLASS_FACTOR and class_probs[receipt_i] >= class_probs[scan_i]:
+            elif paper_struct and not looks_drawn and class_probs[receipt_i] >= RECEIPT_STRUCT_MIN * CLASS_FACTOR and class_probs[receipt_i] >= class_probs[scan_i]:
                 label, score, source = "receipt", 0.9, "rule"
-            elif paper_struct and class_probs[scan_i] >= SCAN_STRUCT_MIN * CLASS_FACTOR:
+            elif paper_struct and not looks_drawn and class_probs[scan_i] >= SCAN_STRUCT_MIN * CLASS_FACTOR:
                 label, score, source = "scan", 0.9, "rule"
-            elif GROUP_FACES_MIN <= big_faces <= GROUP_FACES_MAX and face_area >= GROUP_AREA_MIN:
+            elif GROUP_FACES_MIN <= big_faces <= GROUP_FACES_MAX and face_area >= GROUP_AREA_MIN and not looks_drawn:
                 # 合影：画面里真的有两张以上够大的人脸，且不是演唱会那种一堆小脸
                 label, score, source = "group", 0.9, "face"
             elif label in GUARD:
@@ -692,7 +785,7 @@ def main():
                 ranked = list(np.argsort(class_probs)[::-1])
                 if label == "selfie" or (selfie_p >= FACE_PRIOR and ranked.index(selfie_i) < 3):
                     # 自拍只认“真人的单张近脸”：动漫、雕塑、合影（多张脸）都不算
-                    ok_face = ratio >= FACE_MIN and big_faces == 1 and face_share >= 0.70
+                    ok_face = ratio >= FACE_MIN and big_faces == 1 and face_share >= 0.70 and not looks_drawn
                     # 对镜自拍：全身入镜、脸只占画面很小一块，但画面里只有一张脸且 CLIP 自拍排第一。
                     mirror_selfie = (face_count == 1 and face_share >= 0.60 and selfie_p >= SELFIE_CLIP_MIN * CLASS_FACTOR
                                      and ranked.index(selfie_i) == 0)
@@ -714,17 +807,21 @@ def main():
             person_p = float(class_probs[person_i])
             person_rank = int((class_probs > person_p).sum()) + 1
             face_hint = face_count >= 1 and face_area >= PERSON_FACE_HINT_AREA and ratio >= FACE_MIN
-            if source == "clip" and label not in ("person", "selfie", "group", "art", "anime") and face_hint \
+            if source == "clip" and label not in ("person", "selfie", "group", "art", "anime") and face_hint and not looks_drawn \
                     and person_rank <= 2 and person_p >= PERSON_FACE_PRIOR * CLASS_FACTOR:
                 label, score, source = "person", round(max(person_p, 0.3), 4), "face"
             # 人物自己的守卫：有脸时门槛更低，没脸时按严格门槛；都要和第二名拉开差距。
-            if source == "clip" and label == "person":
+            if source == "clip" and label == "person" and not looks_drawn:
                 # 自拍、合影与人物同属“人物”页的全集，不互相作为守卫的竞争者
                 umbrella = [NAMES.index(k) for k in ("person", "selfie", "group")]
                 runner_up = float(np.max(np.delete(class_probs, umbrella)))
                 need = (PERSON_GUARD_FACE if face_hint else PERSON_GUARD_MIN) * CLASS_FACTOR
                 if person_p < need or (person_p - runner_up) < PERSON_MARGIN * CLASS_FACTOR:
-                    label, score, source = "other", round(person_p, 4), "clip"
+                    alt = rerank(class_probs, set(NAMES) - FALLBACK_CLASSES)
+                    if alt:
+                        label, score, source = alt[0], alt[1], "clip"
+                    else:
+                        label, score, source = "other", round(person_p, 4), "clip"
             # 统一守卫：纯 CLIP 的受控类结果必须明显占优；卡证和二维码基本不接受“没证据”的情况
             if source == "clip" and label in GUARD:
                 prior = float(class_probs[NAMES.index(label)])
@@ -735,12 +832,29 @@ def main():
                     # 画面里有明显人脸时（合影、动物园到此一游）不当动物
                     reject = ratio > ANIMAL_FACE_MAX
                 if label == "anime" and not reject:
-                    # 二次元是画出来的：画面里检测到真人脸就不是
-                    reject = face_count > 0 and ratio > 0.012
+                    # 二次元的“脸”也会被 YuNet 检出来，所以不能一检到脸就否掉；
+                    # 只有画面里是一张很大的真人脸、且二次元分数不高时，才认为不是画。
+                    reject = face_count > 0 and ratio > ANIME_FACE_MAX and anime_p < ANIME_STRONG
+                if label == "anime" and not reject:
+                    # 真人照片（尤其是皮肤光滑的写真、封面）常被“动漫女孩”提示词吸到 0.10~0.15，
+                    # 要求二次元明显压过人物/自拍/合影才认。
+                    human = max(float(class_probs[NAMES.index(k)]) for k in ("person", "selfie", "group"))
+                    reject = (prior - human) < ANIME_GAP
                 if reject:
-                    label, score, source = "other", round(prior, 4), "clip"
+                    # 受守卫的类被否掉后，允许继续往“不需要硬证据”的大类（风景/植物/美食等）降级
+                    alt = rerank(class_probs, set(NAMES) - FALLBACK_CLASSES)
+                    if alt:
+                        label, score, source = alt[0], alt[1], "clip"
+                    else:
+                        label, score, source = "other", round(prior, 4), "clip"
+            # 风景兜底只对“确实像风景”的暗场网开一面：低分 + 画面明显偏暗 → 退回其他
+            if label == "landscape" and source == "clip" and score < LAND_DARK_CUT and rules.brightness(image) < LAND_DARK_LEVEL:
+                label, score, source = "other", round(score, 4), "clip"
             emit({"i": index, "c": label, "s": score, "r": source})
         except Exception:
+            if os.environ.get("SGY_DEBUG"):
+                import traceback
+                traceback.print_exc()
             emit({"i": index, "err": "fail"})
 
     with ThreadPoolExecutor(max_workers=max(1, threads)) as pool:
