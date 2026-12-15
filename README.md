@@ -84,7 +84,7 @@ powershell -ExecutionPolicy Bypass -File build-portable.ps1 -Zip # 便携版 + �
 | `prototype/public/` | 前端页面、样式与脚本 |
 | `prototype/*.py` | 人脸、分类、重复扫描、预览等推理脚本 |
 | `desktop/` | Electron 外壳与打包脚本 |
-| `docs/` | 需求、技术方案、原型与验收文档 |
+| `docs/` | 需求、技术方案、人物识别与智能分类的流程策略、原型与验收文档 |
 | `prototype/data/` | 开发态运行时数据（索引、缩略图、人脸缓存），不入库；打包后运行在安装根 `data\` |
 
 ## 隐私
