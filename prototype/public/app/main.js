@@ -96,7 +96,6 @@
     peopleType = pickOne(settings.peopleType, ['all', 'image', 'video'], 'all');
     peopleDensity = pickOne(settings.peopleDensity, ['compact', 'normal', 'comfy'], 'normal');
     toolsOpen = settings.toolsOpen !== false;
-    searchScope = pickOne(settings.browseSearchScope, ['dir', 'source'], 'dir');
     listColWidths = { ...(settings.listColWidths || {}) };
     layoutLeft = clampColWidth(settings.layoutLeft, 190, 560, 258);
     layoutRight = clampColWidth(settings.layoutRight, 240, 680, 320);
@@ -168,7 +167,8 @@
   // 重复清理：不预扫描，点按钮才分析；keeps 记录每组用户指定的保留项，skips 记录被用户取消勾选的文件
   let dupeData = null, dupeJobId = null, dupeProgress = null, dupeKeeps = new Map(), dupeSkips = new Set(), dupeForced = new Set(), dupeLimit = 30, dupeType = 'all';
   let dupeDelete = null, dupeDeleteTimer = null;
-  let searchQuery = '', searchScope = pickOne(settings.browseSearchScope, ['dir', 'source'], 'dir'), personQuery = '';
+  // 搜索固定只看当前目录，想搜别处就自己进那个目录；不再做范围切换。
+  let searchQuery = '', personQuery = '';
   let navStack = [], navPos = -1, navQuiet = false;
   let clipboard = null, lastIssueDetail = null;
   let diskDirs = new Map(), diskDirsVersion = 0, diskDirsLoading = new Set(), lastDiskSourceKey = null, diskDirsPendingRedraw = false;
@@ -859,13 +859,12 @@
   }
 
   function browseVisibleEntries(index) {
-    const base = searchQuery && searchScope === 'source' ? browseAllEntries(index) : browseEntries(index);
+    const base = browseEntries(index);
     const keyword = searchQuery.trim().toLowerCase();
-    let rows = keyword ? base.filter(entry => String(entry.name).toLowerCase().includes(keyword)) : base;
+    const rows = keyword ? base.filter(entry => String(entry.name).toLowerCase().includes(keyword)) : base;
     // 清晰度筛选只作用于文件；文件夹保留，方便继续往下钻。
     const limit = RES_LIMITS[resFilter] || 0;
-    if (limit) rows = rows.filter(entry => entry.kind === 'folder' || (entry.asset && shortSide(entry.asset) > 0 && shortSide(entry.asset) < limit));
-    if (keyword && searchScope === 'source') return rows.sort(browseCompare);
+    if (limit) return rows.filter(entry => entry.kind === 'folder' || (entry.asset && shortSide(entry.asset) > 0 && shortSide(entry.asset) < limit));
     return rows;
   }
 
@@ -1094,7 +1093,7 @@
     const node = index.map.get(browsePath);
     const keyword = searchQuery.trim();
     const resNote = resFilterActive() ? ` · ${RES_LIMITS[resFilter]}p 以下，本目录筛出 ${entries.filter(entry => entry.kind !== 'folder').length} 个文件${resProbeRunning() ? '（读取中）' : ''}` : '';
-    const meta = index.source ? (keyword ? `匹配 ${entries.length} 项 · ${searchScope === 'source' ? '当前文件源' : '当前目录'}` : `${node ? node.count : 0} 项 · ${browsePath === '.' ? '根目录' : browsePath}`) + resNote : '';
+    const meta = index.source ? (keyword ? `本目录匹配 ${entries.length} 项` : `${node ? node.count : 0} 项 · ${browsePath === '.' ? '根目录' : browsePath}`) + resNote : '';
     const metaEl = document.getElementById('browseMeta');
     if (metaEl) metaEl.textContent = meta;
     content.className = 'browse';
@@ -1102,7 +1101,7 @@
     if (!entries.length) {
       const hidden = node && (node.files.length + node.children.length) > 0;
       const hint = hidden ? `当前筛选条件把这里的 ${node.count} 项都挡住了，把类型或清晰度切回“全部”试试。` : '这个目录下还没有被索引的媒体。';
-      content.innerHTML = keyword ? `<div class="empty">没有名称包含“${esc(keyword)}”的${searchScope === 'source' ? '文件或文件夹' : '条目'}，可切换到“全部文件源”再试。</div>` : `<div class="empty">${hint}</div>`;
+      content.innerHTML = keyword ? `<div class="empty">当前目录里没有名称包含“${esc(keyword)}”的条目；搜索只作用于当前目录，可进入上级或其他文件夹再搜。</div>` : `<div class="empty">${hint}</div>`;
       renderBrowseSelbar(); return;
     }
     renderEntryCollection(content, entries);
@@ -2005,7 +2004,7 @@
       bar.innerHTML = `
         <div class="cb-group" style="${toolsOpen ? 'flex:1 1 100%' : 'flex:1 1 0;min-width:120px'};border-right:none;padding-right:0;gap:8px;min-width:0;overflow:hidden"><button class="btn" type="button" data-nav="-1" title="后退（Alt+←）">←</button><button class="btn" type="button" data-nav="1" title="前进（Alt+→）">→</button><div class="bcrumb" id="browseCrumbs" style="overflow:hidden;flex-wrap:nowrap"></div><span class="bmeta" id="browseMeta" style="${toolsOpen ? '' : 'display:none'}"></span></div>
         <button class="cb-toggle" type="button" data-tools-toggle aria-expanded="${toolsOpen}" title="${toolsOpen ? '收起视图与排序' : '展开视图与排序'}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 15l6-6 6 6"/></svg></button>
-        <div class="cb-group" style="gap:6px${toolsOpen ? '' : ';display:none'}"><input id="browseSearch" type="text" value="${esc(searchQuery)}" placeholder="搜索名称（Ctrl+F）" title="按名称筛选；可按当前目录或整个文件源搜索" style="width:158px;padding:6px 9px;border:1px solid var(--line);border-radius:8px;background:var(--panel);font-size:12.5px;outline:none">${searchQuery ? '<button class="btn" type="button" data-search-clear title="清除搜索">×</button>' : ''}<button class="btn" type="button" data-search-scope title="切换搜索范围">${searchScope === 'source' ? '当前文件源' : '当前目录'}</button></div>${toolsOpen ? browseToolsHtml() : ''}
+        <div class="cb-group" style="gap:6px${toolsOpen ? '' : ';display:none'}"><input id="browseSearch" type="text" value="${esc(searchQuery)}" placeholder="搜索" title="在当前目录按名称筛选（Ctrl+F）" style="width:158px;padding:6px 9px;border:1px solid var(--line);border-radius:8px;background:var(--panel);font-size:12.5px;outline:none">${searchQuery ? '<button class="btn" type="button" data-search-clear title="清除搜索">×</button>' : ''}</div>${toolsOpen ? browseToolsHtml() : ''}
         <div class="cb-group"><span class="cb-label">类型</span><div class="seg">${['all', 'image', 'video'].map(t => `<button class="${type === t ? 'active' : ''}" data-type="${t}">${t === 'all' ? '全部' : t === 'image' ? '图片' : '视频'}</button>`).join('')}</div></div>
         <div class="cb-group"><span class="cb-label">清晰度</span><div class="seg res">${[['all', '全部', '不按清晰度筛选'], ['sd', '<720p', '短边低于 720p'], ['fhd', '<1080p', '短边低于 1080p'], ['qhd', '<1440p', '短边低于 1440p'], ['uhd', '<4K', '短边低于 4K']].map(([value, label, tip]) => `<button class="${resFilter === value ? 'active' : ''}" data-res="${value}" title="${tip}">${label}</button>`).join('')}</div>${resFilterActive() ? '<button class="btn" type="button" data-res-selectall title="选中当前筛选出的全部文件">全选筛出</button>' : ''}${resPendingCount() ? `<button class="btn" type="button" data-res-probe title="读取文件头补全分辨率信息">探测分辨率（${resPendingCount()}）</button>` : ''}</div>${toolsOpen ? `<div class="cb-group"><button class="btn" data-act="new-folder">新建文件夹</button><span class="badge file">文件级</span></div>` : ''}`;
       updateNavButtons();
@@ -3560,7 +3559,6 @@
     const navBtn = event.target.closest('[data-nav]'); if (navBtn) { event.stopPropagation(); if (!navBtn.disabled) goNav(Number(navBtn.dataset.nav)); return; }
     const searchClear = event.target.closest('[data-search-clear]'); if (searchClear) { event.stopPropagation(); searchQuery = ''; renderContext(); renderBrowse(); return; }
     const personSearchClear = event.target.closest('[data-person-search-clear]'); if (personSearchClear) { event.stopPropagation(); personQuery = ''; renderContext(); renderPeople(); return; }
-    const searchScopeBtn = event.target.closest('[data-search-scope]'); if (searchScopeBtn) { event.stopPropagation(); searchScope = searchScope === 'source' ? 'dir' : 'source'; saveSettings({ browseSearchScope: searchScope }); renderContext(); renderBrowse(); return; }
     const densityBtn = event.target.closest('[data-bdensity],[data-ddensity],[data-pdensity]');
     if (densityBtn) {
       const value = pickOne(densityBtn.dataset.bdensity || densityBtn.dataset.ddensity || densityBtn.dataset.pdensity, ['compact', 'normal', 'comfy'], 'normal');
@@ -3648,9 +3646,7 @@
     const browseEntryEl = event.target.closest('[data-bentry]');
     if (browseEntryEl) {
       const id = browseEntryEl.dataset.bentry;
-      // 搜索「当前文件源」时列表来自 browseAllEntries，不能只按当前目录查，否则点选后预览不刷新。
-      const dirIndex = buildDirIndex();
-      const entries = searchQuery && searchScope === 'source' ? browseAllEntries(dirIndex) : browseEntries(dirIndex);
+      const entries = browseEntries(buildDirIndex());
       const at = entries.findIndex(entry => entry.id === id);
       if (event.shiftKey && browseAnchor && at >= 0) {
         const from = entries.findIndex(entry => entry.id === browseAnchor);
