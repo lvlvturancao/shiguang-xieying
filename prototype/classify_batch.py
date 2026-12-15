@@ -367,6 +367,11 @@ def prototypes():
                 return np.array(cached["protos"], dtype=np.float32), np.array(cached["negatives"], dtype=np.float32)
         except Exception:
             pass
+    if not (MODELS / "clip-text-fp32.onnx").is_file() and not (MODELS / "clip-text-quantized.onnx").is_file():
+        raise RuntimeError(
+            "缺少 CLIP 文本模型，且文本原型缓存不可用：发行包只带 clip-text-prototypes-v2.json，"
+            "所以不支持在客户端修改提示词。请回到开发环境重建原型后再打包。"
+        )
     text_session = session(text_model_name(), 2)
     tokenizer = Tokenizer.from_file(str(MODELS / "clip-tokenizer.json"))
     tokenizer.enable_truncation(max_length=77)

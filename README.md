@@ -1,6 +1,6 @@
 # 拾光撷影
 
-![version](https://img.shields.io/badge/version-0.0.3-orange)
+![version](https://img.shields.io/badge/version-0.0.4-orange)
 ![license](https://img.shields.io/badge/license-MIT-blue)
 ![platform](https://img.shields.io/badge/platform-Windows%2010%2F11-lightgrey)
 
@@ -25,7 +25,7 @@ Windows 本地图片与视频管理、智能分类工作台。**所有识别都�
 
 ## 快速开始（发行版）
 
-1. 下载 `shiguang-xieying-0.0.3-win64.zip`，解压到任意可写目录（不要放在只读位置）。
+1. 下载 `shiguang-xieying-0.0.4-win64.zip`，解压到任意可写目录（不要放在只读位置）。
 2. 双击 `拾光撷影.exe`。不需要安装 Python：解释器和依赖都在 `resources\app\runtime\python` 里（嵌入式 Python 3.12 + 运行库），首次启动同样不用联网。
 3. 首次启动会拉起本地服务（127.0.0.1:4173），窗口就绪后即可添加文件源。
 
@@ -55,10 +55,11 @@ set PYTHONPATH=%CD%\work\python-deps
 cd desktop
 powershell -ExecutionPolicy Bypass -File prepare-runtime.ps1   # 生成 runtime\python（只在需要重建时执行）
 powershell -ExecutionPolicy Bypass -File build.ps1             # 生成 dist\拾光撷影（引用源码目录）
-powershell -ExecutionPolicy Bypass -File build-portable.ps1 -Zip # 生成自带运行时的便携版 + 发行 zip
+powershell -ExecutionPolicy Bypass -File build-portable.ps1 -Zip # 便携版 + 发行 zip
 ```
 
-`build-portable.ps1` 只复制运行必需的模型（YuNet / SFace / CLIP 视觉量化版 / 文本量化版兜底，约 185 MB）和 `runtime\python`（约 316 MB），且**不会**带上 `prototype\data` 里的任何用户索引与缩略图。发行包解压后直接双击即可运行，宿主机器不需要 Python、不需要 pip、不需要视频解码器。
+`build-portable.ps1` 只复制运行必需的模型（YuNet / SFace / CLIP 视觉量化版，约 124 MB）和 `runtime\python`（约 316 MB），且**不会**带上 `prototype\data` 里的任何用户索引与缩略图。复制完会做一轮瘦身：Electron 只留 `zh-CN`/`en-US` 语言包、删掉 `LICENSES.chromium.html`、清掉 Python 侧的 `__pycache__`／类型桩／自带测试（约 −145 MB），最后压成 zip（deflate，Windows 自带解压；7z LZMA2 只能再省约 28%，为兼容性放弃）。发行包解压后直接双击即可运行，宿主机器不需要 Python、不需要 pip、不需要视频解码器。
+
 
 ## 模型
 
@@ -84,4 +85,9 @@ powershell -ExecutionPolicy Bypass -File build-portable.ps1 -Zip # 生成自带�
 ## 许可证
 
 代码以 [MIT](LICENSE) 许可开源，可自由使用、修改与分发，请保留版权声明。
+
+
+
+
+
 

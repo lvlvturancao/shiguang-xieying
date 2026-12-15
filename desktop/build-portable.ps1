@@ -10,14 +10,15 @@ $repo    = Split-Path -Parent $PSScriptRoot
 $dist    = Join-Path $repo 'dist\拾光撷影'
 $portable = Join-Path $repo 'dist\拾光撷影-便携版'
 $appDir  = Join-Path $portable 'resources\app'
-$version = '0.0.3'
+$version = '0.0.4'
 
-# 运行期真正被读取的模型；引用不到的 fp32 变体（约 578 MB）不打包
+# 运行期真正被读取的模型；引用不到的 fp32 变体（约 578 MB）不打包。
+# 文本塔（clip-text-*.onnx，约 62 MB）也不带：只带编译好的文本原型缓存，
+# 缓存缺失时 classify_batch.py 会给出明确的报错，不会静默算错。
 $modelFiles = @(
   'yunet.onnx',                # 人脸检测
   'sface.onnx',                # 人脸特征
   'clip-vision-quantized.onnx',# 场景分类
-  'clip-text-quantized.onnx',  # 文本原型重建兜底（缓存缺失时才用）
   'clip-tokenizer.json',
   'clip-preprocessor.json'
 )
@@ -84,6 +85,33 @@ foreach ($name in @('README.md', 'LICENSE')) {
 
 $size = (Get-ChildItem $portable -Recurse -File | Measure-Object Length -Sum).Sum / 1MB
 Write-Host ("便携版完成: {0}（{1:N0} MB）" -f $portable, $size)
+
+# ---- 瘦身：只删运行期用不到的东西，不碰任何代码或模型 ----
+$before = (Get-ChildItem $portable -Recurse -File | Measure-Object Length -Sum).Sum / 1MB
+
+# 1) Electron 只有中文界面，其它 50 多个语言包（约 48 MB）用不到；en-US 留作兜底
+Write-Host '裁剪 Electron 语言包 ...'
+Get-ChildItem (Join-Path $portable 'locales') -File -ErrorAction SilentlyContinue |
+  Where-Object { $_.Name -notin @('zh-CN.pak', 'en-US.pak') } |
+  Remove-Item -Force -ErrorAction SilentlyContinue
+
+# 2) 许可证文本 5.5 MB，界面上看不到；法律声明仍在 LICENSE 与关于页
+$lic = Join-Path $portable 'LICENSES.chromium.html'
+if (Test-Path $lic) { Remove-Item $lic -Force }
+
+# 3) Python 侧的编译缓存、类型桩、自带测试套件（共约 30 MB）
+Write-Host '清理 Python 运行时的冗余文件 ...'
+$site = Join-Path $appDir 'runtime\python'
+Get-ChildItem $site -Recurse -Directory -Filter '__pycache__' -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+Get-ChildItem $site -Recurse -Directory -ErrorAction SilentlyContinue |
+  Where-Object { $_.Name -in @('tests', 'test') } |
+  Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+Get-ChildItem $site -Recurse -File -ErrorAction SilentlyContinue |
+  Where-Object { $_.Extension -in @('.pyi', '.pyx', '.pxd', '.pdb', '.lib', '.exp') } |
+  Remove-Item -Force -ErrorAction SilentlyContinue
+
+$after = (Get-ChildItem $portable -Recurse -File | Measure-Object Length -Sum).Sum / 1MB
+Write-Host ("瘦身: {0:N0} MB -> {1:N0} MB（省 {2:N0} MB）" -f $before, $after, ($before - $after))
 
 if ($Zip) {
   $zipName = "shiguang-xieying-$version-win64.zip"
