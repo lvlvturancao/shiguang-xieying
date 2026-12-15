@@ -2148,7 +2148,7 @@
   }
   function recognitionRunText(run = latestRecognitionRun()) {
     if (!run) return '';
-    const filters = run.filterStats || {}, filterText = Object.entries(filters).filter(([, value]) => Number(value) > 0).map(([key, value]) => ({filteredBlurry:'模糊', filteredSmall:'过小', filteredLowQuality:'低质量', filteredNoFace:'无脸', filteredError:'失败', filteredIgnored:'已忽略'}[key] || key) + ` ${value}`).join('、');
+    const filters = run.filterStats || {}, filterText = Object.entries(filters).filter(([, value]) => Number(value) > 0).map(([key, value]) => ({filteredBlurry:'模糊', filteredSmall:'过小', filteredNonHuman:'非真人', filteredLowQuality:'低质量', filteredNoFace:'无脸', filteredError:'失败', filteredIgnored:'已忽略'}[key] || key) + ` ${value}`).join('、');
     const state = run.status || run.state || 'completed', stateText = state === 'completed' || state === 'done' ? '已完成' : state === 'running' ? '进行中' : state === 'queued' ? '排队中' : state;
     const progress = run.total ? `处理 ${run.processed ?? 0}/${run.total}` : ''; const finished = run.finishedAt ? ` · ${new Date(run.finishedAt).toLocaleString()}` : '';
     return `最近识别：${stateText}${progress ? `，${progress}` : ''}，检测到 ${run.faces ?? 0} 张人脸，形成 ${run.peopleCount ?? run.people?.length ?? 0} 个候选分组${filterText ? `，过滤 ${filterText}` : ''}${finished}`;
@@ -3927,6 +3927,11 @@
         area.remove();
       }
     };
+    const qr = $('aboutQr');
+    if (qr) {
+      qr.onclick = () => qr.classList.toggle('zoomed');
+      qr.onerror = () => { const box = qr.parentElement; if (box) box.hidden = true; };
+    }
   }
   bindAboutUi();
   bindThemeUi();

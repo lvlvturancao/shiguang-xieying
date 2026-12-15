@@ -737,6 +737,16 @@ select{font-size:12px;padding:6px 9px;border:1px solid var(--line);border-radius
 .about-data{display:flex;align-items:center;gap:10px;font-size:12px;padding:9px 11px;border:1px dashed var(--line-2);border-radius:10px;background:var(--panel-2)}
 .about-data-label{flex:none;color:var(--ink-3)}
 .about-data code{flex:1 1 auto;min-width:0;background:transparent;padding:0;overflow-wrap:anywhere;color:var(--ink-2)}
+.about-donate{display:flex;align-items:center;gap:16px;margin-top:12px;padding:12px 14px;border:1px solid var(--line);border-radius:12px;background:linear-gradient(140deg,var(--panel-2),var(--panel))}
+.about-donate-text{flex:1 1 auto;min-width:0}
+.about-donate-text b{font-size:12.5px;font-weight:600;color:var(--ink)}
+.about-donate-text p{margin:6px 0 0;font-size:12px;line-height:1.65;color:var(--ink-2)}
+.about-donate-text .about-donate-note{color:var(--ink-3);font-size:11.5px}
+.about-donate-qr{flex:none;display:grid;justify-items:center;gap:4px}
+.about-donate-qr img{width:96px;height:auto;border-radius:8px;border:1px solid var(--line);background:#fff;padding:4px;cursor:zoom-in;transition:box-shadow .16s ease}
+.about-donate-qr img:hover{box-shadow:0 6px 18px rgba(15,23,42,.16)}
+.about-donate-qr img.zoomed{width:210px;cursor:zoom-out}
+.about-donate-qr span{font-size:11px;color:var(--ink-3)}
 .about-dialog .dialog-actions{margin-top:16px}
 .about-dialog .dialog-actions button{border:1px solid var(--line);background:var(--panel-2);color:var(--ink);border-radius:9px;padding:8px 14px;font-size:12.5px}
 .about-dialog .dialog-actions button:hover{background:var(--hover)}
