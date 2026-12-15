@@ -2074,6 +2074,40 @@
     while (content.scrollHeight - content.clientHeight < top && pageState && guard < 300 && appendNextPage()) guard += 1;
     content.scrollTop = Math.max(0, Math.min(top, content.scrollHeight - content.clientHeight));
   }
+  // 同一视图内重绘（删除/移动/改名等）时用「首屏可见条目」做锚点，保持视觉位置不动；
+  // 条目被删掉时顺延到下一个还存在的可见条目，避免整页跳回顶部或跳动。
+  const SCROLL_ANCHOR_ATTRS = ['data-bentry', 'data-smart-id', 'data-id', 'data-dpentry', 'data-person', 'data-folder', 'data-dupe-group'];
+  function scrollAnchorSnapshot() {
+    const content = $('content');
+    if (!content) return null;
+    const box = content.getBoundingClientRect();
+    const anchors = [];
+    for (const node of content.querySelectorAll(SCROLL_ANCHOR_ATTRS.map(attr => `[${attr}]`).join(','))) {
+      if (anchors.length >= 6) break;
+      const rect = node.getBoundingClientRect();
+      if (rect.bottom <= box.top + 1) continue;
+      for (const attr of SCROLL_ANCHOR_ATTRS) {
+        const value = node.getAttribute(attr);
+        if (value) { anchors.push({ sel: `[${attr}="${CSS.escape(value)}"]`, offset: Math.round(rect.top - box.top) }); break; }
+      }
+    }
+    return { top: content.scrollTop, anchors };
+  }
+  function restoreScrollAnchor(snap) {
+    const content = $('content');
+    if (!content || !snap) return;
+    const maxTop = Math.max(0, content.scrollHeight - content.clientHeight);
+    content.scrollTop = Math.min(snap.top, maxTop);
+    for (const anchor of snap.anchors) {
+      let node = content.querySelector(anchor.sel);
+      let guard = 0;
+      while (!node && pageState && guard < 300 && appendNextPage()) { node = content.querySelector(anchor.sel); guard += 1; }
+      if (!node) continue;
+      const delta = Math.round(node.getBoundingClientRect().top - content.getBoundingClientRect().top) - anchor.offset;
+      if (Math.abs(delta) > 1) content.scrollTop = Math.max(0, Math.min(content.scrollTop + delta, Math.max(0, content.scrollHeight - content.clientHeight)));
+      return;
+    }
+  }
   function applyDensityClass() {
     const el = $('content');
     if (!el) return;
@@ -2091,6 +2125,7 @@
     const viewKey = `${view}|${activeSource || ''}|${activeFolder || ''}|${personDetail ? activePerson : ''}|${personDetailTab}|${type}|${browsePath}|${browseView}|${browseSort}|${browseDir}|${detailView}|${detailSort}|${detailDir}|${detailFSort}|${detailFDir}|${smartCategory || ''}`;
     const keyChanged = viewKey !== lastViewKey;
     if (keyChanged && lastViewKey) scrollMemo.set(lastViewKey, $('content').scrollTop);
+    const anchorSnap = !keyChanged && lastViewKey ? scrollAnchorSnapshot() : null;
     pageState = null;
     if (view === 'folders') renderFolders(); else if (view === 'people') { if (personDetail && activePerson) renderPersonDetail(); else renderPeople(); } else if (view === 'smart') renderSmart(); else if (view === 'dupes') renderDupes(); else if (view === 'browse') renderBrowse(); else renderMedia();
     applyDensityClass();
@@ -2100,6 +2135,9 @@
       lastViewKey = viewKey;
       // 筛选/排序/视图切换回顶部；同一位置（人物列表、目录、文件源）返回时恢复原滚动位置
       restoreScroll(scrollMemo.get(viewKey) || 0);
+    } else if (anchorSnap) {
+      // 同一视图重绘（删除、移动、改名）按首屏可见条目复位，删掉的那一项由后面的条目顶上
+      restoreScrollAnchor(anchorSnap);
     }
   }
   async function readJson(response) { if (response.status === 304) return db; const value = await response.json().catch(() => ({})); if (!response.ok) throw new Error(value.error || `请求失败（${response.status}）`); return value; }
