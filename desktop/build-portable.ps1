@@ -10,7 +10,7 @@ $repo    = Split-Path -Parent $PSScriptRoot
 $dist    = Join-Path $repo 'dist\拾光撷影'
 $portable = Join-Path $repo 'dist\拾光撷影-便携版'
 $appDir  = Join-Path $portable 'resources\app'
-$version = '0.0.5'
+$version = '0.0.6'
 
 # 运行期真正被读取的模型；引用不到的 fp32 变体（约 578 MB）不打包。
 # 文本塔（clip-text-*.onnx，约 62 MB）也不带：只带编译好的文本原型缓存，
@@ -123,4 +123,5 @@ if ($Zip) {
   Compress-Archive -Path (Join-Path $portable '*') -DestinationPath $zipPath -CompressionLevel Optimal
   Write-Host ("发行包: {0}（{1:N1} MB）" -f $zipPath, ((Get-Item $zipPath).Length / 1MB))
 }
+
 

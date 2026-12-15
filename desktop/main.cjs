@@ -100,7 +100,16 @@ function startServer() {
   log(`starting server: ${serverScript}`);
   serverProcess = spawn(process.execPath, [serverScript], {
     cwd: path.join(appRoot, 'prototype'),
-    env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', PORT: String(PORT), SGY_DATA_DIR: dataDir },
+    env: {
+      ...process.env,
+      ELECTRON_RUN_AS_NODE: '1',
+      PORT: String(PORT),
+      SGY_DATA_DIR: dataDir,
+      SGY_APP_VERSION: app.getVersion(),
+      SGY_ELECTRON_VERSION: process.versions.electron || '',
+      SGY_CHROME_VERSION: process.versions.chrome || '',
+      SGY_EXE_PATH: process.execPath,
+    },
     windowsHide: true,
     stdio: ['ignore', 'pipe', 'pipe'],
   });

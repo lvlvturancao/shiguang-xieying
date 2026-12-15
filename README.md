@@ -1,6 +1,6 @@
 # 拾光撷影
 
-![version](https://img.shields.io/badge/version-0.0.5-orange)
+![version](https://img.shields.io/badge/version-0.0.6-orange)
 ![license](https://img.shields.io/badge/license-MIT-blue)
 ![platform](https://img.shields.io/badge/platform-Windows%2010%2F11-lightgrey)
 
@@ -21,11 +21,11 @@ Windows 本地图片与视频管理、智能分类工作台。**所有识别都�
 找出同一来源里重复的图片和视频，每组给出保留建议（优先保留分辨率更高、体积更大的那份）。快速扫描只认完全相同的文件，深度扫描还会找出裁剪、压缩过的同一张图。可按图片 / 视频筛选，支持逐条勾选、整组「全删本组」、批量删除进度条。
 
 **其他**
-详情面板支持打开文件、打开所在文件夹、复制路径、重命名、移入回收站；删除后索引、人物命中与文件夹统计同步更新。浅色 / 深色 / 跟随系统三种主题。
+详情面板支持打开文件、打开所在文件夹、复制路径、重命名、移入回收站；删除后索引、人物命中与文件夹统计同步更新。浅色 / 深色 / 跟随系统三种主题。右上角的 ⓘ 是「关于」：显示版本号、识别引擎、模型状态、索引规模、服务端口和数据目录，可一键打开数据目录或复制诊断信息。
 
 ## 快速开始（发行版）
 
-1. 下载 `shiguang-xieying-0.0.5-win64.zip`，解压到任意可写目录（不要放在只读位置）。
+1. 下载 `shiguang-xieying-0.0.6-win64.zip`，解压到任意可写目录（不要放在只读位置）。
 2. 双击 `拾光撷影.exe`。不需要安装 Python：解释器和依赖都在 `resources\app\runtime\python` 里（嵌入式 Python 3.12 + 运行库），首次启动同样不用联网。
 3. 首次启动会拉起本地服务（127.0.0.1:4173），窗口就绪后即可添加文件源。
 
@@ -93,6 +93,7 @@ powershell -ExecutionPolicy Bypass -File build-portable.ps1 -Zip # 便携版 + �
 ## 许可证
 
 代码以 [MIT](LICENSE) 许可开源，可自由使用、修改与分发，请保留版权声明。
+
 
 
 

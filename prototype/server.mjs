@@ -20,6 +20,18 @@ const dataFile = path.join(DATA, 'index.json');
 const uiSettingsFile = path.join(DATA, 'ui-settings.json');
 const uiSettingKeys = ['detailTab', 'sortPerson', 'faceFilter', 'showIgnored', 'sortFolder', 'dirFolder', 'mediaType', 'transferScope', 'transferScopeTouched', 'transferMode', 'transferKeepName', 'transferTarget', 'browseView', 'browseSort', 'browseDir', 'detailView', 'detailSort', 'detailDir', 'detailFSort', 'detailFDir', 'browseDensity', 'detailDensity', 'peopleView', 'peopleType', 'peopleDensity', 'toolsOpen', 'browseSearchScope', 'listColWidths', 'layoutLeft', 'layoutRight', 'collapseLeft', 'collapseRight', 'theme', 'smartView', 'smartDensity', 'smartSort', 'smartDir', 'resFilter'];
 const port = Number(process.env.PORT || 4173);
+// 软件版本：发行版由 main.cjs 传 app.getVersion()；开发态回落到 desktop/package.json
+const APP_VERSION = (() => {
+  if (process.env.SGY_APP_VERSION) return process.env.SGY_APP_VERSION;
+  const candidates = [path.join(root, '..', 'package.json'), path.join(root, '..', 'desktop', 'package.json')];
+  for (const candidate of candidates) {
+    try {
+      const value = JSON.parse(fsSync.readFileSync(candidate, 'utf8')).version;
+      if (value) return value;
+    } catch { /* 试下一个 */ }
+  }
+  return '0.0.0-dev';
+})();
 const inference = new LocalInferenceProvider();
 const jobs = new Map();
 // 目录列举缓存：同一目录在 15 秒内重复展开/刷新直接命中，避免反复走 SMB 往返；任何写操作后清空。
@@ -2574,6 +2586,35 @@ const server = http.createServer(async (req, res) => {
         assetCount: (db.assets || []).length,
         sources: (db.sources || []).map((source) => ({ id: source.id, scannedAt: source.scannedAt || null, counts: source.counts || null })),
       }));
+    }
+    // 关于：版本号、运行环境、数据位置，供「关于」对话框展示
+    if (req.method === 'GET' && url.pathname === '/api/about') {
+      const status = inference.status();
+      const db = await loadDb();
+      const clipModel = path.join(root, '..', 'models', 'clip-vision-quantized.onnx');
+      const prototypes = path.join(DATA, 'clip-text-prototypes-v2.json');
+      return json(res, 200, {
+        product: '拾光撷影',
+        version: APP_VERSION,
+        runtime: status.runtime,
+        python: status.python ? path.basename(path.dirname(status.python)) + '/' + path.basename(status.python) : null,
+        models: {
+          face: Boolean(status.models?.yunet && status.models?.sface),
+          clip: fsSync.existsSync(clipModel),
+          prototypes: fsSync.existsSync(prototypes),
+        },
+        electron: process.env.SGY_ELECTRON_VERSION || null,
+        chrome: process.env.SGY_CHROME_VERSION || null,
+        node: process.versions.node,
+        dataDir: DATA,
+        port,
+        sources: (db.sources || []).length,
+        assets: (db.assets || []).length,
+      });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/about/open-data') {
+      try { await openWithSystem(DATA); return json(res, 200, { opened: true, path: DATA }); }
+      catch (error) { return json(res, 500, { opened: false, error: error.message }); }
     }
     if (req.method === 'GET' && url.pathname === '/api/jobs') {
       const sourceId = url.searchParams.get('sourceId');

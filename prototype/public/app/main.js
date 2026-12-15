@@ -3686,6 +3686,64 @@
     const card = event.target.closest('.card[data-id]');
     if (card) { const asset = assetById(card.dataset.id); if (asset) openAsset(asset.path); }
   });
+  /* ===== 关于：版本号与软件说明 ===== */
+  async function openAbout() {
+    const dialog = $('aboutDialog');
+    if (!dialog) return;
+    let info = null;
+    try { info = await readJson(await fetch(`/api/about?ts=${Date.now()}`, { cache: 'no-store' })); } catch { info = null; }
+    if (!info) {
+      $('aboutVersion').textContent = 'v—';
+      $('aboutDataDir').textContent = '读取失败，请重启程序后重试';
+      $('aboutTech').innerHTML = '';
+    } else {
+      $('aboutVersion').textContent = `v${info.version}`;
+      $('aboutDataDir').textContent = info.dataDir || '—';
+      const runtimeLabel = info.runtime === 'bundled' ? '内置 Python（免安装）' : '系统 Python';
+      const models = [info.models?.face ? '人脸 YuNet + SFace' : null, info.models?.clip ? '内容 CLIP' : null].filter(Boolean).join(' · ') || '未就绪';
+      const shell = info.electron ? `Electron ${info.electron}` : '浏览器（调试）';
+      const rows = [
+        ['版本', `v${info.version}`],
+        ['识别引擎', runtimeLabel],
+        ['模型', models],
+        ['索引', `${info.sources} 个文件源 · ${info.assets} 项媒体`],
+        ['本地服务', `127.0.0.1:${info.port}`],
+        ['运行环境', shell],
+      ];
+      $('aboutTech').innerHTML = rows.map(([key, value]) => `<div><span class="k">${esc(key)}</span><span class="v">${esc(String(value))}</span></div>`).join('');
+      if ($('aboutBtn')) $('aboutBtn').title = `关于 拾光撷影 v${info.version}`;
+    }
+    $('aboutDialog')._info = info;
+    if (!dialog.open) dialog.showModal();
+  }
+  function bindAboutUi() {
+    const btn = $('aboutBtn');
+    const dialog = $('aboutDialog');
+    if (!btn || !dialog) return;
+    btn.addEventListener('click', () => { openAbout(); });
+    dialog.querySelectorAll('[data-close-about]').forEach((item) => { item.onclick = () => dialog.close(); });
+    $('aboutOpenData').onclick = async () => {
+      try {
+        const result = await readJson(await fetch('/api/about/open-data', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }));
+        if (!result.opened) toast('打开失败：' + (result.error || '未知原因'), 2200);
+      } catch (error) { toast(`打开失败：${error.message}`, 2200); }
+    };
+    $('aboutCopy').onclick = async () => {
+      const info = dialog._info;
+      const text = info
+        ? [`拾光撷影 v${info.version}`, `数据目录：${info.dataDir}`, `识别引擎：${info.runtime === 'bundled' ? '内置 Python' : '系统 Python'}${info.python ? '（' + info.python + '）' : ''}`, `模型：${info.models?.face ? 'YuNet+SFace' : '人脸缺失'} / ${info.models?.clip ? 'CLIP 已就绪' : 'CLIP 缺失'}`, `索引：${info.sources} 个文件源 / ${info.assets} 项媒体`, `服务：127.0.0.1:${info.port}`, `Electron：${info.electron || '—'} / Node ${info.node}`].join('\n')
+        : '拾光撷影：版本信息读取失败';
+      try { await navigator.clipboard.writeText(text); toast('诊断信息已复制', 1400); }
+      catch {
+        const area = document.createElement('textarea');
+        area.value = text; area.style.position = 'fixed'; area.style.opacity = '0';
+        document.body.appendChild(area); area.select();
+        try { document.execCommand('copy'); toast('诊断信息已复制', 1400); } catch { toast('复制失败，请手动选择文本', 2000); }
+        area.remove();
+      }
+    };
+  }
+  bindAboutUi();
   bindThemeUi();
   Promise.all([fetch('/api/inference/status').then(readJson).then(status => { $('modelStatus').textContent = status.modelLoaded ? `模型已加载：${status.provider || '本地 OpenCV'}` : `模型未加载：${status.reason || '请检查模型文件和 Python 依赖'}`; }), fetch('/api/ui-settings').then(readJson).then(remote => { if (remote && typeof remote === 'object' && Object.keys(remote).length) { Object.assign(settings, remote); applyRuntimeSettings(); applyLayoutWidths(); try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch { /* 忽略 */ } if ((db.assets || []).length) render(); } }).catch(() => {}), fetch('/api/index').then(readJson).then(index => { db = {...db, ...index}; if (!activeSource && db.sources?.length) { const ordered = [...db.sources].sort((a, b) => String(a.scannedAt || '').localeCompare(String(b.scannedAt || ''))); activeSource = ordered.at(-1).id; } showLatestRecognitionRun(db.assets?.length ? `已恢复 ${db.sources.length} 个文件源，共 ${db.assets.length} 项媒体；当前默认使用最近扫描文件源` : '请先添加文件源'); render(); restoreJobs(); })]).catch(error => setStatus(`读取索引失败：${error.message}`, 'error'));
 })();

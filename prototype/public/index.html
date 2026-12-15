@@ -45,6 +45,9 @@
       </button>
     </div>
   </div>
+  <button class="about-btn" id="aboutBtn" type="button" title="关于 拾光撷影" aria-label="关于">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="8.4"/><path d="M12 11v5.4"/><circle cx="12" cy="7.8" r=".9" fill="currentColor" stroke="none"/></svg>
+  </button>
 </header>
 <div class="layout">
   <aside class="sidebar">
@@ -170,6 +173,36 @@
     <div class="transfer-head"><div class="transfer-title"><span>确认是不是同一个人</span><button class="dialog-close" type="button" data-close-suggest>关闭</button></div></div>
     <div class="transfer-body"><div class="cmp" id="sgBody"></div></div>
     <div class="transfer-foot"><div class="sum" id="sgSum"></div><button class="btn" type="button" data-close-suggest>先不处理</button><button class="btn" type="button" id="sgSkip">不是同一人</button><button class="btn primary" type="button" id="sgMerge">是同一个人，合并</button></div>
+  </div>
+</dialog>
+<dialog id="aboutDialog" class="about-dialog">
+  <div class="about-inner">
+    <button class="dialog-close about-close" type="button" data-close-about aria-label="关闭">关闭</button>
+    <div class="about-head">
+      <div class="about-mark" aria-hidden="true">
+        <svg viewBox="0 0 48 48" fill="none"><rect x="4" y="10" width="40" height="30" rx="6" stroke="currentColor" stroke-width="2.2"/><circle cx="17" cy="21" r="4" stroke="currentColor" stroke-width="2.2"/><path d="M6 35l11.5-9.5 7.5 6.2L33 24l9 8.5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </div>
+      <div class="about-title">
+        <div class="about-name">拾光撷影<span class="about-ver" id="aboutVersion">v—</span></div>
+        <div class="about-tagline">本地图片视频管理与智能分类工作台</div>
+      </div>
+    </div>
+    <p class="about-desc">把散落在各个硬盘、移动硬盘和 NAS 里的照片视频收进一个工作台：按文件夹浏览，按人物聚类，按内容自动归类，顺手清掉重复文件和低清图。识别全部在本机完成，照片不出电脑。</p>
+    <ul class="about-points">
+      <li><b>原图只读</b><span>浏览、缩略图、识别都不改动原文件；改名、移动、删除只在你明确操作时执行。</span></li>
+      <li><b>数据独立</b><span>索引、缩略图、人物库、分类结果和界面设置都在程序目录的 <code>data\</code> 里，卸载删文件夹即净。</span></li>
+      <li><b>覆盖升级</b><span>新版直接解压覆盖旧目录，<code>data\</code> 不受影响，设置与分类结果原样沿用。</span></li>
+    </ul>
+    <div class="about-tech" id="aboutTech"></div>
+    <div class="about-data">
+      <span class="about-data-label">数据目录</span>
+      <code id="aboutDataDir">读取中…</code>
+    </div>
+    <div class="dialog-actions">
+      <button type="button" id="aboutOpenData">打开数据目录</button>
+      <button type="button" id="aboutCopy">复制诊断信息</button>
+      <button type="button" class="primary" data-close-about>好</button>
+    </div>
   </div>
 </dialog>
   <script type="module" src="app/main.js"></script>
