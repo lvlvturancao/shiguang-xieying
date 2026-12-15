@@ -13,8 +13,11 @@ import { clusterFaces } from './face-cluster.mjs';
 import { pruneCacheDir } from './cache-prune.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
-const dataFile = path.join(root, 'data', 'index.json');
-const uiSettingsFile = path.join(root, 'data', 'ui-settings.json');
+// 用户数据目录：发行版由 main.cjs 通过 SGY_DATA_DIR 指向安装目录下的 data，开发时仍是 prototype/data
+const DATA = process.env.SGY_DATA_DIR ? path.resolve(process.env.SGY_DATA_DIR) : path.join(root, 'data');
+try { fsSync.mkdirSync(DATA, { recursive: true }); } catch { /* 目录不可写时后续读写自会报错 */ }
+const dataFile = path.join(DATA, 'index.json');
+const uiSettingsFile = path.join(DATA, 'ui-settings.json');
 const uiSettingKeys = ['detailTab', 'sortPerson', 'faceFilter', 'showIgnored', 'sortFolder', 'dirFolder', 'mediaType', 'transferScope', 'transferScopeTouched', 'transferMode', 'transferKeepName', 'transferTarget', 'browseView', 'browseSort', 'browseDir', 'detailView', 'detailSort', 'detailDir', 'detailFSort', 'detailFDir', 'browseDensity', 'detailDensity', 'peopleView', 'peopleType', 'peopleDensity', 'toolsOpen', 'browseSearchScope', 'listColWidths', 'layoutLeft', 'layoutRight', 'collapseLeft', 'collapseRight', 'theme', 'smartView', 'smartDensity', 'smartSort', 'smartDir', 'resFilter'];
 const port = Number(process.env.PORT || 4173);
 const inference = new LocalInferenceProvider();
@@ -125,7 +128,7 @@ function slimPersonRecord(person) {
   return rest;
 }
 // 分辨率单独存一份旁挂表：索引随时会被扫描、整理、换分类重写，宽高写进 index.json 很容易被旧进程覆盖掉。
-const dimsFile = path.join(root, 'data', 'resolutions.json');
+const dimsFile = path.join(DATA, 'resolutions.json');
 let dimsCache = new Map();
 let dimsRevision = 0;
 let dimsSaveChain = Promise.resolve();
@@ -434,7 +437,7 @@ process.on('exit', flushApiLog);
 function pickFolder(description, initialPath) {
   // 返回 { path, code }：code 0=已选择 1=取消 2=选择器异常 null=超时，前端据此给出不同提示。
   return new Promise((resolve) => {
-    const outFile = path.join(root, 'data', 'picker-result', `${crypto.randomUUID()}.txt`);
+    const outFile = path.join(DATA, 'picker-result', `${crypto.randomUUID()}.txt`);
     fs.mkdir(path.dirname(outFile), { recursive: true }).catch(() => {});
     const args = [outFile, description];
     if (initialPath && typeof initialPath === 'string' && initialPath.trim()) args.push(initialPath.trim());
@@ -466,7 +469,7 @@ function selectedSourceId(db, requested) {
   }
   return db.sources.at(-1)?.id || null;
 }
-function cachePath(kind, key) { return path.join(root, 'data', kind, `${id(key)}.jpg`); }
+function cachePath(kind, key) { return path.join(DATA, kind, `${id(key)}.jpg`); }
 
 function rebuildFolders(db) {
   // 文件操作后重新按当前索引生成目录列表，避免目录卡片残留已删除或旧路径。
@@ -1093,7 +1096,7 @@ async function ensurePreview(asset, frameIndex = 0, maxSide = 0) {
 // 历史尺寸的预览会一直堆在 data/thumbnails 下，没有上限迟早吃掉几十 GB。
 // 超过容量上限就按修改时间淘汰最旧的，具体策略见 cache-prune.mjs。
 const PREVIEW_CACHE_LIMIT_MB = Math.max(128, Number(process.env.SGY_PREVIEW_CACHE_MB || 2048));
-const previewCacheDir = path.join(root, 'data', 'thumbnails');
+const previewCacheDir = path.join(DATA, 'thumbnails');
 function prunePreviewCache(limitMb = PREVIEW_CACHE_LIMIT_MB) {
   return pruneCacheDir({ dir: previewCacheDir, limitMb, log: (line) => apiLog(`  preview-cache: ${line}\n`) });
 }
@@ -1106,8 +1109,8 @@ setInterval(() => { scheduleCategoriesPrune(); }, 10 * 60 * 1000).unref();
 // 与人物识别相互独立：人物识别回答“这是谁”，智能分类回答“这是什么类型”，同一条素材可同时属于一个人物和一个类别。
 const categoryKeys = ['landscape', 'plant', 'food', 'animal', 'digital', 'person', 'selfie', 'group', 'anime', 'art', 'architecture', 'scan', 'receipt', 'card', 'qrcode', 'other'];
 const categoryLabels = { landscape: '风景', plant: '植物', food: '美食', animal: '动物', digital: '数码', person: '人物', selfie: '自拍', group: '合影', anime: '二次元', art: '艺术', architecture: '建筑', scan: '文档扫描', receipt: '票据', card: '卡证', qrcode: '二维码', other: '其他' };
-const categoriesDir = path.join(root, 'data', 'categories');
-const categoryTaskDir = path.join(root, 'data', 'category-tasks');
+const categoriesDir = path.join(DATA, 'categories');
+const categoryTaskDir = path.join(DATA, 'category-tasks');
 const CATEGORY_THREADS = Math.max(2, Math.min(12, Number(process.env.SGY_CATEGORY_THREADS || 8)));
 const CATEGORY_THRESHOLD = Number(process.env.SGY_CATEGORY_THRESHOLD || 0.3);
 const CLASSIFIER_FILE = path.join(prototypeRoot, 'classify_batch.py');
@@ -1319,7 +1322,7 @@ async function runCategoryJob(job, assets, sourceId, options = {}) {
 // ---------- 分辨率（清晰度）探测 ----------
 // 索引里原本只有文件大小，没有宽高，无法按清晰度筛选。这里按文件源批量读文件头，
 // 结果写回索引的 width/height；只读文件头不解码整图，网络盘上约每张 50ms。
-const resolutionTaskDir = path.join(root, 'data', 'resolution-tasks');
+const resolutionTaskDir = path.join(DATA, 'resolution-tasks');
 const RESOLUTION_WORKERS = Math.max(1, Math.min(6, Number(process.env.SGY_DIMS_WORKERS || 4)));
 async function runResolutionBatch(script, batch, job) {
   const taskFile = path.join(resolutionTaskDir, `${job.id}-${process.pid}-${Math.random().toString(36).slice(2, 8)}.json`);
@@ -1396,7 +1399,7 @@ function scheduleIncrementalClassify(sourceId, assets) {
 }
 
 // ---------- 重复文件清理（图片 + 视频） ----------
-const duplicatesDir = path.join(root, 'data', 'duplicates');
+const duplicatesDir = path.join(DATA, 'duplicates');
 function duplicateFile(sourceId) { return path.join(duplicatesDir, `${sourceId}.json`); }
 async function readDuplicates(sourceId) {
   try {

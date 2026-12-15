@@ -1,6 +1,6 @@
 # 拾光撷影
 
-![version](https://img.shields.io/badge/version-0.0.4-orange)
+![version](https://img.shields.io/badge/version-0.0.5-orange)
 ![license](https://img.shields.io/badge/license-MIT-blue)
 ![platform](https://img.shields.io/badge/platform-Windows%2010%2F11-lightgrey)
 
@@ -25,15 +25,23 @@ Windows 本地图片与视频管理、智能分类工作台。**所有识别都�
 
 ## 快速开始（发行版）
 
-1. 下载 `shiguang-xieying-0.0.4-win64.zip`，解压到任意可写目录（不要放在只读位置）。
+1. 下载 `shiguang-xieying-0.0.5-win64.zip`，解压到任意可写目录（不要放在只读位置）。
 2. 双击 `拾光撷影.exe`。不需要安装 Python：解释器和依赖都在 `resources\app\runtime\python` 里（嵌入式 Python 3.12 + 运行库），首次启动同样不用联网。
 3. 首次启动会拉起本地服务（127.0.0.1:4173），窗口就绪后即可添加文件源。
 
-程序是绿色版：配置、缩略图、索引、日志都写在程序目录里（`resources\app\prototype\data`、`userdata`、`work\desktop.log`），卸载直接删文件夹。
+程序是绿色版：用户数据统一放在解压目录下的 `data\`（索引 `index.json`、缩略图 `thumbnails`、人脸库 `faces`、分类结果 `categories`、重复组 `duplicates`、界面设置 `ui-settings.json`），与程序文件分开存放；Electron 自身缓存/配置在 `userdata`，日志在 `work\desktop.log`。卸载直接删文件夹。
 
 > NAS 不需要单独配置协议：在 Windows 里把 SMB 共享映射成盘符（例如 `Y:`），再把它当普通文件源添加即可。
 > 注意删除行为：本地磁盘删到回收站，可还原；映射网络盘没有回收站，删除是永久的。
 
+## 升级
+
+新版直接**解压覆盖**旧目录就能用：`data\` 不在压缩包里，覆盖不会动它，文件源、索引、缩略图、人脸库、分类结果和界面设置全部沿用。
+
+- 覆盖时若提示同名文件，选全部替换即可（被替换的只是程序文件）。
+- 不要先删旧目录再解压，数据就在目录里的 `data\`，删了会丢。
+- 从 0.0.4 及更早版本升级：旧数据在 `resources\app\prototype\data`，首次启动会自动搬到根目录 `data\`，只搬不删（跨盘或占用时改为复制，旧副本留在原处，确认无误后可手动清理），不需要手工操作。
+- 想彻底干净的安装：先备份 `data\`，删掉整个目录解压新版，再把备份的 `data\` 放回原位。
 ## 从源码运行
 
 需要 Node.js 18+ 与 Python 3.12。
@@ -74,17 +82,18 @@ powershell -ExecutionPolicy Bypass -File build-portable.ps1 -Zip # 便携版 + �
 | `prototype/*.py` | 人脸、分类、重复扫描、预览等推理脚本 |
 | `desktop/` | Electron 外壳与打包脚本 |
 | `docs/` | 需求、技术方案、原型与验收文档 |
-| `prototype/data/` | 运行时数据（索引、缩略图、人脸缓存），不入库 |
+| `prototype/data/` | 开发态运行时数据（索引、缩略图、人脸缓存），不入库；打包后运行在安装根 `data\` |
 
 ## 隐私
 
 - 仓库与发行包都不含任何用户媒体、索引或人物聚类数据。
 - 识别与分类全部在本机完成，不发网络请求、不调用在线模型。
-- 数据目录在程序目录内，不写系统盘用户目录；想彻底清空，删掉 `resources\app\prototype\data` 即可。
+- 数据目录在解压目录内的 `data\`，不写系统盘用户目录；想彻底清空，删掉 `data\` 即可。
 
 ## 许可证
 
 代码以 [MIT](LICENSE) 许可开源，可自由使用、修改与分发，请保留版权声明。
+
 
 
 

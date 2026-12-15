@@ -1,4 +1,4 @@
-﻿# 生成解压即用的便携版（自带 Python 运行时，不依赖用户安装 Python）
+# 生成解压即用的便携版（自带 Python 运行时，不依赖用户安装 Python）
 # 用法: powershell -ExecutionPolicy Bypass -File build-portable.ps1 [-KeepData] [-Zip]
 param(
   [switch]$KeepData,   # 带上现有 index.json（默认全新空库）
@@ -10,7 +10,7 @@ $repo    = Split-Path -Parent $PSScriptRoot
 $dist    = Join-Path $repo 'dist\拾光撷影'
 $portable = Join-Path $repo 'dist\拾光撷影-便携版'
 $appDir  = Join-Path $portable 'resources\app'
-$version = '0.0.4'
+$version = '0.0.5'
 
 # 运行期真正被读取的模型；引用不到的 fp32 变体（约 578 MB）不打包。
 # 文本塔（clip-text-*.onnx，约 62 MB）也不带：只带编译好的文本原型缓存，
@@ -63,15 +63,17 @@ Write-Host '复制自带 Python 运行时 ...'
 robocopy $runtimeSrc (Join-Path $appDir 'runtime\python') /E /NFL /NDL /NJH /NJS /NP | Out-Null
 if ($LASTEXITCODE -ge 8) { throw "复制运行时失败: $LASTEXITCODE" }
 
-$dataDir = Join-Path $appDir 'prototype\data'
-New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
+# 用户数据放安装目录下的 data\（与 resources\app 平级），升级时整包覆盖不会碰到它。
+# 包里只放程序自带的文本原型缓存；索引、缩略图、分类结果都不进包。
+$portableData = Join-Path $portable 'data'
+New-Item -ItemType Directory -Force -Path $portableData | Out-Null
 
 # 文本原型向量：只含提示词编码结果，没有用户数据；带上可省掉 242 MB 的 CLIP 文本模型
 $proto = Join-Path $repo 'prototype\data\clip-text-prototypes-v2.json'
-if (Test-Path $proto) { Copy-Item $proto (Join-Path $dataDir 'clip-text-prototypes-v2.json') -Force }
+if (Test-Path $proto) { Copy-Item $proto (Join-Path $portableData 'clip-text-prototypes-v2.json') -Force }
 
 if ($KeepData -and (Test-Path (Join-Path $repo 'prototype\data\index.json'))) {
-  Copy-Item (Join-Path $repo 'prototype\data\index.json') (Join-Path $dataDir 'index.json') -Force
+  Copy-Item (Join-Path $repo 'prototype\data\index.json') (Join-Path $portableData 'index.json') -Force
 }
 
 # 说明文档随包发布：根目录给第一次解压的人看，app 目录给程序内引用
@@ -121,3 +123,4 @@ if ($Zip) {
   Compress-Archive -Path (Join-Path $portable '*') -DestinationPath $zipPath -CompressionLevel Optimal
   Write-Host ("发行包: {0}（{1:N1} MB）" -f $zipPath, ((Get-Item $zipPath).Length / 1MB))
 }
+

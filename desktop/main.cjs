@@ -14,11 +14,51 @@ const serverScript = path.join(appRoot, 'prototype', 'server.mjs');
 const workDir = path.join(appRoot, 'work');
 const logFile = path.join(workDir, 'desktop.log');
 
+// 用户数据独立放安装目录下的 data\，与程序文件分离：升级时整包覆盖也不会碰到它。
+// 开发态（dist 里的 prototype 是指向源码目录的 Junction）继续用 prototype\data，避免把仓库数据搬走。
+const exeDir = path.dirname(process.execPath);
+const legacyDataDir = path.join(appRoot, 'prototype', 'data');
+const portableDataDir = path.join(exeDir, 'data');
+const devLinked = (() => { try { return fs.lstatSync(path.join(appRoot, 'prototype')).isSymbolicLink(); } catch { return false; } })();
+const dataDir = process.env.SGY_DATA_DIR ? path.resolve(process.env.SGY_DATA_DIR)
+  : (devLinked ? legacyDataDir : portableDataDir);
+
 let mainWindow = null;
 let serverProcess = null;
 let shuttingDown = false;
 
 try { fs.mkdirSync(workDir, { recursive: true }); } catch {}
+
+// 一次性的数据迁移：老版本把数据放在 resources\app\prototype\data，搬到安装目录 data\ 后升级就不受影响。
+// 只搬不删：搬不动（占用、跨卷）就复制，原件保留，宁可多占空间也不丢数据。
+function migrateLegacyData() {
+  if (devLinked) return;
+  try {
+    fs.mkdirSync(portableDataDir, { recursive: true });
+    const hasNew = fs.existsSync(path.join(portableDataDir, 'index.json'));
+    const hasLegacy = fs.existsSync(path.join(legacyDataDir, 'index.json'));
+    if (!hasNew && hasLegacy) {
+      let moved = 0;
+      for (const name of fs.readdirSync(legacyDataDir)) {
+        const from = path.join(legacyDataDir, name);
+        const to = path.join(portableDataDir, name);
+        if (fs.existsSync(to)) continue;
+        try { fs.renameSync(from, to); moved += 1; }
+        catch { try { fs.cpSync(from, to, { recursive: true }); moved += 1; } catch (error) { log(`migrate skip ${name}: ${error.message}`); } }
+      }
+      log(`data migrated: ${moved} entries -> ${portableDataDir}`);
+    }
+    // 程序自带的文本原型缓存：老版本在 resources 里，新位置没有时补一份
+    const protoName = 'clip-text-prototypes-v2.json';
+    const protoNew = path.join(portableDataDir, protoName);
+    const protoOld = path.join(legacyDataDir, protoName);
+    if (!fs.existsSync(protoNew) && fs.existsSync(protoOld)) {
+      try { fs.copyFileSync(protoOld, protoNew); } catch (error) { log(`prototypes copy failed: ${error.message}`); }
+    }
+  } catch (error) {
+    log(`data migration failed: ${error.message}`);
+  }
+}
 
 // 绿色化：Electron 自身的缓存/配置留在程序目录，不写系统盘用户目录
 try { app.setPath('userData', path.join(appRoot, '..', '..', 'userdata')); } catch {}
@@ -60,7 +100,7 @@ function startServer() {
   log(`starting server: ${serverScript}`);
   serverProcess = spawn(process.execPath, [serverScript], {
     cwd: path.join(appRoot, 'prototype'),
-    env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', PORT: String(PORT) },
+    env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', PORT: String(PORT), SGY_DATA_DIR: dataDir },
     windowsHide: true,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -149,7 +189,7 @@ async function selfCheckShot() {
 function firstPaintBackground() {
   let theme = 'system';
   try {
-    const saved = JSON.parse(fs.readFileSync(path.join(appRoot, 'prototype', 'data', 'ui-settings.json'), 'utf8'));
+    const saved = JSON.parse(fs.readFileSync(path.join(dataDir, 'ui-settings.json'), 'utf8'));
     if (saved && typeof saved.theme === 'string') theme = saved.theme;
   } catch { /* 无设置文件时跟随系统 */ }
   const { nativeTheme } = require('electron');
@@ -200,6 +240,7 @@ if (!gotLock) {
       app.quit();
       return;
     }
+    migrateLegacyData();
     createWindow();
   });
 

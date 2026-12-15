@@ -52,7 +52,7 @@ if (Test-Path $rcedit) {
     --set-version-string 'ProductName' '拾光撷影' `
     --set-version-string 'FileDescription' '拾光撷影 · 本地图片视频管理与智能分类' `
     --set-version-string 'CompanyName' '拾光撷影' `
-    --set-file-version '0.0.4' --set-product-version '0.0.4'
+    --set-file-version '0.0.5' --set-product-version '0.0.5'
 }
 
 $desktopPath = [Environment]::GetFolderPath('Desktop')
@@ -65,5 +65,6 @@ $lnk.Description = '拾光撷影 · 照片人物分类'
 $lnk.Save()
 
 Write-Host "构建完成: $dist"
+
 
 
