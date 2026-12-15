@@ -159,11 +159,11 @@
   const dimsText = (asset) => { const d = assetDims(asset); return d ? `${d.w}×${d.h}` : ''; };
   const shortSide = (asset) => { const d = assetDims(asset); return d ? Math.min(d.w, d.h) : 0; };
   const resFilterActive = () => RES_LIMITS[resFilter] > 0;
-  // 智能分类：与人物分类并列的独立视图，只按图片内容归类，不做人物区分。
+  // 智能分类：与人物识别并列的独立视图，只按图片内容归类，不做人物区分。
   const CATEGORY_KEYS = ['landscape', 'plant', 'food', 'animal', 'digital', 'person', 'selfie', 'group', 'anime', 'art', 'architecture', 'scan', 'receipt', 'card', 'qrcode', 'other'];
   const CATEGORY_LABELS = { landscape: '风景', plant: '植物', food: '美食', animal: '动物', digital: '数码', person: '人物', selfie: '自拍', group: '合影', anime: '二次元', art: '艺术', architecture: '建筑', scan: '文档扫描', receipt: '票据', card: '卡证', qrcode: '二维码', other: '其他' };
   let smartData = null, smartCategory = null, smartLoading = false, smartJobId = null, smartProgress = null;
-  // 人物识别是否正在跑：按钮在人物分类视图栏里，随 renderContext 重建，靠这个标记维持「识别中」状态
+  // 人物识别是否正在跑：按钮在人物识别视图栏里，随 renderContext 重建，靠这个标记维持「识别中」状态
   let personBusy = false;
   // 重复清理：不预扫描，点按钮才分析；keeps 记录每组用户指定的保留项，skips 记录被用户取消勾选的文件
   let dupeData = null, dupeJobId = null, dupeProgress = null, dupeKeeps = new Map(), dupeSkips = new Set(), dupeForced = new Set(), dupeLimit = 30, dupeType = 'all';
@@ -239,7 +239,7 @@
         : activeFolder ? `文件夹：${activeFolder}` : (view === 'people' ? '人物候选' : '全部媒体');
     $('crumbFolder').dataset.detail = personDetail ? '1' : '';
   }
-  // 「识别命中后把所在文件夹加入人物分类」是文件源级选项：不同相册的存放习惯不同（有的按人物分文件夹，有的按日期）。
+  // 「识别命中后把所在文件夹记进该人物」是文件源级选项：不同相册的存放习惯不同（有的按人物分文件夹，有的按日期）。
   const FOLDER_OPT_TIP = '适用于已经按人物分好文件夹的相册（例如「爸爸」「妈妈」各一个文件夹）。开启后，识别到某人时会把这张照片所在的文件夹记进这个人物，方便在人物详情里按文件夹整体移动、复制；文件夹里混着别人的照片也会一起被算进来，所以只有按人物分文件夹存放时才需要开启。关闭后只按单张照片归类。';
   function renderSources() {
     const sources = (db.sources || []).filter(source => source.kind !== 'organized-category');
@@ -252,7 +252,7 @@
       return `<div class="source-card ${activeSource === source.id ? 'active' : ''}" data-source="${esc(source.id)}">
         <div class="source-top"><div class="source-ico">${thumb ? `<img src="${esc(thumb)}" alt="" onerror="this.style.display='none'">` : ''}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 5h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1z"/><circle cx="9" cy="9" r="1.6"/><path d="M3 15l5-4 4 3 4-3 5 4"/></svg></div><div><div class="source-name"><span>${esc(source.label || source.path)}</span><span class="count">${count} 项${videos ? ` · ${videos} 视频` : ''}</span></div><div class="source-path">${esc(source.path)}</div></div></div>
         <div class="source-extra">
-          <label class="src-opt" title="${esc(FOLDER_OPT_TIP)}"><input type="checkbox" data-src-include="${esc(source.id)}"${includeFolder ? ' checked' : ''}><span>识别命中后把所在文件夹<br>加入人物分类</span></label>
+          <label class="src-opt" title="${esc(FOLDER_OPT_TIP)}"><input type="checkbox" data-src-include="${esc(source.id)}"${includeFolder ? ' checked' : ''}><span>识别命中后把所在文件夹<br>记进该人物</span></label>
           <button class="src-info" type="button" data-src-info="${esc(source.id)}" title="${esc(FOLDER_OPT_TIP)}" aria-label="说明">i</button>
         </div>
         <div class="source-actions"><button class="sourceRescan" data-source="${esc(source.id)}">重新扫描</button><button class="removeSource" data-source="${esc(source.id)}">移除</button></div>
@@ -1879,7 +1879,7 @@
       content.innerHTML = `<div class="smart-empty">
         <h3>智能分类</h3>
         <p>把当前文件源的图片按内容归类：风景、植物、美食、动物、数码、自拍、票据、卡证、二维码等。</p>
-        <p class="sub">与人物分类互不影响：人物分类回答“这是谁”，智能分类回答“这是什么”。自拍只算一个类别，不区分具体是谁。</p>
+        <p class="sub">与人物识别互不影响：人物识别回答“这是谁”，智能分类回答“这是什么”。自拍只算一个类别，不区分具体是谁。</p>
         <p class="sub">当前文件源共 ${(data?.imageTotal ?? 0).toLocaleString()} 张图片，分类在本机运行，耗时取决于图片数量与磁盘读取速度。</p>
         <button class="btn primary" type="button" data-act="smart-run">开始智能分类</button>
       </div>`;
@@ -2049,7 +2049,7 @@
           <div class="cb-group" style="margin-left:auto">${smartRunHtml('plain')}<span class="badge file">仅图片</span></div>`;        return;
       }
       const hasResult = !!(smartData && smartData.items && Object.keys(smartData.items).length);
-      bar.innerHTML = `<div class="cb-group"><span class="cb-label">智能分类</span><span style="font-size:12px;color:var(--ink-2)">按图片内容归类，与人物分类互不影响</span></div>
+      bar.innerHTML = `<div class="cb-group"><span class="cb-label">智能分类</span><span style="font-size:12px;color:var(--ink-2)">按图片内容归类，与人物识别互不影响</span></div>
         <div class="cb-group" style="margin-left:auto"><button class="btn calib-cta" type="button" data-act="calib-open" title="用你手动改过的分类训练本库专属的分类偏好"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" style="width:15px;height:15px"><path d="M4 19V5"/><path d="M4 19h16"/><path d="M7.5 15.5l3.6-4.4 3 2.6 4.4-6"/></svg><span>本库校准${smartData?.calibration?.ready ? `（${Number(smartData.calibration.samples || 0)}）` : ''}</span></button>${smartRunHtml('primary')}<span class="badge file">仅图片</span></div>`;
       return;
     } else {
@@ -2288,8 +2288,8 @@
   function renderOrganizationDialog() {
     const state = organizationDialogState;
     const person = personRecords().find(item => item.id === state.personId);
-    $('organizeTitle').textContent = state.assetIds.length ? '整理所选媒体到人物分类文件夹' : '新建人物分类文件夹';
-    $('organizeSummary').textContent = state.assetIds.length ? `已选 ${state.assetIds.length} 项。每个媒体只能移动到一个人物分类目录；多人物命中需要逐项选择。` : `将为“${person?.name || '待确认人物'}”创建空分类文件夹。`;
+    $('organizeTitle').textContent = state.assetIds.length ? '整理所选媒体到人物文件夹' : '新建人物文件夹';
+    $('organizeSummary').textContent = state.assetIds.length ? `已选 ${state.assetIds.length} 项。每个媒体只能移动到一个人物目录；多人物命中需要逐项选择。` : `将为“${person?.name || '待确认人物'}”创建空文件夹。`;
     $('organizeRoot').querySelector('span').textContent = state.targetRoot || '请选择目标根目录';
     $('organizeItems').innerHTML = state.assetIds.map(assetId => {
       const asset = assetById(assetId);
@@ -2298,7 +2298,7 @@
       const options = categories.map(item => `<option value="${esc(item.id)}" ${defaultCat === item.id ? 'selected' : ''}>${esc(item.name || '待确认人物')}</option>`).join('');
       const categoryControl = categories.length > 1
         ? `<select data-organization-asset="${esc(assetId)}">${options}</select>`
-        : `<span>${esc(categories[0]?.name || '没有人物分类')}</span>`;
+        : `<span>${esc(categories[0]?.name || '没有识别到人物')}</span>`;
       return `<div class="organize-item"><span>${esc(asset?.fileName || assetId)}<small class="sub"> · ${esc(sourceById(asset?.sourceId)?.label || '')}</small></span>${categoryControl}</div>`;
     }).join('');
     $('organizePreview').textContent = '';
@@ -2347,7 +2347,7 @@
       if (!response.ok) throw new Error(result.error || `请求失败（${response.status}）`);
       db = {...db, ...(result.db || {})};
       $('organizeDialog').close(); organizationDialogState = null; render();
-      setStatus(`已为“${person?.name || '人物分类'}”创建文件夹：${result.folderPath}`);
+      setStatus(`已为“${person?.name || '人物'}”创建文件夹：${result.folderPath}`);
     } catch (error) { $('organizePreview').textContent = `创建失败：${error.message}`; }
   }
   async function executeOrganizationFromDialog() {
@@ -2661,12 +2661,12 @@
     } catch (error) { setStatus(`重命名失败：${error.message}`, 'error'); } finally { if (button) button.disabled = false; }
   }
   async function deleteAsset(asset) {
-    const confirmed = await confirmAsk({ title: '确认删除', desc: `将把“${asset.fileName}”移入 Windows 回收站，并从当前索引和人物分类中移除。`, confirmText: '删除' });
+    const confirmed = await confirmAsk({ title: '确认删除', desc: `将把“${asset.fileName}”移入 Windows 回收站，并从当前索引和人物识别记录中移除。`, confirmText: '删除' });
     if (!confirmed) return;
     const button = $('deleteAsset'); if (button) button.disabled = true;
     try {
       await requestFileOperation('/api/file/delete', {path: asset.path, mode: 'recycle'});
-      $('selected').innerHTML = '<div class="hint">文件已移入回收站，并已从当前索引和人物分类中移除。</div>';
+      $('selected').innerHTML = '<div class="hint">文件已移入回收站，并已从当前索引和人物识别记录中移除。</div>';
       setStatus(`已将“${asset.fileName}”移入回收站`);
     } catch (error) { setStatus(`删除失败：${error.message}`, 'error'); if (button) button.disabled = false; }
   }
@@ -2858,7 +2858,7 @@
     const summary = [folders.length ? `${folders.length} 个文件夹` : '', files.length ? `${files.length} 个文件` : ''].filter(Boolean).join('、');
     const caveat = network
       ? '这个位置是网络盘，没有 Windows 回收站，删除后无法恢复。'
-      : '会移入 Windows 回收站，并从当前索引和人物分类中移除。';
+      : '会移入 Windows 回收站，并从当前索引和人物识别记录中移除。';
     const permanent = network;
     const runningRecog = !!(currentJob || personBusy);
     const confirmed = await confirmAsk({
@@ -3728,7 +3728,7 @@
     const recognizeCta = event.target.closest('#recogBox'); if (recognizeCta) { event.stopPropagation(); if (currentJob) { setStatus('人物识别正在进行中，请等待当前任务完成。'); return; } if (view !== 'people') setView('people'); recognize('incremental'); return; }
     const supplementVideosBtn = event.target.closest('#supplementVideos'); if (supplementVideosBtn) { event.stopPropagation(); if (currentJob) setStatus('已有识别任务进行中'); else supplementVideos(); return; }
     const sourceRescan = event.target.closest('.sourceRescan'); if (sourceRescan) { event.stopPropagation(); const s = sourceById(sourceRescan.dataset.source); if (s) { activeSource = s.id; render(); scan(s.path); } return; }
-    const remove = event.target.closest('.removeSource'); if (remove) { event.stopPropagation(); const source = sourceById(remove.dataset.source); const managed = source?.kind === 'organized-category'; if (await confirmAsk({ title: managed ? '移除整理目录' : '移除文件源', desc: managed ? '只从浏览列表移除这个人物整理目录，不会删除实际文件；人物分类仍保留与真实目录的改名联动。' : '只移除这个文件源的索引和分类结果，不会删除原文件。', confirmText: '移除' }) === false) return; try { db = await readJson(await fetch('/api/source/remove', {method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify({sourceId:remove.dataset.source})})); if (activeSource === remove.dataset.source) activeSource = null; activeFolder = null; activePerson = null; setStatus(managed ? '已从浏览列表移除整理目录，实际文件和人物目录绑定保留' : '文件源已移除，原文件未删除'); render(); } catch (error) { setStatus(`移除失败：${error.message}`, 'error'); } return; }
+    const remove = event.target.closest('.removeSource'); if (remove) { event.stopPropagation(); const source = sourceById(remove.dataset.source); const managed = source?.kind === 'organized-category'; if (await confirmAsk({ title: managed ? '移除整理目录' : '移除文件源', desc: managed ? '只从浏览列表移除这个人物整理目录，不会删除实际文件；人物记录仍保留与真实目录的改名联动。' : '只移除这个文件源的索引和分类结果，不会删除原文件。', confirmText: '移除' }) === false) return; try { db = await readJson(await fetch('/api/source/remove', {method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify({sourceId:remove.dataset.source})})); if (activeSource === remove.dataset.source) activeSource = null; activeFolder = null; activePerson = null; setStatus(managed ? '已从浏览列表移除整理目录，实际文件和人物目录绑定保留' : '文件源已移除，原文件未删除'); render(); } catch (error) { setStatus(`移除失败：${error.message}`, 'error'); } return; }
     const srcInfo = event.target.closest('[data-src-info]'); if (srcInfo) { event.stopPropagation(); toast(FOLDER_OPT_TIP, 9000); return; }
     const srcExtra = event.target.closest('.source-extra'); if (srcExtra) { event.stopPropagation(); return; }
     const source = event.target.closest('.source-card'); if (source) { const nextSource = source.dataset.source; if (nextSource === activeSource) return; const staySmart = view === 'smart'; const stayDupe = view === 'dupes'; activeSource = nextSource; activeFolder = null; activePerson = null; selectedMergePeople.clear(); browsePath = '.'; browseSel.clear(); smartData = null; smartCategory = null; dupeData = null; dupeKeeps.clear(); dupeSkips.clear(); dupeLimit = 30; if (stayDupe) { render(); loadDupes(); return; } if (staySmart) { render(); loadSmart(); } else { setView('browse'); showLatestRecognitionRun(); } return; }

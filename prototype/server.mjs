@@ -577,11 +577,11 @@ async function moveFileAcrossVolumes(sourcePath, targetPath) {
 function ensureManagedCategorySource(db, binding, person) {
   let source = db.sources.find((item) => item.id === binding.sourceId) || db.sources.find((item) => path.resolve(item.path).toLowerCase() === path.resolve(binding.folderPath).toLowerCase());
   if (!source) {
-    source = { id: binding.sourceId, path: binding.folderPath, label: person.name || '人物分类', kind: 'organized-category', categoryId: person.id, createdAt: new Date().toISOString(), scannedAt: null, counts: { images: 0, videos: 0, raw: 0, unsupported: 0, errors: 0 }, excludedPaths: [] };
+    source = { id: binding.sourceId, path: binding.folderPath, label: person.name || '人物', kind: 'organized-category', categoryId: person.id, createdAt: new Date().toISOString(), scannedAt: null, counts: { images: 0, videos: 0, raw: 0, unsupported: 0, errors: 0 }, excludedPaths: [] };
     db.sources.push(source);
   }
   source.path = binding.folderPath;
-  source.label = person.name || '人物分类';
+  source.label = person.name || '人物';
   source.kind = 'organized-category';
   source.categoryId = person.id;
   binding.sourceId = source.id;
@@ -630,13 +630,13 @@ async function inspectOrganizationRequest(db, value) {
     if (!source || !isWithin(asset.path, source.path)) return { error: `媒体文件源状态无效：${asset.fileName}`, status: 403 };
     if (activeJobForSource(source.id)) return { error: `文件源正在识别人脸，请完成后再整理：${source.label || source.path}`, status: 409 };
     const categories = categoryForAsset(db, asset.id);
-    if (!categories.length) return { error: `媒体没有可整理的人物分类：${asset.fileName}`, status: 400 };
+    if (!categories.length) return { error: `媒体没有可整理的人物：${asset.fileName}`, status: 400 };
     const selectedCategoryId = assignments[asset.id] || (categories.length === 1 ? categories[0].id : null);
     const selectedCategory = categories.find((item) => item.id === selectedCategoryId);
     const requiresCategoryChoice = categories.length > 1 && !selectedCategory;
     const category = selectedCategory || categories[0];
     const nameError = validateWindowsFileName(category.name);
-    if (nameError) return { error: `人物分类“${category.name}”不能用作文件夹名称：${nameError}`, status: 400 };
+    if (nameError) return { error: `人物“${category.name}”不能用作文件夹名称：${nameError}`, status: 400 };
     const folderPath = value.flat ? targetRoot : path.resolve(targetRoot, category.name);
     const binding = (db.organizationFolders || []).find((item) => item.personId === category.id && path.resolve(item.targetRoot).toLowerCase() === targetRoot.toLowerCase());
     const folderExists = await fs.stat(folderPath).then((stat) => stat.isDirectory(), () => false);
@@ -2193,7 +2193,7 @@ async function executeOrganization(db, value) {
   for (const file of operation.files.filter((item) => item.status === 'pending')) {
     const current = db.assets.find((asset) => asset.id === file.assetId);
     const person = db.people.find((item) => item.id === file.personId);
-    if (!current || !person) { file.status = 'failed'; file.error = '媒体或人物分类已变化'; await saveDb(db); continue; }
+    if (!current || !person) { file.status = 'failed'; file.error = '媒体或人物记录已变化'; await saveDb(db); continue; }
     const targetRoot = plan.targetRoot;
     const folderPath = path.dirname(file.targetPath);
     const bindingId = folderBindingId(person.id, targetRoot);
@@ -2294,12 +2294,12 @@ async function undoOrganization(db, operationId) {
 
 async function createOrganizationFolder(db, value) {
   const person = (db.people || []).find((item) => item.id === value.personId);
-  if (!person) return { error: '人物分类不存在', status: 404 };
+  if (!person) return { error: '人物记录不存在', status: 404 };
   if (typeof value.targetRoot !== 'string' || !value.targetRoot || !path.isAbsolute(value.targetRoot)) return { error: '请选择有效的目标根目录', status: 400 };
   const targetRoot = path.resolve(value.targetRoot);
   if (!(await fs.stat(targetRoot).then((stat) => stat.isDirectory(), () => false))) return { error: '目标根目录不存在或不是文件夹', status: 400 };
   const nameError = validateWindowsFileName(person.name || '待确认人物');
-  if (nameError) return { error: `人物分类不能用作文件夹名称：${nameError}`, status: 400 };
+  if (nameError) return { error: `人物名称不能用作文件夹名称：${nameError}`, status: 400 };
   const folderPath = path.resolve(targetRoot, person.name || '待确认人物');
   const bindingId = folderBindingId(person.id, targetRoot);
   let binding = (db.organizationFolders || []).find((item) => item.id === bindingId);
@@ -2415,7 +2415,7 @@ async function pruneEmptyDirectories(dir) {
 
 async function transferFolders(db, value) {
   const person = (db.people || []).find((item) => item.id === value.personId);
-  if (!person) return { error: '人物分类不存在', status: 404 };
+  if (!person) return { error: '人物记录不存在', status: 404 };
   const mode = value.mode === 'copy' ? 'copy' : 'move';
   const keepName = value.keepName !== false;
   if (typeof value.targetRoot !== 'string' || !value.targetRoot || !path.isAbsolute(value.targetRoot)) return { error: '请选择有效的目标位置', status: 400 };
@@ -2514,7 +2514,7 @@ async function transferFolders(db, value) {
 
 async function copyPersonPhotos(db, value) {
   const person = (db.people || []).find((item) => item.id === value.personId);
-  if (!person) return { error: '人物分类不存在', status: 404 };
+  if (!person) return { error: '人物记录不存在', status: 404 };
   if (typeof value.targetRoot !== 'string' || !value.targetRoot || !path.isAbsolute(value.targetRoot)) return { error: '请选择有效的目标位置', status: 400 };
   const targetRoot = path.resolve(value.targetRoot);
   if (!(await fs.stat(targetRoot).then((stat) => stat.isDirectory(), () => false))) return { error: '目标位置不存在或不是文件夹', status: 400 };
@@ -2802,7 +2802,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && url.pathname === '/api/select-folder') {
       try {
         const value = await body(req);
-        const description = value.purpose === 'organize' ? '选择人物分类整理的目标根目录' : value.purpose === 'browse' ? '选择移动或复制的目标文件夹' : '选择要扫描的图片或视频文件夹';
+        const description = value.purpose === 'organize' ? '选择人物整理的目标根目录' : value.purpose === 'browse' ? '选择移动或复制的目标文件夹' : '选择要扫描的图片或视频文件夹';
         const initialPath = (value.initialPath && typeof value.initialPath === 'string') ? value.initialPath : null;
         const picked = await pickFolder(description, initialPath);
         const reason = picked.path ? 'selected' : picked.code === 1 ? 'cancelled' : picked.code === 0 ? 'empty' : 'error';
@@ -2815,7 +2815,7 @@ const server = http.createServer(async (req, res) => {
       const personId = url.searchParams.get('personId') || '';
       const limit = Math.max(1, Math.min(12, Number(url.searchParams.get('limit') || 8)));
       const person = (db.people || []).find((item) => item.id === personId);
-      if (!person) return json(res, 404, { error: '人物分类不存在' });
+      if (!person) return json(res, 404, { error: '人物记录不存在' });
       const quality = (face) => {
         const box = Array.isArray(face.box) ? face.box : [];
         const side = Math.min(Number(box[2]) || 0, Number(box[3]) || 0);
@@ -2836,7 +2836,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && url.pathname === '/api/person/folders') {
       const personId = url.searchParams.get('personId') || '';
       const person = (db.people || []).find((item) => item.id === personId) || (db.ignoredPeople || []).find((item) => (item.personId || item.id) === personId);
-      if (!person) return json(res, 404, { error: '人物分类不存在' });
+      if (!person) return json(res, 404, { error: '人物记录不存在' });
       return json(res, 200, personFolderSummary(db, person));
     }
     if (req.method === 'POST' && url.pathname === '/api/files/transfer') {
@@ -2854,7 +2854,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && url.pathname === '/api/person/transfer') {
       const value = await body(req);
       const person = (db.people || []).find((item) => item.id === value.personId);
-      if (!person) return json(res, 404, { error: '人物分类不存在' });
+      if (!person) return json(res, 404, { error: '人物记录不存在' });
       const scope = value.scope === 'folders' ? 'folders' : 'photos';
       const mode = value.mode === 'copy' ? 'copy' : 'move';
       try {
