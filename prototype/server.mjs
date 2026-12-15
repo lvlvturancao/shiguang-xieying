@@ -2745,7 +2745,12 @@ const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
     if (url.pathname.startsWith('/api/') && !url.pathname.startsWith('/api/media') && !url.pathname.startsWith('/api/thumbnail') && !url.pathname.startsWith('/api/face-preview')) apiLog(`${new Date().toISOString()} ${req.method} ${url.pathname}${url.search}\n`);
     if (req.method === 'GET' && url.pathname === '/api/index') {
-      const tag = `"r${dbRevision}-${(db.assets || []).length}"`;
+      // ETag 必须由「磁盘上的真实内容」决定：dbRevision 只是本进程内的计数器，重启后从 0 开始，
+      // 拿它当版本号会让浏览器带着上一次（另一个进程）的 ETag 命中 304，界面于是长期显示旧索引
+      // ——表现就是「跑完全量识别，人物视图还是旧分组 / 看不到某个人的分组」。
+      let stamp = '';
+      try { const st = await fs.stat(dataFile); stamp = `${Math.round(st.mtimeMs)}-${st.size}`; } catch { /* 索引还没落盘 */ }
+      const tag = `"r${dbRevision}-${(db.assets || []).length}-${(db.people || []).length}-${(db.ignoredPeople || []).length}-${stamp}"`;
       if (req.headers['if-none-match'] === tag) { res.writeHead(304, { etag: tag, 'cache-control': 'no-cache' }); return res.end(); }
       const payloads = indexPayloads(db);
       const useGzip = /\bgzip\b/.test(String(req.headers['accept-encoding'] || ''));
