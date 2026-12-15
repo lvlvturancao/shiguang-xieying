@@ -3647,7 +3647,9 @@
     const browseEntryEl = event.target.closest('[data-bentry]');
     if (browseEntryEl) {
       const id = browseEntryEl.dataset.bentry;
-      const entries = browseEntries(buildDirIndex());
+      // 搜索「当前文件源」时列表来自 browseAllEntries，不能只按当前目录查，否则点选后预览不刷新。
+      const dirIndex = buildDirIndex();
+      const entries = searchQuery && searchScope === 'source' ? browseAllEntries(dirIndex) : browseEntries(dirIndex);
       const at = entries.findIndex(entry => entry.id === id);
       if (event.shiftKey && browseAnchor && at >= 0) {
         const from = entries.findIndex(entry => entry.id === browseAnchor);
