@@ -24,12 +24,15 @@ RAW_EXTENSIONS = IMAGE_EXTENSIONS - {'.jpg', '.jpeg', '.png', '.webp', '.gif', '
 # 人物分组前先排除明显不可用的检测结果。最小边使用“短边比例 + 绝对下限”
 # 的较大值，避免 4K 图像里的远处路人污染分组，同时不会用模糊阈值误删小脸。
 MIN_FACE_SIDE_PX = float(os.environ.get('FACE_MIN_SIDE_PX', '48'))
-MIN_FACE_SIDE_RATIO = float(os.environ.get('FACE_MIN_SIDE_RATIO', '0.025'))
+MIN_FACE_SIDE_RATIO = float(os.environ.get('FACE_MIN_SIDE_RATIO', '0.012'))
 MIN_SHARPNESS = float(os.environ.get('FACE_MIN_SHARPNESS', '12'))
 # 人脸检测在缩小后的图上执行（检测对这种分辨率不敏感），检测框再还原到原图坐标。
 # 视频帧存在运动模糊、侧脸和舞台强光，检测分数普遍低于静态照片，
 # 直接沿用照片的 0.9 阈值会漏掉大量真实人脸，因此视频单独用 0.7。
 MAX_DETECT_SIDE = 1600
+# 照片的检测分数：0.9 会把远景、侧脸、逆光的大量真人判成「没检测到」，
+# 降到 0.8 后同一批素材能多捞回一批真脸，误检交给后面的聚类和人工确认。
+IMAGE_SCORE_THRESHOLD = float(os.environ.get('FACE_IMAGE_SCORE_THRESHOLD', '0.8'))
 VIDEO_SCORE_THRESHOLD = float(os.environ.get('FACE_VIDEO_SCORE_THRESHOLD', '0.7'))
 # 相机内嵌 JPEG 预览的短边低于该值时不可信，回退 RAW 全解码。
 MIN_PREVIEW_SIDE = 600
@@ -72,7 +75,7 @@ def read_image(path: Path):
     return image, 'file'
 
 
-def detector_and_recognizer(score_threshold=0.9):
+def detector_and_recognizer(score_threshold=IMAGE_SCORE_THRESHOLD):
     models = Path(os.environ.get('FACE_MODELS_DIR', Path(__file__).resolve().parent.parent / 'models'))
     yunet = models / 'yunet.onnx'
     sface = models / 'sface.onnx'
@@ -103,9 +106,11 @@ def _empty_filter_stats():
     }
 
 
-def _face_quality(frame, face, original_size=None):
+def _face_quality(frame, face, original_size=None, scale=1.0):
     """计算脸框大小和局部清晰度；调用方先按尺寸过滤，再做特征提取。
-    frame 是检测图（可能被缩放），original_size 是原图尺寸，用于保持“按原图比例过滤路人”的口径不变。"""
+    frame 是检测图（可能被缩放），original_size 是原图尺寸，用于保持“按原图比例过滤路人”的口径不变。
+    注意：actual_width/actual_height 是检测图上的像素，门槛算出来是原图像素，必须乘 scale 换算到同一坐标系，
+    否则 5312×3984 的照片缩到 1600 后，等于要求原图脸高 ≥ 短边 8.3%（约 330px），远景人脸会被整批误杀。"""
     height, width = frame.shape[:2]
     x, y, box_width, box_height = [float(value) for value in face[:4]]
     left = max(0, int(round(x)))
@@ -117,6 +122,7 @@ def _face_quality(frame, face, original_size=None):
     min_side = min(actual_width, actual_height)
     src_w, src_h = original_size or (width, height)
     required_min_side = max(MIN_FACE_SIDE_PX, min(src_w, src_h) * MIN_FACE_SIDE_RATIO)
+    required_in_frame = required_min_side * scale
     quality = {
         'width': actual_width,
         'height': actual_height,
@@ -124,7 +130,7 @@ def _face_quality(frame, face, original_size=None):
         'requiredMinSide': round(float(required_min_side), 2),
         'sharpness': None,
     }
-    if min_side < required_min_side or actual_width <= 0 or actual_height <= 0:
+    if min_side < required_in_frame or actual_width <= 0 or actual_height <= 0:
         return quality, 'small'
     roi = frame[top:bottom, left:right]
     gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
@@ -147,7 +153,7 @@ def detect(frame, detector, recognizer, frame_index=None, time_ms=None, scale=1.
         return output, filter_stats
     for face in detected:
         filter_stats['detected'] += 1
-        quality, filtered_reason = _face_quality(frame, face, original_size or (height, width))
+        quality, filtered_reason = _face_quality(frame, face, original_size or (height, width), scale)
         if filtered_reason:
             filter_stats['filtered'] += 1
             filter_stats['filteredSmall' if filtered_reason == 'small' else 'filteredBlurry'] += 1
@@ -282,3 +288,5 @@ def main():
 
 if __name__ == '__main__':
     main()
+
+

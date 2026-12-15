@@ -20,9 +20,11 @@ const bundledPython = path.join(process.env.USERPROFILE || '', '.cache', 'codex-
 const systemPython = path.join(process.env.LOCALAPPDATA || '', 'Programs', 'Python', 'Python312', 'python.exe');
 const qualityFilter = {
   minFaceSidePx: Number(process.env.FACE_MIN_SIDE_PX || 48),
-  minFaceSideRatio: Number(process.env.FACE_MIN_SIDE_RATIO || 0.025),
+  minFaceSideRatio: Number(process.env.FACE_MIN_SIDE_RATIO || 0.012),
   minSharpness: Number(process.env.FACE_MIN_SHARPNESS || 12),
 };
+// 照片检测置信度：必须进缓存键，否则调低阈值后仍然命中 0.9 时期的旧结果，改参数等于没改。
+const imageScoreThreshold = Number(process.env.FACE_IMAGE_SCORE_THRESHOLD || 0.8);
 // 常驻识别 worker 数量：受 CPU 核数约束，但 RAW/视频解码与推理都吃 CPU，封顶 4 路。
 const WORKER_COUNT = Math.min(4, Math.max(1, os.cpus().length || 4));
 const CACHE_MAX_BYTES = 60 * 1024 * 1024;
@@ -89,6 +91,10 @@ export class LocalInferenceProvider {
     this.dependencies = dependencyRoot;
     this.workerCount = WORKER_COUNT;
     this._workers = [];
+    this._gate = null;
+    this._gateSeq = 0;
+    this._gateEnabled = process.env.FACE_HUMAN_GATE !== '0';
+    this._gateScript = path.join(prototypeRoot, 'face_human_gate.py');
     this._seq = 0;
     this._cache = new Map();
     this._cacheDirty = false;
@@ -104,7 +110,7 @@ export class LocalInferenceProvider {
       provider: this.name,
       modelLoaded: yunet && sface,
       identityClustering: yunet && sface,
-      capabilities: ['face-detection', 'face-embedding', 'cosine-clustering', 'face-quality-filter', 'cr3-raw', 'cr3-preview', 'video-keyframes'],
+      capabilities: ['face-detection', 'face-embedding', 'cosine-clustering', 'face-quality-filter', 'cr3-raw', 'cr3-preview', 'video-keyframes', 'human-face-gate'],
       qualityFilter,
       workerCount: WORKER_COUNT,
       cache: { entries: this._cache.size, file: cacheFile },
@@ -125,8 +131,9 @@ export class LocalInferenceProvider {
     // 视频键带检测口径版本号，口径调整后旧视频结果自然失效。
     const isVideo = /\.(mp4|mov|mkv|avi|webm|m4v)$/i.test(file);
     if (isVideo) return JSON.stringify(['video', pipelineVersion, file, stat.size, stat.mtimeMs, options.maxVideoFrames || VIDEO_FRAMES, qualityFilter]);
-    // 图片不涉及抽帧，键里的帧数位固定为历史值 12，保证已有缓存继续可读。
-    return JSON.stringify([file, stat.size, stat.mtimeMs, 12, qualityFilter]);
+    // 图片键里的帧数位固定为历史值 12；检测置信度作为末位加入，
+    // 一旦调整阈值，0.9 时期的旧缓存自然失效，避免「改了参数却仍然读到旧结果」。
+    return JSON.stringify([file, stat.size, stat.mtimeMs, 12, qualityFilter, imageScoreThreshold]);
   }
 
   _loadCache() {
@@ -225,6 +232,56 @@ export class LocalInferenceProvider {
     const key = this._cacheKey(file, options);
     if (!key) return null;
     return this._cache.get(key) || null;
+  }
+
+  // ---- 真人判定：雕像/蜡像/绘画里的脸也会被检出，用单独一个 CLIP 进程逐脸复核 ----
+  // 结果不做持久缓存：写入缓存的是纯检测结果，判定每次现算，改阈值后立刻生效。
+
+  _startGate() {
+    if (this._gate) return this._gate;
+    const proc = spawn(this.python, [this._gateScript, '--worker'], { windowsHide: true, env: pythonEnvironment() });
+    const gate = { proc, pending: new Map(), buf: '', ready: null };
+    let markReady;
+    gate.readyPromise = new Promise((resolve) => { markReady = resolve; });
+    gate.proc.stdout.on('data', (chunk) => {
+      gate.buf += chunk.toString('utf8');
+      let idx;
+      while ((idx = gate.buf.indexOf('\n')) >= 0) {
+        const line = gate.buf.slice(0, idx);
+        gate.buf = gate.buf.slice(idx + 1);
+        if (!line.trim()) continue;
+        let msg;
+        try { msg = JSON.parse(line); } catch { continue; }
+        if (msg.ready !== undefined) { markReady(msg.ready === true); continue; }
+        const entry = gate.pending.get(msg.id);
+        if (!entry) continue;
+        gate.pending.delete(msg.id);
+        entry.resolve(msg.results && msg.results.length ? msg.results : null);
+      }
+    });
+    gate.proc.stderr.on('data', () => { /* 诊断信息不阻塞 */ });
+    gate.proc.on('close', () => {
+      for (const [, entry] of gate.pending) entry.resolve(null);
+      gate.pending.clear();
+      if (this._gate === gate) this._gate = null;
+      markReady(false);
+    });
+    this._gate = gate;
+    return gate;
+  }
+
+  async checkHumanFaces(file, boxes) {
+    if (!this._gateEnabled || !Array.isArray(boxes) || !boxes.length) return null;
+    const gate = this._startGate();
+    const ready = await gate.readyPromise;
+    if (!ready) return null;
+    const id = ++this._gateSeq;
+    return new Promise((resolve) => {
+      // 判定失败按“保留”处理，宁可多留一张也不要误删真人。
+      const timer = setTimeout(() => { gate.pending.delete(id); resolve(null); }, 20000);
+      gate.pending.set(id, { resolve: (value) => { clearTimeout(timer); resolve(value); } });
+      gate.proc.stdin.write(JSON.stringify({ id, path: file, boxes }) + '\n');
+    });
   }
 
   analyzeAsset(file, options = {}) {

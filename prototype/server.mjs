@@ -1696,7 +1696,27 @@ function jobSnapshot(job) {
 }
 
 function emptyFilterStats() {
-  return { detected: 0, accepted: 0, filtered: 0, filteredSmall: 0, filteredBlurry: 0, filteredIgnored: 0, embeddingErrors: 0 };
+  return { detected: 0, accepted: 0, filtered: 0, filteredSmall: 0, filteredBlurry: 0, filteredNonHuman: 0, filteredIgnored: 0, embeddingErrors: 0 };
+}
+
+// 人脸检测只管“像不像脸”，雕像、蜡像、面具、画作里的脸同样会被检出来。
+// 这里再过一遍 CLIP 的真人判定，把非真人脸从候选里剔除；判定不可用时按“保留”处理。
+async function applyHumanGate(asset, result) {
+  if (!result || result.state !== 'ok' || !Array.isArray(result.faces) || !result.faces.length) return result;
+  const verdicts = await inference.checkHumanFaces(asset.path, result.faces.map((face) => face.box));
+  if (!verdicts || verdicts.length !== result.faces.length) return result;
+  const kept = result.faces.filter((face, index) => !verdicts[index] || verdicts[index].human !== false);
+  const dropped = result.faces.length - kept.length;
+  if (!dropped) return result;
+  const stats = result.filterStats || {};
+  result.faces = kept;
+  result.filterStats = {
+    ...stats,
+    filteredNonHuman: Number(stats.filteredNonHuman || 0) + dropped,
+    filtered: Number(stats.filtered || 0) + dropped,
+    accepted: Math.max(0, Number(stats.accepted || 0) - dropped),
+  };
+  return result;
 }
 
 function mergeFilterStats(target, source) {
@@ -1804,6 +1824,9 @@ function mergeCentroid(a, aCount, b, bCount) {
 async function runRecognitionJob(job, candidates, includeFolders, options = {}) {
   job.status = 'running';
   const facesByIndex = new Map();
+  // 台账只记真正处理过的文件。以前把整批候选都记成「已扫」，中途取消或关窗口后，
+  // 没处理完的那部分下一轮会被当成已扫描直接跳过，几轮下来就会出现「跑过好几轮，库却没覆盖」。
+  const processedIds = new Set();
   const errors = [];
   const limit = Math.max(1, inference.workerCount || 4);
   let cursor = 0;
@@ -1817,7 +1840,9 @@ async function runRecognitionJob(job, candidates, includeFolders, options = {}) 
       job.message = `正在识别 ${job.processed + 1} / ${job.total}：${asset.fileName}`;
       const result = await inference.analyzeAsset(asset.path, { maxVideoFrames: 16 });
       if (job.cancelled) break;
+      await applyHumanGate(asset, result);
       job.processed += 1;
+      processedIds.add(asset.id);
       if (result.state === 'ok') {
         facesByIndex.set(index, { faces: result.faces || [], filterStats: result.filterStats });
       } else {
@@ -1937,9 +1962,10 @@ async function runRecognitionJob(job, candidates, includeFolders, options = {}) 
     db.people = [...db.people.filter((person) => !personBelongsToSource(person, job.sourceId, db.assets)), ...people];
   }
 
-  // 识别台账：记录这个文件源已经扫过哪些文件，增量时只补没扫过的部分。
+  // 识别台账：记录这个文件源真正处理过哪些文件，增量时只补没扫过的部分。
+  // 只写 processedIds：取消、关窗口、中途失败时不把没跑到的候选算作已扫描，下次增量会自动补上。
   const scanned = new Set(options.ledgerBase || []);
-  for (const asset of candidates) scanned.add(asset.id);
+  for (const assetId of processedIds) scanned.add(assetId);
   const alive = new Set(db.assets.filter((asset) => asset.sourceId === job.sourceId).map((asset) => asset.id));
   db.faceScans = {
     ...(db.faceScans || {}),
@@ -1948,7 +1974,7 @@ async function runRecognitionJob(job, candidates, includeFolders, options = {}) 
   job.people = people;
   job.errors = errors.length;
   const incrementalNote = mode === 'incremental' ? `（增量：并入 ${job.summary?.joined ?? 0} 组，新建 ${job.summary?.created ?? 0} 组）` : '';
-  job.message = job.cancelled ? '识别已取消' : `识别完成：保留 ${job.faces} 张人脸，过滤模糊 ${job.filterStats.filteredBlurry} 张、过小 ${job.filterStats.filteredSmall} 张、已忽略 ${job.filterStats.filteredIgnored} 张，形成 ${people.length} 组人物${incrementalNote}`;
+  job.message = job.cancelled ? '识别已取消' : `识别完成：保留 ${job.faces} 张人脸，过滤模糊 ${job.filterStats.filteredBlurry} 张、过小 ${job.filterStats.filteredSmall} 张、非真人 ${job.filterStats.filteredNonHuman || 0} 张、已忽略 ${job.filterStats.filteredIgnored} 张，形成 ${people.length} 组人物${incrementalNote}`;
   job.status = job.cancelled ? 'cancelled' : 'completed';
   job.finishedAt = new Date().toISOString();
   db.recognitionRuns = { ...(db.recognitionRuns || {}), [job.sourceId]: recognitionSummary(job) };
@@ -2034,6 +2060,7 @@ async function supplementVideoFaces(job, sourceId, options = {}) {
       job.current = asset.fileName;
       job.message = `视频补全 ${job.processed + 1} / ${job.total}：${asset.fileName}`;
       const result = await inference.analyzeAsset(asset.path, { maxVideoFrames: maxFrames });
+      await applyHumanGate(asset, result);
       job.processed += 1;
       if (result.state === 'ok') {
         for (const face of result.faces || []) if (Array.isArray(face.embedding)) collected.push({ assetId: asset.id, path: asset.path, sourceId, folder: asset.folder, ...face });
