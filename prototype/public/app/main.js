@@ -77,7 +77,7 @@
   function applyRuntimeSettings() {
     type = pickOne(settings.mediaType, ['all', 'image', 'video'], 'all');
     personSort = settings.sortPerson || 'media-desc';
-    personFaceFilter = pickOne(settings.faceFilter, [0, 2, 3, 5], 0);
+    personFaceFilter = pickOne(settings.faceFilter, [0, 2, 3, 5], 3);
     showIgnoredPeople = settings.showIgnored === true;
     folderSort = pickOne(settings.sortFolder, ['count', 'name', 'date'], 'count');
     folderDir = pickOne(settings.dirFolder, ['asc', 'desc'], 'desc');
@@ -140,7 +140,7 @@
   }
   const pickOne = (value, allowed, fallback) => allowed.includes(value) ? value : fallback;
   let db = {sources: [], assets: [], folders: [], people: [], settings: {includeFolderOnMatch: false}};
-  let view = 'browse', type = pickOne(settings.mediaType, ['all', 'image', 'video'], 'all'), activeSource = null, activeFolder = null, activePerson = null, currentJob = null, showIgnoredPeople = settings.showIgnored === true, personFaceFilter = pickOne(settings.faceFilter, [0, 2, 3, 5], 0), personSort = settings.sortPerson || 'media-desc', selectedMergePeople = new Set(), folderSort = pickOne(settings.sortFolder, ['count', 'name', 'date'], 'count'), folderDir = pickOne(settings.dirFolder, ['asc', 'desc'], 'desc');
+  let view = 'browse', type = pickOne(settings.mediaType, ['all', 'image', 'video'], 'all'), activeSource = null, activeFolder = null, activePerson = null, currentJob = null, showIgnoredPeople = settings.showIgnored === true, personFaceFilter = pickOne(settings.faceFilter, [0, 2, 3, 5], 3), personSort = settings.sortPerson || 'media-desc', selectedMergePeople = new Set(), folderSort = pickOne(settings.sortFolder, ['count', 'name', 'date'], 'count'), folderDir = pickOne(settings.dirFolder, ['asc', 'desc'], 'desc');
   let personDetail = false, personDetailTab = pickOne(settings.detailTab, ['photos', 'folders'], 'photos'), personFolderData = null, personFolderLoading = false, transfer = null;
   let layoutLeft = 258, layoutRight = 320;
   let browseView = pickOne(settings.browseView, ['grid', 'list', 'wall'], 'grid'), browseSort = pickOne(settings.browseSort, ['name', 'date', 'size', 'count', 'people'], 'name'), browseDir = pickOne(settings.browseDir, ['asc', 'desc'], 'asc');
@@ -372,8 +372,8 @@
     const ignoredCount = allPeople.filter(personIgnored).length;
     const sorters = { 'faces-desc': (a, b) => ((b.faceCount || 0) - (a.faceCount || 0)), 'faces-asc': (a, b) => ((a.faceCount || 0) - (b.faceCount || 0)), 'media-desc': (a, b) => (personMediaCount(b) - personMediaCount(a)), 'media-asc': (a, b) => (personMediaCount(a) - personMediaCount(b)) };
     const people = allPeople.filter(person => showIgnoredPeople || !personIgnored(person)).sort(sorters[personSort] || sorters['media-desc']);
-    const filteredVisible = personFaceFilter ? people.filter(person => !personIgnored(person) && (person.faceCount || 0) < personFaceFilter).length : 0;
-    const visible = personFaceFilter ? people.filter(person => personIgnored(person) || (person.faceCount || 0) >= personFaceFilter) : people;
+    const filteredVisible = personFaceFilter ? people.filter(person => !personIgnored(person) && personMediaCount(person) < personFaceFilter).length : 0;
+    const visible = personFaceFilter ? people.filter(person => personIgnored(person) || personMediaCount(person) >= personFaceFilter) : people;
     const personKeyword = personQuery.trim().toLowerCase();
     const named = personKeyword ? visible.filter(person => String(person.name || '').toLowerCase().includes(personKeyword)) : visible;
     const typed = peopleType === 'all' ? named : named.filter(person => personMediaCount(person) > 0);
@@ -2030,7 +2030,7 @@
       }
       const allPeople = personRecords().filter(personInSource);
       const ignoredCount = allPeople.filter(personIgnored).length;
-      const filteredVisible = personFaceFilter ? allPeople.filter(person => !personIgnored(person) && (person.faceCount || 0) < personFaceFilter).length : 0;
+      const filteredVisible = personFaceFilter ? allPeople.filter(person => !personIgnored(person) && personMediaCount(person) < personFaceFilter).length : 0;
       // 「识别命中后把所在文件夹记进该人物」是人物识别的选项，放在这个视图的视图栏里，跟随当前文件源保存。
       const srcObj = activeSourceObj();
       const includeFolder = Boolean(srcObj?.includeFolderOnMatch ?? db.settings?.includeFolderOnMatch);
@@ -2043,7 +2043,7 @@
         <div class="cb-group"><span class="cb-label">视图</span><div class="seg"><button type="button" data-pview="grid" class="${peopleView === 'grid' ? 'active' : ''}">网格</button><button type="button" data-pview="list" class="${peopleView === 'list' ? 'active' : ''}">列表</button><button type="button" data-pview="wall" class="${peopleView === 'wall' ? 'active' : ''}">瀑布流</button></div></div>${densitySegHtml('pdensity', peopleDensity, peopleView === 'list')}
         <div class="cb-group"><span class="cb-label">排序</span><select id="personSort"><option value="media-desc" ${personSort === 'media-desc' ? 'selected' : ''}>按媒体数 多→少</option><option value="media-asc" ${personSort === 'media-asc' ? 'selected' : ''}>按媒体数 少→多</option><option value="faces-desc" ${personSort === 'faces-desc' ? 'selected' : ''}>按人脸数 多→少</option><option value="faces-asc" ${personSort === 'faces-asc' ? 'selected' : ''}>按人脸数 少→多</option></select></div>` : ''}
         <div class="cb-group"><span class="cb-label">类型</span><div class="seg">${['all', 'image', 'video'].map(t => `<button type="button" data-ptype="${t}" class="${peopleType === t ? 'active' : ''}" title="${t === 'all' ? '显示全部图片和视频' : `只看${t === 'image' ? '图片' : '视频'}，人物与素材都按这个类型筛选`}">${t === 'all' ? '全部' : t === 'image' ? '图片' : '视频'}</button>`).join('')}</div></div>
-        <div class="cb-group"><span class="cb-label">过滤路人</span><select id="personFaceFilter"><option value="0" ${personFaceFilter === 0 ? 'selected' : ''}>全部候选</option><option value="2" ${personFaceFilter === 2 ? 'selected' : ''}>隐藏 1 张人脸</option><option value="3" ${personFaceFilter === 3 ? 'selected' : ''}>隐藏 2 张以内</option><option value="5" ${personFaceFilter === 5 ? 'selected' : ''}>隐藏 4 张以内</option></select></div>
+        <div class="cb-group"><span class="cb-label">过滤路人</span><select id="personFaceFilter" title="按「图片张数」过滤：同一个人至少要出现在这么多张图里才展示，单张合影里的一堆路人不会单独占位"><option value="0" ${personFaceFilter === 0 ? 'selected' : ''}>全部候选</option><option value="2" ${personFaceFilter === 2 ? 'selected' : ''}>隐藏仅 1 张图</option><option value="3" ${personFaceFilter === 3 ? 'selected' : ''}>隐藏 2 张以内</option><option value="5" ${personFaceFilter === 5 ? 'selected' : ''}>隐藏 4 张以内</option></select></div>
         <div class="cb-group">${personFaceFilter ? `<button class="btn" id="ignoreFilteredPeople" type="button">忽略过滤掉的 ${filteredVisible} 个候选</button>` : ''}<button class="btn primary" id="organizeAll" type="button">一键整理</button><button class="btn" id="supplementVideos" type="button" title="只识别视频里的人物，并增量并入现有分组，不会重排或改名已有分组">补全视频人物</button><button class="btn${personSelectMode ? ' active' : ''}" type="button" data-person-multi>${personSelectMode ? '完成选择' : '选择'}</button>${selectedMergePeople.size > 0 ? `<button class="btn" id="mergePeopleBtn" type="button" ${selectedMergePeople.size < 2 ? 'disabled' : ''}>合并选中（${selectedMergePeople.size}）</button>` : ''}<span class="badge person">人物级</span></div>${ignoredCount ? `<div class="cb-group"><button class="btn toggleIgnored" type="button">${showIgnoredPeople ? '隐藏已忽略' : '显示已忽略'}（${ignoredCount}）</button></div>` : ''}
         <div class="cb-group" style="margin-left:auto">${folderOptHtml}${personRunHtml('primary')}</div>`;
     } else if (view === 'smart') {
@@ -2660,16 +2660,16 @@
     } catch (error) { setStatus(`一键整理失败：${error.message}`); toast(`一键整理失败：${error.message}`); }
   }
   async function ignoreFilteredPeople() {
-    const maxFaces = personFaceFilter;
-    if (!maxFaces) return;
-    const targets = personRecords().filter(p => !personIgnored(p) && personInSource(p) && (p.faceCount || 0) < maxFaces);
+    const maxMedia = personFaceFilter;
+    if (!maxMedia) return;
+    const targets = personRecords().filter(p => !personIgnored(p) && personInSource(p) && personMediaCount(p) < maxMedia);
     if (!targets.length) { setStatus('当前过滤范围内没有可忽略的候选'); return; }
-    if (!window.confirm(`将忽略 ${targets.length} 个人脸数少于 ${maxFaces} 张的候选（可在“显示已忽略”中恢复），是否继续？`)) { setStatus('已取消忽略'); return; }
+    if (!window.confirm(`将忽略 ${targets.length} 个只出现在 ${maxMedia - 1} 张以内图片里的候选（可在“显示已忽略”中恢复），是否继续？`)) { setStatus('已取消忽略'); return; }
     try {
-      const result = await readJson(await fetch('/api/person/ignore-low', {method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify({maxFaces})}));
+      const result = await readJson(await fetch('/api/person/ignore-low', {method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify({maxMedia})}));
       if (result.db) db = {...db, ...result.db};
       render();
-      setStatus(`已忽略 ${result.ignored || 0} 个低人脸数候选`);
+      setStatus(`已忽略 ${result.ignored || 0} 个低覆盖候选`);
     } catch (error) { setStatus(`忽略失败：${error.message}`); }
   }
   async function undoOrganization(operationId) {
@@ -3937,4 +3937,5 @@
   bindThemeUi();
   Promise.all([fetch('/api/inference/status').then(readJson).then(status => { $('modelStatus').textContent = status.modelLoaded ? `模型已加载：${status.provider || '本地 OpenCV'}` : `模型未加载：${status.reason || '请检查模型文件和 Python 依赖'}`; }), fetch('/api/ui-settings').then(readJson).then(remote => { if (remote && typeof remote === 'object' && Object.keys(remote).length) { Object.assign(settings, remote); applyRuntimeSettings(); applyLayoutWidths(); try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch { /* 忽略 */ } if ((db.assets || []).length) render(); } }).catch(() => {}), fetch('/api/index').then(readJson).then(index => { db = {...db, ...index}; if (!activeSource && db.sources?.length) { const ordered = [...db.sources].sort((a, b) => String(a.scannedAt || '').localeCompare(String(b.scannedAt || ''))); activeSource = ordered.at(-1).id; } showLatestRecognitionRun(db.assets?.length ? `已恢复 ${db.sources.length} 个文件源，共 ${db.assets.length} 项媒体；当前默认使用最近扫描文件源` : '请先添加文件源'); render(); restoreJobs(); })]).catch(error => setStatus(`读取索引失败：${error.message}`, 'error'));
 })();
+
 

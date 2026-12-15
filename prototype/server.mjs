@@ -3048,9 +3048,11 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'POST' && url.pathname === '/api/person/ignore-low') {
       const value = await body(req);
-      const maxFaces = Number(value.maxFaces);
+      // 过滤口径是「图片张数」：同一个人至少要出现在 N 张图里才算有识别价值，
+      // 单张合影里的一堆路人不再单独占位（旧参数 maxFaces 保留兼容）。
+      const maxFaces = Number(value.maxMedia ?? value.maxFaces);
       if (!Number.isInteger(maxFaces) || maxFaces < 1) return json(res, 400, { error: '无效的过滤阈值' });
-      const targets = (db.people || []).filter((item) => Number(item.faceCount || item.hits?.length || 0) < maxFaces);
+      const targets = (db.people || []).filter((item) => new Set((item.assetIds || []).length ? item.assetIds : (item.hits || []).map((hit) => hit.assetId)).size < maxFaces);
       let count = 0;
       for (const person of targets) {
         const source = (db.sources || []).find((item) => item.id === person.sourceId);
@@ -3067,7 +3069,7 @@ const server = http.createServer(async (req, res) => {
         count++;
       }
       await saveDb(db);
-      apiLog(`  ignore-low: maxFaces=${maxFaces} ignored=${count}\n`);
+      apiLog(`  ignore-low: maxMedia=${maxFaces} ignored=${count}\n`);
       return json(res, 200, { ...publicDb(db), ignored: count });
     }
     if (req.method === 'GET' && url.pathname === '/api/people/suggestions') {      // 疑似同一人：只列出“相似但没到自动合并线”的分组对，交给用户决定，不自动改数据。
