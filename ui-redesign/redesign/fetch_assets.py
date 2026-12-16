@@ -1,9 +1,9 @@
 """下载并压缩原型素材（仅用于 UI 设计稿，来源为本地生成的临时素材图）"""
 import os, sys, urllib.request
-sys.path.insert(0, r"D:\code\分类管理\work\python-deps")
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "work" / "python-deps"))
 import cv2
 
-OUT = r"D:\code\分类管理\ui-redesign\redesign\assets"
+OUT = str(Path(__file__).resolve().parent / "assets")
 os.makedirs(OUT, exist_ok=True)
 
 URLS = {

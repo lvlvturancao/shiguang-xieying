@@ -1,7 +1,8 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 import os, urllib.request
-out = r'D:\code\分类管理\ui-redesign\assets'
+from pathlib import Path
+out = str(Path(__file__).resolve().parent / 'assets')
 os.makedirs(out, exist_ok=True)
 urls = {
   'media1.jpg': 'https://aka.doubaocdn.com/s/EEhSNlFh8o',

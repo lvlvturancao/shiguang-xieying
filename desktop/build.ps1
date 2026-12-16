@@ -2,7 +2,7 @@
 # 用法: powershell -ExecutionPolicy Bypass -File build.ps1
 $ErrorActionPreference = 'Stop'
 
-$repo      = Split-Path -Parent $PSScriptRoot          # D:\code\分类管理
+$repo      = Split-Path -Parent $PSScriptRoot          # 仓库根目录
 $desktop   = $PSScriptRoot
 $download  = Join-Path $desktop '_download'
 $electronDir = Join-Path $download 'electron'
