@@ -35,7 +35,7 @@
   <rect width="1600" height="56" fill="#fbf9f4"/>
   <line x1="0" y1="56.5" x2="1600" y2="56.5" stroke="#e4dfd3"/>
   <text x="22" y="34" font-size="13" fill="#6b665a">当前范围：</text>
-  <text x="92" y="34" font-size="13" font-weight="600" fill="#26241e">照片</text>
+  <text x="92" y="34" font-size="13" font-weight="600" fill="#26241e">图片库</text>
   <text x="124" y="34" font-size="13" fill="#a89f8f">/</text>
   <text x="137" y="34" font-size="13" fill="#6b665a">智能分类</text>
   <circle cx="1548" cy="28" r="12" fill="none" stroke="#6b665a" stroke-width="1.4"/>
@@ -46,8 +46,8 @@
   <line x1="258.5" y1="57" x2="258.5" y2="1000" stroke="#e4dfd3"/>
   <text x="18" y="90" font-size="13" font-weight="600" fill="#26241e">文件源</text>
   <rect x="14" y="106" width="230" height="52" rx="10" fill="#f6ece6" stroke="#dfc2b3"/>
-  <text x="28" y="128" font-size="13" font-weight="600" fill="#26241e">照片</text>
-  <text x="28" y="146" font-size="11" fill="#6b665a">Y:\照片 · 4274 张</text>
+  <text x="28" y="128" font-size="13" font-weight="600" fill="#26241e">图片库</text>
+  <text x="28" y="146" font-size="11" fill="#6b665a">D:\图片 · 1024 张</text>
 
   <rect x="259" y="57" width="1341" height="943" fill="#f4f1ea"/>
 
@@ -67,12 +67,12 @@
     <text x="1445" y="142" font-size="11.5" fill="#a9502f" text-anchor="middle">增量分类</text>
   </g>
 
-  <text x="283" y="180" font-size="11.5" fill="#6b665a">共 4274 张 · 已分类 4274 张 · 手动改过 126 张</text>
+  <text x="283" y="180" font-size="11.5" fill="#6b665a">共 1024 张 · 已分类 1024 张 · 手动改过 126 张</text>
 
   <!-- 类别条 -->
   <g font-size="11.5">
     <rect x="283" y="196" width="76" height="28" rx="8" fill="#a9502f"/>
-    <text x="321" y="214" fill="#fff8f4" text-anchor="middle">全部 4274</text>
+    <text x="321" y="214" fill="#fff8f4" text-anchor="middle">全部 1024</text>
     <g fill="#4a453a">
       <rect x="368" y="196" width="76" height="28" rx="8" fill="#fbf9f4" stroke="#e4dfd3"/><text x="406" y="214" text-anchor="middle">风景 1576</text>
       <rect x="452" y="196" width="82" height="28" rx="8" fill="#fbf9f4" stroke="#e4dfd3"/><text x="493" y="214" text-anchor="middle">人物 1273</text>

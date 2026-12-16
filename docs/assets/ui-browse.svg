@@ -39,7 +39,7 @@
   <rect width="1600" height="56" fill="#fbf9f4"/>
   <line x1="0" y1="56.5" x2="1600" y2="56.5" stroke="#e4dfd3"/>
   <text x="22" y="34" font-size="13" fill="#6b665a">当前范围：</text>
-  <text x="92" y="34" font-size="13" font-weight="600" fill="#26241e">照片</text>
+  <text x="92" y="34" font-size="13" font-weight="600" fill="#26241e">图片库</text>
   <text x="124" y="34" font-size="13" fill="#a89f8f">/</text>
   <text x="137" y="34" font-size="13" fill="#6b665a">全部媒体</text>
   <circle cx="1548" cy="28" r="12" fill="none" stroke="#6b665a" stroke-width="1.4"/>
@@ -57,19 +57,19 @@
   <g>
     <rect x="14" y="110" width="230" height="54" rx="10" fill="#f6ece6" stroke="#dfc2b3"/>
     <rect x="14" y="110" width="3" height="54" rx="1.5" fill="#a9502f"/>
-    <text x="28" y="132" font-size="13" font-weight="600" fill="#26241e">照片</text>
-    <text x="28" y="150" font-size="11" fill="#6b665a">Y:\照片 · 4274 张</text>
+    <text x="28" y="132" font-size="13" font-weight="600" fill="#26241e">图片库</text>
+    <text x="28" y="150" font-size="11" fill="#6b665a">D:\图片 · 1024 张</text>
     <text x="226" y="132" font-size="11" fill="#a9502f" text-anchor="end">●</text>
   </g>
   <g>
     <rect x="14" y="170" width="230" height="54" rx="10" fill="#fbf9f4" stroke="#e4dfd3"/>
-    <text x="28" y="192" font-size="13" fill="#26241e">国内</text>
-    <text x="28" y="210" font-size="11" fill="#6b665a">Z:\国内 · 942 张</text>
+    <text x="28" y="192" font-size="13" fill="#26241e">旅行</text>
+    <text x="28" y="210" font-size="11" fill="#6b665a">E:\旅行 · 512 张</text>
   </g>
   <g>
     <rect x="14" y="230" width="230" height="54" rx="10" fill="#fbf9f4" stroke="#e4dfd3"/>
-    <text x="28" y="252" font-size="13" fill="#26241e">日本</text>
-    <text x="28" y="270" font-size="11" fill="#6b665a">Z:\日本 · 391 张</text>
+    <text x="28" y="252" font-size="13" fill="#26241e">家庭</text>
+    <text x="28" y="270" font-size="11" fill="#6b665a">E:\家庭 · 188 张</text>
   </g>
 
   <g>
@@ -84,7 +84,7 @@
     <rect x="8" y="372" width="242" height="26" rx="7" fill="#efebe1"/>
     <path d="M18 381 h8 l3 3 h7 v9 h-18 z" fill="#b8873f"/>
     <text x="46" y="390" fill="#26241e">全部媒体</text>
-    <text x="238" y="390" fill="#847d6f" text-anchor="end" font-size="11">4274</text>
+    <text x="238" y="390" fill="#847d6f" text-anchor="end" font-size="11">1024</text>
 
     <path d="M18 411 h8 l3 3 h7 v9 h-18 z" fill="#b8873f"/>
     <text x="46" y="420">2012.09 西安</text>
@@ -143,7 +143,7 @@
     <text x="1129" y="143" font-size="11.5" fill="#6b665a" text-anchor="middle">探测分辨率</text>
   </g>
 
-  <text x="283" y="178" font-size="11.5" fill="#6b665a">已选 3 项 · 共 4274 张 · 当前目录 386 张</text>
+  <text x="283" y="178" font-size="11.5" fill="#6b665a">已选 3 项 · 共 1024 张 · 当前目录 386 张</text>
   <text x="1250" y="178" font-size="11.5" fill="#6b665a" text-anchor="end">按名称 · 升序</text>
 
   <!-- 网格 -->

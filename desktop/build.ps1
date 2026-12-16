@@ -55,7 +55,7 @@ if (Test-Path $rcedit) {
     --set-version-string 'ProductName' '拾光撷影' `
     --set-version-string 'FileDescription' '拾光撷影' `
     --set-version-string 'CompanyName' '拾光撷影' `
-    --set-file-version '0.1.2' --set-product-version '0.1.2'
+    --set-file-version '0.1.3' --set-product-version '0.1.3'
 }
 
 $desktopPath = [Environment]::GetFolderPath('Desktop')

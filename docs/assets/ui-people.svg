@@ -27,7 +27,7 @@
   <rect width="1600" height="56" fill="#fbf9f4"/>
   <line x1="0" y1="56.5" x2="1600" y2="56.5" stroke="#e4dfd3"/>
   <text x="22" y="34" font-size="13" fill="#6b665a">当前范围：</text>
-  <text x="92" y="34" font-size="13" font-weight="600" fill="#26241e">照片</text>
+  <text x="92" y="34" font-size="13" font-weight="600" fill="#26241e">图片库</text>
   <text x="124" y="34" font-size="13" fill="#a89f8f">/</text>
   <text x="137" y="34" font-size="13" fill="#6b665a">人物识别</text>
   <circle cx="1548" cy="28" r="12" fill="none" stroke="#6b665a" stroke-width="1.4"/>
@@ -39,11 +39,11 @@
   <line x1="258.5" y1="57" x2="258.5" y2="1000" stroke="#e4dfd3"/>
   <text x="18" y="90" font-size="13" font-weight="600" fill="#26241e">文件源</text>
   <rect x="14" y="106" width="230" height="52" rx="10" fill="#f6ece6" stroke="#dfc2b3"/>
-  <text x="28" y="128" font-size="13" font-weight="600" fill="#26241e">照片</text>
-  <text x="28" y="146" font-size="11" fill="#6b665a">Y:\照片 · 4274 张</text>
+  <text x="28" y="128" font-size="13" font-weight="600" fill="#26241e">图片库</text>
+  <text x="28" y="146" font-size="11" fill="#6b665a">D:\图片 · 1024 张</text>
   <rect x="14" y="164" width="230" height="52" rx="10" fill="#fbf9f4" stroke="#e4dfd3"/>
-  <text x="28" y="186" font-size="13" fill="#26241e">国内</text>
-  <text x="28" y="204" font-size="11" fill="#6b665a">Z:\国内 · 942 张</text>
+  <text x="28" y="186" font-size="13" fill="#26241e">旅行</text>
+  <text x="28" y="204" font-size="11" fill="#6b665a">E:\旅行 · 512 张</text>
   <text x="18" y="248" font-size="11.5" fill="#847d6f">整理目录</text>
   <g font-size="12" fill="#6b665a">
     <text x="26" y="274">▸ 人物 001</text>
@@ -90,7 +90,7 @@
     </g>
   </g>
 
-  <text x="283" y="180" font-size="11.5" fill="#6b665a">942 个候选 · 已选 3 个 · 按住 Ctrl 单击可跨视图累积</text>
+  <text x="283" y="180" font-size="11.5" fill="#6b665a">512 个候选 · 已选 3 个 · 按住 Ctrl 单击可跨视图累积</text>
 
   <!-- 人物卡片 -->
   <g>
@@ -170,7 +170,7 @@
     <text x="1300" y="124" fill="#847d6f">识别引擎</text>
     <text x="1364" y="124" fill="#26241e">YuNet + SFace（本地）</text>
     <text x="1300" y="150" fill="#847d6f">已处理</text>
-    <text x="1364" y="150" fill="#26241e">4274 / 4274 张</text>
+    <text x="1364" y="150" fill="#26241e">1024 / 1024 张</text>
     <text x="1300" y="176" fill="#847d6f">命中人脸</text>
     <text x="1364" y="176" fill="#26241e">9152 张</text>
     <text x="1300" y="202" fill="#847d6f">人物分组</text>
@@ -189,6 +189,6 @@
 
   <line x1="1300" y1="398" x2="1556" y2="398" stroke="#e4dfd3"/>
   <text x="1300" y="424" font-size="11.5" fill="#847d6f">整理记录</text>
-  <text x="1300" y="450" font-size="11.5" fill="#26241e">今天 14:02 移动 11 组到 Y:\整理</text>
+  <text x="1300" y="450" font-size="11.5" fill="#26241e">今天 14:02 移动 11 组到 D:\归档</text>
   <text x="1300" y="474" font-size="11.5" fill="#a9502f">撤销上次整理</text>
 </svg>

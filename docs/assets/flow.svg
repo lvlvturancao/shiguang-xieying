@@ -11,7 +11,7 @@
   <rect width="1600" height="640" fill="#f4f1ea"/>
 
   <text x="80" y="64" font-size="20" font-weight="600" fill="#26241e">拾光撷影 · 数据流</text>
-  <text x="80" y="90" font-size="13" fill="#6b665a">照片只在自己的磁盘上流动，识别全靠本机模型</text>
+  <text x="80" y="90" font-size="13" fill="#6b665a">图片只在自己的磁盘上流动，识别全靠本机模型</text>
 
   <!-- 1 文件源 -->
   <g>
@@ -19,7 +19,7 @@
     <rect x="80" y="130" width="240" height="4" rx="2" fill="#a9502f"/>
     <text x="102" y="166" font-size="11.5" fill="#a9502f">文件源</text>
     <text x="102" y="194" font-size="14" font-weight="600" fill="#26241e">本地文件夹 / 网络盘符</text>
-    <text x="102" y="218" font-size="12" fill="#6b665a">Y:\照片 · Z:\国内 · NAS 映射盘</text>
+    <text x="102" y="218" font-size="12" fill="#6b665a">D:\图片 · E:\旅行 · 网络盘</text>
     <text x="102" y="238" font-size="11.5" fill="#a89f8f">只读浏览，不改原文件</text>
   </g>
 

@@ -28,3 +28,7 @@ desktop.ini
 *.bak
 *.bak-*
 *.before-split.bak
+
+# Python 字节码
+__pycache__/
+*.pyc
