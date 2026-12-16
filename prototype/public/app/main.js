@@ -3525,7 +3525,7 @@
   const addSourceByPath = async () => {
     const value = await askInput({
       title: '按路径添加文件源',
-      desc: '粘贴文件夹绝对路径，本地盘、网络映射盘（如 Z:\\图片）都可以。',
+      desc: '粘贴文件夹绝对路径，本地盘、网络映射盘（如 \\NAS\图片）都可以。',
       placeholder: '例如 D:\\图片',
       confirmText: '开始扫描',
     });
