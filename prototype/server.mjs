@@ -2074,7 +2074,9 @@ function excludedFaceKeySet(db) {
 // 同时对「该目录里这个人物的占比」也设一条底线，否则「0归档」「0未分类」这种大杂烩目录
 // 会把所有人物都命名成同一个名字。目录名本身不做语义过滤，长什么样就用什么样。
 const AUTO_NAME_MIN_SHARE = Number(process.env.SGY_AUTO_NAME_SHARE || 0.7);
-const AUTO_NAME_MIN_PURITY = Number(process.env.SGY_AUTO_NAME_PURITY || 0.6);
+// 目录纯度按「该目录里有脸的素材」算，不按全部素材算：博主目录里大量视频是空镜、
+// 背面、多人远景，人根本没入镜，用全部素材当分母会把正常的人名目录压到 0.5 以下。
+const AUTO_NAME_MIN_PURITY = Number(process.env.SGY_AUTO_NAME_PURITY || 0.5);
 const AUTO_NAME_MIN_FACES = Number(process.env.SGY_AUTO_NAME_FACES || 8);
 
 function folderSegments(folder) {
@@ -2093,10 +2095,12 @@ function folderDisplayName(segment) {
     .slice(0, 60)
     .trim();
 }
-// 每个目录（按相对路径逐层累加）在本文件源里一共装了多少素材，用来算目录纯度。
-function folderTotals(assets) {
+// 只统计「识别出过脸」的素材，作为目录纯度的分母：博主目录里大量空镜、背面、远景没有人脸，
+// 用全部素材当分母会把正常的人名目录压到 0.5 以下，导致明明按人物分好的目录不给命名。
+function folderFaceTotals(assets, faceAssetIds) {
   const totals = new Map();
   for (const asset of assets) {
+    if (!faceAssetIds.has(asset.id)) continue;
     const segments = folderSegments(asset.folder);
     for (let i = 0; i < segments.length; i += 1) {
       const key = segments.slice(0, i + 1).join('\\');
@@ -2105,12 +2109,23 @@ function folderTotals(assets) {
   }
   return totals;
 }
-function autoNameCandidate(person, folderOf, totals) {
+function sourceFaceAssets(db, sourceId, sourceAssets) {
+  const ids = new Set();
+  for (const person of db.people || []) {
+    for (const hit of person?.hits || []) if (hit?.assetId) ids.add(hit.assetId);
+  }
+  for (const item of db.excludedFaces || []) if (item?.assetId) ids.add(item.assetId);
+  const inSource = new Set(sourceAssets.map((asset) => asset.id));
+  return new Set([...ids].filter((id) => inSource.has(id)));
+}
+function autoNameCandidate(person, folderOf, faceTotals) {
   const hits = person.hits || [];
   if (hits.length < AUTO_NAME_MIN_FACES) return null;
   const assets = new Map();
   for (const hit of hits) {
-    if (!hit.assetId || assets.has(hit.assetId)) continue;
+    // 只算当前文件源里的素材：同一个人可能同时在别的库里出现，
+    // 把别的库的命中算进分母会把本库的目录占比稀释到 0.7 以下，白白不命名。
+    if (!hit.assetId || !folderOf.has(hit.assetId) || assets.has(hit.assetId)) continue;
     assets.set(hit.assetId, hit.folder || folderOf.get(hit.assetId) || '');
   }
   const total = assets.size;
@@ -2127,7 +2142,7 @@ function autoNameCandidate(person, folderOf, totals) {
   for (const [path, count] of perFolder) {
     const share = count / total;
     if (share < AUTO_NAME_MIN_SHARE) continue;
-    const folderTotal = totals.get(path) || 0;
+    const folderTotal = faceTotals.get(path) || 0;
     const purity = folderTotal ? count / folderTotal : 0;
     if (purity < AUTO_NAME_MIN_PURITY) continue;
     const name = folderDisplayName(path.split('\\').pop());
@@ -2141,34 +2156,88 @@ function autoNameCandidate(person, folderOf, totals) {
   return best;
 }
 // 同一来源里一个名字只给覆盖率最高的那一组，避免两组撞名。
-function planAutoNames(people, folderOf, totals) {
+function planAutoNames(people, folderOf, faceTotals) {
   const picks = [];
   const claims = new Map();
-  // 已经有同名分组的就不再自动起同名，避免出现两个「黄可」；留给用户自己合并。
-  const taken = new Set(people
-    .filter((person) => person && person.nameSource !== 'folder' && person.name && !/^待确认人物\s*\d+$/.test(String(person.name)))
-    .map((person) => String(person.name).trim()));
+  // 已经有同名分组的就不再起同名，避免出现两个「黄可」；
+  // 但如果那个同名分组本身就集中在这个目录里（同一目录 = 同一个人被拆成了两组），
+  // 就直接并进去，而不是留一个没名字的重复分组。
+  const owners = new Map();
+  for (const person of people) {
+    if (!person || !person.name || person.nameSource === 'folder') continue;
+    if (/^待确认人物\s*\d+$/.test(String(person.name))) continue;
+    owners.set(String(person.name).trim(), person);
+  }
+  const taken = new Set(owners.keys());
   for (const person of people) {
     if (!person) continue;
     const currentName = String(person.name || '');
     const isDefault = !currentName || /^待确认人物\s*\d+$/.test(currentName);
     // 人工命名的一律不动；自动命名的可以按最新文件夹重新算
     if (!isDefault && person.nameSource !== 'folder') continue;
-    const pick = autoNameCandidate(person, folderOf, totals);
+    const pick = autoNameCandidate(person, folderOf, faceTotals);
     if (!pick) continue;
-    if (taken.has(pick.name)) continue;
+    if (taken.has(pick.name)) {
+      const owner = owners.get(pick.name);
+      if (!owner || owner === person) continue;
+      if (personFolderShare(owner, pick.path, folderOf) < 0.6) continue;
+      picks.push({ person, pick: { ...pick, mergeInto: owner.id } });
+      continue;
+    }
     picks.push({ person, pick });
     const holder = claims.get(pick.name);
     if (!holder || pick.share > holder.pick.share) claims.set(pick.name, { person, pick });
   }
-  return picks.filter(({ person, pick }) => claims.get(pick.name).person === person);
+  return picks.filter(({ person, pick }) => pick.mergeInto || claims.get(pick.name).person === person);
+}
+// 这个人物自己的素材有多大比例落在指定目录链里。
+function personFolderShare(person, path, folderOf) {
+  const prefix = `${path}\\`.toLowerCase();
+  const target = path.toLowerCase();
+  const seen = new Set();
+  let inside = 0;
+  let total = 0;
+  for (const hit of person.hits || []) {
+    const id = hit.assetId;
+    if (!id || !folderOf.has(id) || seen.has(id)) continue;
+    seen.add(id);
+    total += 1;
+    const folder = String(hit.folder || folderOf.get(id) || '').toLowerCase();
+    if (folder === target || folder.startsWith(prefix)) inside += 1;
+  }
+  return total ? inside / total : 0;
+}
+// 把 other 的人脸、素材、质心并进 target（同一人的两组被拆分时用）。
+function absorbPerson(target, other) {
+  const all = [target, other];
+  target.assetIds = [...new Set(all.flatMap((item) => item.assetIds || []))];
+  target.folders = [...new Set(all.flatMap((item) => item.folders || []))];
+  target.hits = (target.hits || []).concat(other.hits || []);
+  target.faceCount = Number(target.faceCount || 0) + Number(other.faceCount || other.hits?.length || 0);
+  target.mergedIds = [...new Set([...(target.mergedIds || []), other.id, ...(other.mergedIds || [])])];
+  if (Array.isArray(target.centroid) && Array.isArray(other.centroid) && target.centroid.length === other.centroid.length) {
+    const a = Math.max(1, Number(target.faceCount || 1) - Number(other.faceCount || other.hits?.length || 0));
+    const b = Math.max(1, Number(other.faceCount || other.hits?.length || 1));
+    target.centroid = target.centroid.map((value, i) => (value * a + other.centroid[i] * b) / (a + b));
+  }
+  return target;
 }
 function autoNamePeople(people, db, sourceId) {
   const sourceAssets = (db.assets || []).filter((asset) => asset.sourceId === sourceId);
   const folderOf = new Map(sourceAssets.map((asset) => [asset.id, asset.folder]));
-  const totals = folderTotals(sourceAssets);
+  const faceTotals = folderFaceTotals(sourceAssets, sourceFaceAssets(db, sourceId, sourceAssets));
   const named = [];
-  for (const { person, pick } of planAutoNames(people, folderOf, totals)) {
+  for (const { person, pick } of planAutoNames(people, folderOf, faceTotals)) {
+    if (pick.mergeInto) {
+      const owner = (db.people || []).find((item) => item.id === pick.mergeInto);
+      if (!owner || owner.id === person.id) continue;
+      absorbPerson(owner, person);
+      db.people = (db.people || []).filter((item) => item.id !== person.id);
+      db.organizationFolders = (db.organizationFolders || [])
+        .filter((binding) => binding.personId !== person.id);
+      named.push({ personId: owner.id, mergedId: person.id, name: owner.name, share: Math.round(pick.share * 100), folder: pick.path, faces: (owner.hits || []).length, merged: true });
+      continue;
+    }
     person.name = pick.name;
     person.nameSource = 'folder';
     person.nameShare = Math.round(pick.share * 100);
@@ -2180,9 +2249,9 @@ function autoNamePeople(people, db, sourceId) {
 function previewAutoNames(people, db, sourceId) {
   const sourceAssets = (db.assets || []).filter((asset) => asset.sourceId === sourceId);
   const folderOf = new Map(sourceAssets.map((asset) => [asset.id, asset.folder]));
-  const totals = folderTotals(sourceAssets);
-  return planAutoNames(people, folderOf, totals).map(({ person, pick }) => ({
-    personId: person.id, currentName: person.name, name: pick.name, share: Math.round(pick.share * 100), faces: (person.hits || []).length, folders: pick.folders, folder: pick.path,
+  const faceTotals = folderFaceTotals(sourceAssets, sourceFaceAssets(db, sourceId, sourceAssets));
+  return planAutoNames(people, folderOf, faceTotals).map(({ person, pick }) => ({
+    personId: person.id, currentName: person.name, name: pick.name, share: Math.round(pick.share * 100), faces: (person.hits || []).length, folders: pick.folders, folder: pick.path, mergeInto: pick.mergeInto || null,
   }));
 }
 
