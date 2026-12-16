@@ -136,6 +136,11 @@ export class LocalInferenceProvider {
     return JSON.stringify([file, stat.size, stat.mtimeMs, 12, qualityFilter, imageScoreThreshold]);
   }
 
+  // 断点续跑台账的指纹：检测口径、质量过滤参数或置信度一改，旧结果就不能再用。
+  ledgerSignature() {
+    return JSON.stringify(['ledger-1', pipelineVersion, qualityFilter, imageScoreThreshold, VIDEO_FRAMES]);
+  }
+
   _loadCache() {
     try {
       const raw = fs.readFileSync(cacheFile, 'utf8');
@@ -157,20 +162,24 @@ export class LocalInferenceProvider {
   _scheduleCacheSave() {
     this._cacheDirty = true;
     if (this._saveTimer) return;
+    // 以前 800ms 就把整份缓存（识别中能到 60MB）序列化写一次，识别期间会反复卡住事件循环。
+    // 断点续跑已经由 recognition 台账负责，这里退化成低频落盘，进程退出前仍会同步写一次。
     this._saveTimer = setTimeout(() => {
       this._saveTimer = null;
-      if (!this._cacheDirty) return;
+      if (!this._cacheDirty || this._saving) return;
       this._cacheDirty = false;
+      this._saving = true;
       this._trimCache();
       const payload = JSON.stringify({ entries: [...this._cache.entries()] });
+      const done = () => { this._saving = false; if (this._cacheDirty) this._scheduleCacheSave(); };
       if (payload.length > CACHE_MAX_BYTES) {
         this._cache = new Map([...this._cache.entries()].slice(-CACHE_MAX_ENTRIES));
-        const trimmed = JSON.stringify({ entries: [...this._cache.entries()] });
-        try { fs.writeFileSync(cacheFile, trimmed, 'utf8'); } catch { /* 磁盘失败不致命 */ }
+        try { fs.writeFileSync(cacheFile, JSON.stringify({ entries: [...this._cache.entries()] }), 'utf8'); } catch { /* 磁盘失败不致命 */ }
+        done();
         return;
       }
-      try { fs.writeFileSync(cacheFile, payload, 'utf8'); } catch { /* 磁盘失败不致命 */ }
-    }, 800);
+      fs.promises.writeFile(cacheFile, payload, 'utf8').then(done, done);
+    }, 15000);
   }
 
   _flushCacheSync() {

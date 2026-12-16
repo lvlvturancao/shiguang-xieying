@@ -1,0 +1,182 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1600" height="1000" viewBox="0 0 1600 1000" font-family="Segoe UI, Microsoft YaHei, sans-serif">
+  <defs>
+    <linearGradient id="s1" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#e7ecdf"/><stop offset="1" stop-color="#f4f6ee"/></linearGradient>
+    <linearGradient id="s2" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#efe4d3"/><stop offset="1" stop-color="#f9f2e6"/></linearGradient>
+    <linearGradient id="s3" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#e3e6ea"/><stop offset="1" stop-color="#f1f3f5"/></linearGradient>
+    <g id="miniLand">
+      <rect width="200" height="120" fill="url(#s1)"/>
+      <path d="M0 104 L48 60 L82 92 L120 54 L200 104 L200 120 L0 120 Z" fill="#c3cfbc"/>
+      <circle cx="158" cy="34" r="11" fill="#d9e0d3"/>
+    </g>
+    <g id="miniFood">
+      <rect width="200" height="120" fill="url(#s2)"/>
+      <ellipse cx="100" cy="78" rx="54" ry="20" fill="#ddc7a8"/>
+      <ellipse cx="100" cy="70" rx="40" ry="15" fill="#ceb28d"/>
+      <circle cx="86" cy="66" r="7" fill="#bb9873"/>
+      <circle cx="106" cy="70" r="6" fill="#c8a37b"/>
+    </g>
+    <g id="miniArch">
+      <rect width="200" height="120" fill="url(#s3)"/>
+      <rect x="52" y="36" width="96" height="62" fill="#c9ccd1"/>
+      <rect x="66" y="52" width="16" height="46" fill="#b4b8be"/>
+      <rect x="92" y="52" width="16" height="46" fill="#b4b8be"/>
+      <rect x="118" y="52" width="16" height="46" fill="#b4b8be"/>
+    </g>
+    <g id="miniScan">
+      <rect width="200" height="120" fill="#f1efe8"/>
+      <rect x="54" y="18" width="92" height="88" fill="#fffdf8" stroke="#ddd6c6"/>
+      <g stroke="#cdc5b3" stroke-width="2">
+        <path d="M66 34 h68 M66 44 h68 M66 54 h52 M66 64 h68 M66 74 h44 M66 84 h60"/>
+      </g>
+    </g>
+  </defs>
+
+  <rect width="1600" height="1000" fill="#f4f1ea"/>
+  <rect width="1600" height="56" fill="#fbf9f4"/>
+  <line x1="0" y1="56.5" x2="1600" y2="56.5" stroke="#e4dfd3"/>
+  <text x="22" y="34" font-size="13" fill="#6b665a">当前范围：</text>
+  <text x="92" y="34" font-size="13" font-weight="600" fill="#26241e">照片</text>
+  <text x="124" y="34" font-size="13" fill="#a89f8f">/</text>
+  <text x="137" y="34" font-size="13" fill="#6b665a">智能分类</text>
+  <circle cx="1548" cy="28" r="12" fill="none" stroke="#6b665a" stroke-width="1.4"/>
+  <path d="M1548 22.6 v6.4" stroke="#6b665a" stroke-width="1.6" stroke-linecap="round"/>
+  <circle cx="1548" cy="33" r="1.1" fill="#6b665a"/>
+
+  <rect x="0" y="57" width="258" height="943" fill="#fbf9f4"/>
+  <line x1="258.5" y1="57" x2="258.5" y2="1000" stroke="#e4dfd3"/>
+  <text x="18" y="90" font-size="13" font-weight="600" fill="#26241e">文件源</text>
+  <rect x="14" y="106" width="230" height="52" rx="10" fill="#f6ece6" stroke="#dfc2b3"/>
+  <text x="28" y="128" font-size="13" font-weight="600" fill="#26241e">照片</text>
+  <text x="28" y="146" font-size="11" fill="#6b665a">Y:\照片 · 4274 张</text>
+
+  <rect x="259" y="57" width="1341" height="943" fill="#f4f1ea"/>
+
+  <text x="283" y="96" font-size="13.5" fill="#6b665a">浏览</text>
+  <text x="325" y="96" font-size="13.5" fill="#6b665a">人物识别</text>
+  <text x="391" y="96" font-size="13.5" font-weight="600" fill="#26241e">智能分类</text>
+  <rect x="391" y="106" width="54" height="2.5" rx="1.2" fill="#a9502f"/>
+
+  <!-- 视图栏 -->
+  <text x="283" y="142" font-size="11.5" fill="#6b665a">按内容归类 · 与人物识别互不影响</text>
+  <g>
+    <rect x="1176" y="122" width="126" height="30" rx="8" fill="#f9f2e6" stroke="#e6d3ae"/>
+    <text x="1239" y="142" font-size="11.5" fill="#7d5716" text-anchor="middle">本库校准（126）</text>
+    <rect x="1312" y="122" width="88" height="30" rx="8" fill="#f0ece3" stroke="#e4dfd3"/>
+    <text x="1356" y="142" font-size="11.5" fill="#4a453a" text-anchor="middle">重新分类</text>
+    <rect x="1408" y="122" width="74" height="30" rx="8" fill="#f6ece6" stroke="#dfc2b3"/>
+    <text x="1445" y="142" font-size="11.5" fill="#a9502f" text-anchor="middle">增量分类</text>
+  </g>
+
+  <text x="283" y="180" font-size="11.5" fill="#6b665a">共 4274 张 · 已分类 4274 张 · 手动改过 126 张</text>
+
+  <!-- 类别条 -->
+  <g font-size="11.5">
+    <rect x="283" y="196" width="76" height="28" rx="8" fill="#a9502f"/>
+    <text x="321" y="214" fill="#fff8f4" text-anchor="middle">全部 4274</text>
+    <g fill="#4a453a">
+      <rect x="368" y="196" width="76" height="28" rx="8" fill="#fbf9f4" stroke="#e4dfd3"/><text x="406" y="214" text-anchor="middle">风景 1576</text>
+      <rect x="452" y="196" width="82" height="28" rx="8" fill="#fbf9f4" stroke="#e4dfd3"/><text x="493" y="214" text-anchor="middle">人物 1273</text>
+      <rect x="542" y="196" width="82" height="28" rx="8" fill="#fbf9f4" stroke="#e4dfd3"/><text x="583" y="214" text-anchor="middle">建筑 347</text>
+      <rect x="632" y="196" width="76" height="28" rx="8" fill="#fbf9f4" stroke="#e4dfd3"/><text x="670" y="214" text-anchor="middle">艺术 341</text>
+      <rect x="716" y="196" width="76" height="28" rx="8" fill="#fbf9f4" stroke="#e4dfd3"/><text x="754" y="214" text-anchor="middle">植物 233</text>
+      <rect x="800" y="196" width="76" height="28" rx="8" fill="#fbf9f4" stroke="#e4dfd3"/><text x="838" y="214" text-anchor="middle">美食 229</text>
+      <rect x="884" y="196" width="76" height="28" rx="8" fill="#fbf9f4" stroke="#e4dfd3"/><text x="922" y="214" text-anchor="middle">合影 135</text>
+      <rect x="968" y="196" width="76" height="28" rx="8" fill="#fbf9f4" stroke="#e4dfd3"/><text x="1006" y="214" text-anchor="middle">自拍 110</text>
+      <rect x="1052" y="196" width="90" height="28" rx="8" fill="#fbf9f4" stroke="#e4dfd3"/><text x="1097" y="214" text-anchor="middle">扫描件 71</text>
+      <rect x="1150" y="196" width="76" height="28" rx="8" fill="#fbf9f4" stroke="#e4dfd3"/><text x="1188" y="214" text-anchor="middle">其他 677</text>
+    </g>
+  </g>
+
+  <!-- 图片网格 -->
+  <g>
+    <use xlink:href="#miniLand" x="283" y="244"/>
+    <rect x="283" y="244" width="200" height="120" rx="10" fill="none" stroke="#e4dfd3"/>
+    <text x="283" y="384" font-size="11.5" fill="#26241e">DSC_0101.JPG</text>
+    <text x="483" y="384" font-size="10.5" fill="#a89f8f" text-anchor="end">风景 · 0.71</text>
+
+    <use xlink:href="#miniArch" x="501" y="244"/>
+    <rect x="501" y="244" width="200" height="120" rx="10" fill="none" stroke="#e4dfd3"/>
+    <text x="501" y="384" font-size="11.5" fill="#26241e">DSC_0102.JPG</text>
+    <text x="701" y="384" font-size="10.5" fill="#a89f8f" text-anchor="end">建筑 · 0.66</text>
+
+    <use xlink:href="#miniFood" x="719" y="244"/>
+    <rect x="719" y="244" width="200" height="120" rx="10" fill="none" stroke="#e4dfd3"/>
+    <text x="719" y="384" font-size="11.5" fill="#26241e">DSC_0103.JPG</text>
+    <text x="919" y="384" font-size="10.5" fill="#a89f8f" text-anchor="end">美食 · 0.63</text>
+
+    <use xlink:href="#miniScan" x="937" y="244"/>
+    <rect x="937" y="244" width="200" height="120" rx="10" fill="none" stroke="#e4dfd3"/>
+    <text x="937" y="384" font-size="11.5" fill="#26241e">SCAN_0007.JPG</text>
+    <text x="1137" y="384" font-size="10.5" fill="#a89f8f" text-anchor="end">扫描件 · 0.58</text>
+
+    <use xlink:href="#miniLand" x="1155" y="244"/>
+    <rect x="1155" y="244" width="200" height="120" rx="10" fill="none" stroke="#e4dfd3"/>
+    <text x="1155" y="384" font-size="11.5" fill="#26241e">DSC_0105.JPG</text>
+    <text x="1355" y="384" font-size="10.5" fill="#a89f8f" text-anchor="end">风景 · 0.69</text>
+
+    <use xlink:href="#miniArch" x="1373" y="244"/>
+    <rect x="1373" y="244" width="200" height="120" rx="10" fill="none" stroke="#e4dfd3"/>
+    <text x="1373" y="384" font-size="11.5" fill="#26241e">DSC_0106.JPG</text>
+    <text x="1573" y="384" font-size="10.5" fill="#a89f8f" text-anchor="end">建筑 · 0.61</text>
+
+    <use xlink:href="#miniFood" x="283" y="404"/>
+    <rect x="283" y="404" width="200" height="120" rx="10" fill="none" stroke="#e4dfd3"/>
+    <text x="283" y="544" font-size="11.5" fill="#26241e">DSC_0107.JPG</text>
+    <text x="483" y="544" font-size="10.5" fill="#a89f8f" text-anchor="end">美食 · 0.64</text>
+
+    <!-- 手动标记样例 -->
+    <use xlink:href="#miniLand" x="501" y="404"/>
+    <rect x="501" y="404" width="200" height="120" rx="10" fill="none" stroke="#e4dfd3"/>
+    <rect x="509" y="412" width="42" height="20" rx="6" fill="#a9502f"/>
+    <text x="530" y="426" font-size="10.5" fill="#fff8f4" text-anchor="middle">手动</text>
+    <text x="501" y="544" font-size="11.5" fill="#26241e">DSC_0108.JPG</text>
+    <text x="701" y="544" font-size="10.5" fill="#a9502f" text-anchor="end">风景 · 已改正</text>
+
+    <use xlink:href="#miniScan" x="719" y="404"/>
+    <rect x="719" y="404" width="200" height="120" rx="10" fill="none" stroke="#e4dfd3"/>
+    <text x="719" y="544" font-size="11.5" fill="#26241e">SCAN_0011.JPG</text>
+    <text x="919" y="544" font-size="10.5" fill="#a89f8f" text-anchor="end">扫描件 · 0.55</text>
+
+    <use xlink:href="#miniArch" x="937" y="404"/>
+    <rect x="937" y="404" width="200" height="120" rx="10" fill="none" stroke="#e4dfd3"/>
+    <text x="937" y="544" font-size="11.5" fill="#26241e">DSC_0110.JPG</text>
+    <text x="1137" y="544" font-size="10.5" fill="#a89f8f" text-anchor="end">建筑 · 0.59</text>
+
+    <use xlink:href="#miniLand" x="1155" y="404"/>
+    <rect x="1155" y="404" width="200" height="120" rx="10" fill="none" stroke="#e4dfd3"/>
+    <text x="1155" y="544" font-size="11.5" fill="#26241e">DSC_0111.JPG</text>
+    <text x="1355" y="544" font-size="10.5" fill="#a89f8f" text-anchor="end">风景 · 0.72</text>
+
+    <use xlink:href="#miniFood" x="1373" y="404"/>
+    <rect x="1373" y="404" width="200" height="120" rx="10" fill="none" stroke="#e4dfd3"/>
+    <text x="1373" y="544" font-size="11.5" fill="#26241e">DSC_0112.JPG</text>
+    <text x="1573" y="544" font-size="10.5" fill="#a89f8f" text-anchor="end">美食 · 0.62</text>
+
+    <use xlink:href="#miniLand" x="283" y="564"/>
+    <rect x="283" y="564" width="200" height="120" rx="10" fill="none" stroke="#e4dfd3"/>
+    <text x="283" y="704" font-size="11.5" fill="#26241e">DSC_0113.JPG</text>
+
+    <use xlink:href="#miniArch" x="501" y="564"/>
+    <rect x="501" y="564" width="200" height="120" rx="10" fill="none" stroke="#e4dfd3"/>
+    <text x="501" y="704" font-size="11.5" fill="#26241e">DSC_0114.JPG</text>
+
+    <use xlink:href="#miniScan" x="719" y="564"/>
+    <rect x="719" y="564" width="200" height="120" rx="10" fill="none" stroke="#e4dfd3"/>
+    <text x="719" y="704" font-size="11.5" fill="#26241e">SCAN_0015.JPG</text>
+  </g>
+
+  <!-- 右键菜单 -->
+  <g>
+    <rect x="880" y="590" width="196" height="196" rx="10" fill="#fbf9f4" stroke="#d3ccbd"/>
+    <text x="898" y="618" font-size="11" fill="#847d6f">改为分类</text>
+    <g font-size="12" fill="#26241e">
+      <text x="898" y="642">风景 ✓</text>
+      <text x="898" y="668">人物</text>
+      <text x="898" y="694">建筑</text>
+      <text x="898" y="720">艺术</text>
+      <text x="898" y="746">其他</text>
+    </g>
+    <line x1="890" y1="758" x2="1066" y2="758" stroke="#e4dfd3"/>
+    <text x="898" y="778" font-size="12" fill="#a9502f">恢复自动分类</text>
+  </g>
+</svg>

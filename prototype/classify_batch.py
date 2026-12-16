@@ -95,14 +95,14 @@ GUARD = {
     "animal": float(os.environ.get("SGY_ANIMAL_MIN", "0.24")),
     "group": float(os.environ.get("SGY_GROUP_MIN", "0.26")),
     "anime": float(os.environ.get("SGY_ANIME_MIN", "0.10")),
-    "art": float(os.environ.get("SGY_ART_MIN", "0.28")),
+    "art": float(os.environ.get("SGY_ART_MIN", "0.24")),
     "architecture": float(os.environ.get("SGY_ARCH_MIN", "0.28")),
     "scan": float(os.environ.get("SGY_SCAN_MIN", "0.26")),
 }
 GUARD_MARGIN_BY_CLASS = {
     "animal": float(os.environ.get("SGY_ANIMAL_MARGIN", "0.04")),
     "anime": float(os.environ.get("SGY_ANIME_MARGIN", "0.005")),
-    "art": float(os.environ.get("SGY_ART_MARGIN", "0.05")),
+    "art": float(os.environ.get("SGY_ART_MARGIN", "0.045")),
     "architecture": float(os.environ.get("SGY_ARCH_MARGIN", "0.05")),
     "scan": float(os.environ.get("SGY_SCAN_MARGIN", "0.04")),
 }
@@ -115,11 +115,20 @@ GROUP_AREA_MIN = float(os.environ.get("SGY_GROUP_AREA_MIN", "0.06"))    # 人脸
 # CLIP 对“人”这种大类的绝对概率不高（会被十几个类别摊薄），所以配合人脸证据分档：
 # 画面里检测到脸（不要求很大）时门槛降低，并把 CLIP 排名前二的人物候选救回来；
 # 没有脸时仍按严格门槛，避免风景/静物被“人”吸走。雕塑、二次元即使检出脸也不按人物走。
-PERSON_FACE_HINT_AREA = float(os.environ.get("SGY_PERSON_HINT_AREA", "0.002")) # 有人脸证据的面积下限
+PERSON_FACE_HINT_AREA = float(os.environ.get("SGY_PERSON_HINT_AREA", "0.0025")) # 有人脸证据的面积下限
 PERSON_FACE_PRIOR = float(os.environ.get("SGY_PERSON_FACE_PRIOR", "0.08"))     # 有人脸时的人物先验
 PERSON_GUARD_FACE = float(os.environ.get("SGY_PERSON_GUARD_FACE", "0.13"))     # 有人脸时的守卫门槛
 PERSON_GUARD_MIN = float(os.environ.get("SGY_PERSON_GUARD", "0.20"))           # 无人脸时的守卫门槛
 PERSON_MARGIN = float(os.environ.get("SGY_PERSON_MARGIN", "0.02"))             # 人物与第二名的最小差距
+# 有脸证据时（哪怕是游客照里的小脸），人物与“建筑/风景”的分数往往只差一点点，
+# 这时人脸本身就是决定性证据，差距门槛单独放宽；没有脸时仍按严格门槛。
+PERSON_MARGIN_FACE = float(os.environ.get("SGY_PERSON_MARGIN_FACE", "0.004"))
+# 游客照救援：脸占比 >=0.4%（人脸总面积）、人物进前三、分数 >=0.05 即按人物收下
+PERSON_RESCUE_AREA = float(os.environ.get("SGY_PERSON_RESCUE_AREA", "0.004"))
+PERSON_RESCUE_PRIOR = float(os.environ.get("SGY_PERSON_RESCUE_PRIOR", "0.05"))
+# 救援前还要看脸框里有没有肤色：石雕、佛像、海报里的人脸几乎没有肤色色相，
+# 真人脸实测 0.33~0.96，白色雕像 0.007，门槛取 0.10 足够分得开。
+PERSON_RESCUE_SKIN = float(os.environ.get("SGY_PERSON_RESCUE_SKIN", "0.10"))
 GUARD_MARGIN = float(os.environ.get("SGY_GUARD_MARGIN", "0.05"))          # 与第二名的概率差
 # 守卫否掉第一候选后允许降级的大类：只放“整幅画面都是它”的风景，
 # 否则弱分的食物/数码会把无关照片捡走（实测出现过乌龟、水葫芦被当美食）。
@@ -670,6 +679,42 @@ class Rules:
         big = sum(1 for area in areas if area / frame >= GROUP_FACE_MIN)
         return biggest / frame, len(areas), biggest / max(1e-6, sum(areas)), big, sum(areas) / frame
 
+    def face_skin(self, image):
+        """人脸框里“像肤色”的像素占比：真人脸有肤色色相，白色石雕、纸雕、海报人脸几乎没有。
+
+        只用于“小脸救援”时做排除，判断标准宽松（深色阴影、逆光也能过）。
+        """
+        if self.faces is None:
+            return 1.0
+        height, width = image.shape[:2]
+        scale = 480 / max(height, width)
+        small = cv2.resize(image, (int(width * scale), int(height * scale))) if scale < 1 else image
+        try:
+            self.faces.setInputSize((small.shape[1], small.shape[0]))
+            _, faces = self.faces.detect(small)
+        except Exception:  # noqa: BLE001
+            return 1.0
+        if faces is None or not len(faces):
+            return 1.0
+        hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+        total = 0
+        skin = 0
+        for face in faces:
+            x, y = int(face[0]), int(face[1])
+            w, h = int(face[2]), int(face[3])
+            x0, y0 = max(0, x), max(0, y)
+            x1, y1 = min(hsv.shape[1], x + w), min(hsv.shape[0], y + h)
+            if x1 <= x0 or y1 <= y0:
+                continue
+            roi = hsv[y0:y1, x0:x1]
+            hue, sat, val = roi[..., 0], roi[..., 1], roi[..., 2]
+            mask = (sat >= 45) & (val >= 45) & ((hue <= 35) | (hue >= 165))
+            total += roi.shape[0] * roi.shape[1]
+            skin += int(mask.sum())
+        if not total:
+            return 1.0
+        return skin / total
+
     def brightness(self, image):
         """整幅画面的平均亮度（0~255），用来把舞台、夜间霓虹这类“暗场”排除在风景之外。"""
         height, width = image.shape[:2]
@@ -855,9 +900,20 @@ def main():
             person_i = NAMES.index("person")
             person_p = float(class_probs[person_i])
             person_rank = int((class_probs > person_p).sum()) + 1
-            face_hint = face_count >= 1 and face_area >= PERSON_FACE_HINT_AREA and ratio >= FACE_MIN
-            if source == "clip" and label not in ("person", "selfie", "group", "art", "anime") and face_hint and not looks_drawn \
-                    and person_rank <= 2 and person_p >= PERSON_FACE_PRIOR * CLASS_FACTOR:
+            face_hint = face_count >= 1 and face_area >= PERSON_FACE_HINT_AREA
+            # 游客照里的人脸往往只占 0.4%~1%，CLIP 又会把票投给建筑/风景。
+            # 这种“确实拍到了人”的照片，人脸证据比分数排名更可靠，所以单独给一条救援规则：
+            # 脸够一定面积、人物排在候选前三、分数不算离谱，就按人物收下。
+            rescue_hint = face_count >= 1 and face_area >= PERSON_RESCUE_AREA
+            # 雕塑、佛像、海报里的人脸也会被 YuNet 检出，这类画面 CLIP 的“艺术/静物”分通常高于人物分，
+            # 要求人物分压过艺术分再救援，避免把雕像塞进人物。
+            art_i = NAMES.index("art")
+            person_beats_art = person_p > float(class_probs[art_i])
+            if source == "clip" and label not in ("person", "selfie", "group", "anime") and not looks_drawn \
+                    and person_beats_art \
+                    and ((face_hint and person_rank <= 2 and person_p >= PERSON_FACE_PRIOR * CLASS_FACTOR)
+                         or (rescue_hint and person_rank <= 3 and person_p >= PERSON_RESCUE_PRIOR * CLASS_FACTOR)) \
+                    and rules.face_skin(image) >= PERSON_RESCUE_SKIN:
                 label, score, source = "person", round(max(person_p, 0.3), 4), "face"
             # 人物自己的守卫：有脸时门槛更低，没脸时按严格门槛；都要和第二名拉开差距。
             if source == "clip" and label == "person" and not looks_drawn:
@@ -865,7 +921,8 @@ def main():
                 umbrella = [NAMES.index(k) for k in ("person", "selfie", "group")]
                 runner_up = float(np.max(np.delete(class_probs, umbrella)))
                 need = (PERSON_GUARD_FACE if face_hint else PERSON_GUARD_MIN) * CLASS_FACTOR
-                if person_p < need or (person_p - runner_up) < PERSON_MARGIN * CLASS_FACTOR:
+                need_margin = (PERSON_MARGIN_FACE if face_hint else PERSON_MARGIN) * CLASS_FACTOR
+                if person_p < need or (person_p - runner_up) < need_margin:
                     alt = rerank(class_probs, set(NAMES) - FALLBACK_CLASSES)
                     if alt:
                         label, score, source = alt[0], alt[1], "clip"

@@ -1,4 +1,5 @@
 import http from 'node:http';
+import https from 'node:https';
 import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
 import path from 'node:path';
@@ -18,7 +19,7 @@ const DATA = process.env.SGY_DATA_DIR ? path.resolve(process.env.SGY_DATA_DIR) :
 try { fsSync.mkdirSync(DATA, { recursive: true }); } catch { /* 目录不可写时后续读写自会报错 */ }
 const dataFile = path.join(DATA, 'index.json');
 const uiSettingsFile = path.join(DATA, 'ui-settings.json');
-const uiSettingKeys = ['detailTab', 'sortPerson', 'faceFilter', 'showIgnored', 'sortFolder', 'dirFolder', 'mediaType', 'transferScope', 'transferScopeTouched', 'transferMode', 'transferKeepName', 'transferTarget', 'browseView', 'browseSort', 'browseDir', 'detailView', 'detailSort', 'detailDir', 'detailFSort', 'detailFDir', 'browseDensity', 'detailDensity', 'peopleView', 'peopleType', 'peopleDensity', 'toolsOpen', 'browseSearchScope', 'listColWidths', 'layoutLeft', 'layoutRight', 'collapseLeft', 'collapseRight', 'theme', 'smartView', 'smartDensity', 'smartSort', 'smartDir', 'resFilter'];
+const uiSettingKeys = ['detailTab', 'sortPerson', 'faceFilter', 'showIgnored', 'sortFolder', 'dirFolder', 'mediaType', 'transferScope', 'transferScopeTouched', 'transferMode', 'transferKeepName', 'transferTarget', 'browseView', 'browseSort', 'browseDir', 'detailView', 'detailSort', 'detailDir', 'detailFSort', 'detailFDir', 'browseDensity', 'detailDensity', 'peopleView', 'peopleType', 'peopleDensity', 'toolsOpen', 'browseSearchScope', 'listColWidths', 'layoutLeft', 'layoutRight', 'collapseLeft', 'collapseRight', 'theme', 'smartView', 'smartDensity', 'smartSort', 'smartDir', 'resFilter', 'updateCheck', 'updateCheckAt'];
 const port = Number(process.env.PORT || 4173);
 // 软件版本：发行版由 main.cjs 传 app.getVersion()；开发态回落到 desktop/package.json
 const APP_VERSION = (() => {
@@ -32,6 +33,44 @@ const APP_VERSION = (() => {
   }
   return '0.0.0-dev';
 })();
+// 更新检测只用公开的 Release 接口，不需要 token；结果缓存 6 小时，避免频繁请求和 GitHub 限流。
+const UPDATE_REPO = 'lvlvturancao/shiguang-xieying';
+const UPDATE_RELEASES_PAGE = `https://github.com/${UPDATE_REPO}/releases/latest`;
+const UPDATE_API = `https://api.github.com/repos/${UPDATE_REPO}/releases/latest`;
+const UPDATE_CACHE_MS = 6 * 60 * 60 * 1000;
+let updateCache = { at: 0, payload: null };
+
+function compareVersion(left, right) {
+  const parse = (value) => String(value || '').replace(/^v/i, '').split(/[.+-]/).map((part) => Number(part) || 0);
+  const a = parse(left); const b = parse(right);
+  for (let i = 0; i < Math.max(a.length, b.length); i += 1) {
+    const x = a[i] || 0; const y = b[i] || 0;
+    if (x !== y) return x > y ? 1 : -1;
+  }
+  return 0;
+}
+
+function fetchLatestRelease() {
+  return new Promise((resolve, reject) => {
+    const request = https.get(UPDATE_API, {
+      timeout: 8000,
+      headers: { 'User-Agent': `shiguang-xieying/${APP_VERSION}`, Accept: 'application/vnd.github+json' },
+    }, (response) => {
+      if (response.statusCode !== 200) {
+        response.resume();
+        reject(new Error(response.statusCode === 404 ? '尚未发布正式版本' : `GitHub 返回 ${response.statusCode}`));
+        return;
+      }
+      let body = '';
+      response.setEncoding('utf8');
+      response.on('data', (chunk) => { body += chunk; if (body.length > 512 * 1024) request.destroy(new Error('响应过大')); });
+      response.on('end', () => { try { resolve(JSON.parse(body)); } catch (error) { reject(error); } });
+    });
+    request.on('timeout', () => request.destroy(new Error('请求超时')));
+    request.on('error', reject);
+  });
+}
+
 const inference = new LocalInferenceProvider();
 const jobs = new Map();
 // 目录列举缓存：同一目录在 15 秒内重复展开/刷新直接命中，避免反复走 SMB 往返；任何写操作后清空。
@@ -177,9 +216,14 @@ function foldersOfPerson(person, folderIndex) {
 }
 function publicDb(db) {
   const { people, ignoredPeople, ...rest } = db || {};
+  // 索引瘦身：fileName / extension / relativePath / folder 都能由 path + 文件源根目录现推，
+  // 不再逐条下发（3.5 万条素材能省下约 3.7MB，前端 readJson 里统一补回来）。
   const assets = (rest.assets || []).map((asset) => {
+    const row = { id: asset.id, path: asset.path, type: asset.type, size: asset.size, modifiedAt: asset.modifiedAt, sourceId: asset.sourceId };
+    if (asset.organizationOwnerCategoryId) row.organizationOwnerCategoryId = asset.organizationOwnerCategoryId;
     const dims = dimsCache.get(asset.id);
-    return dims ? { ...asset, width: dims[0], height: dims[1] } : asset;
+    if (dims) { row.width = dims[0]; row.height = dims[1]; }
+    return row;
   });
   const folderIndex = personFolderIndex(rest.assets);
   const withFolders = (person) => {
@@ -188,7 +232,13 @@ function publicDb(db) {
     if (Array.isArray(record.folders) && record.folders.length) return record;
     return { ...record, folders: foldersOfPerson(record, folderIndex) };
   };
-  return { ...rest, assets, people: (people || []).map(withFolders), ignoredPeople: (ignoredPeople || []).map(withFolders) };
+  return {
+    ...rest,
+    assets,
+    // 是否被忽略必须由后端按人脸内容判定后下发：前端只拿得到投影，没法自己比对 hits。
+    people: (people || []).map((person) => ({ ...withFolders(person), ignored: ignoredPersonMatch(person, ignoredPeople) })),
+    ignoredPeople: (ignoredPeople || []).map(withFolders),
+  };
 }
 function indexPayloads(db) {
   const rev = `${dbRevision}|${dimsRevision}`;
@@ -261,6 +311,8 @@ async function scanSourceIntoDb(db, basePath) {
     id: sourceId,
     path: base,
     label: existing?.label || path.basename(base),
+    // 新加的文件源默认不记录命中文件夹：先把人物分准，需要时在人物识别视图里单个源打开。
+    includeFolderOnMatch: existing ? Boolean(existing.includeFolderOnMatch) : false,
     scannedAt: new Date().toISOString(),
     counts: { images: found.images, videos: found.videos, raw: found.raw, unsupported: found.unsupported, errors: found.errors },
   };
@@ -942,22 +994,38 @@ async function faceEmbeddingsByPath() {
       let filePath = '';
       try { filePath = JSON.parse(key)[0] || ''; } catch { continue; }
       if (!filePath) continue;
-      faceEmbeddingIndex.set(String(filePath).toLowerCase(), value.faces.map((face) => ({ box: (face.box || []).map((v) => Math.round(Number(v))).join(','), embedding: face.embedding })).filter((face) => Array.isArray(face.embedding) && face.embedding.length));
+      faceEmbeddingIndex.set(String(filePath).toLowerCase(), value.faces.map((face) => ({ box: (face.box || []).map((v) => Math.round(Number(v))).join(','), embedding: face.embedding, quality: face.quality || null, score: Number(face.score) || 0 })).filter((face) => Array.isArray(face.embedding) && face.embedding.length));
     }
   } catch { /* 缓存不可用时静默降级，只用质心分数 */ }
   return faceEmbeddingIndex;
 }
-function personFaceVectors(index, person) {
-  const hits = [...(person.hits || [])].sort((x, y) => (Number(y.score) || 0) - (Number(x.score) || 0)).slice(0, 3);
+function faceQualityWeight(face) {
+  // 与 face-cluster.mjs 的 qualityScore 同口径：脸越大、越清晰、检测分越高，越可信。
+  const quality = face?.quality || {};
+  const side = Number(quality.minSide || 0) || 1;
+  const sharpness = Number(quality.sharpness || 0);
+  const detector = Number(face?.score || 0.9);
+  return side * (1 + Math.log1p(Math.max(0, sharpness))) * (0.5 + detector);
+}
+function personFaceVectors(index, person, limit = 8) {
+  // 只取每个分组里质量最高的若干张脸做代表：糊脸/小脸会把相似度整体拉低，
+  // 之前取「检测分最高的 3 张」经常取到侧脸和远景，导致同一人被拆开。
   const out = [];
-  for (const hit of hits) {
+  for (const hit of person.hits || []) {
     const faces = index.get(String(hit.path).toLowerCase());
     if (!faces || !faces.length) continue;
     const key = (hit.box || []).map((v) => Math.round(Number(v))).join(',');
     const match = faces.find((face) => face.box === key) || (faces.length === 1 ? faces[0] : null);
-    if (match) out.push(match.embedding);
+    if (match) out.push({ embedding: match.embedding, box: hit.box || null, path: hit.path, frameIndex: hit.frameIndex ?? null, quality: match.quality, score: match.score });
   }
-  return out;
+  out.sort((a, b) => faceQualityWeight(b) - faceQualityWeight(a));
+  // 糊脸、后脑勺、图案被当成脸的这些低质量检测结果会把相似度算得很随机，
+  // 让它们参与「疑似同一人」只会制造噪声，这里只保留够大够清晰的脸。
+  const solid = out.filter((face) => {
+    const quality = face.quality || {};
+    return Number(quality.minSide || 0) >= 64 && Number(quality.sharpness || 0) >= 25;
+  });
+  return (solid.length ? solid : out).slice(0, limit);
 }
 function facePairScore(va, vb) {
   if (!va.length || !vb.length) return null;
@@ -966,6 +1034,34 @@ function facePairScore(va, vb) {
   all.sort((x, y) => y - x);
   const top = all.slice(0, Math.min(3, all.length));
   return top.reduce((sum, value) => sum + value, 0) / top.length;
+}
+function personCentroidFromFaces(faces, fallback) {
+  if (!faces.length) return Array.isArray(fallback) ? fallback : null;
+  const dim = faces[0].embedding.length;
+  const sum = new Array(dim).fill(0);
+  for (const face of faces) for (let i = 0; i < dim; i += 1) sum[i] += face.embedding[i];
+  let norm = 0;
+  for (const value of sum) norm += value * value;
+  norm = Math.sqrt(norm) || 1;
+  return sum.map((value) => value / norm);
+}
+// 「疑似同一人」打分：与聚类同口径（质心分 or 代表脸 top3 均值取大），
+// 并额外返回真正贡献最高分的那一对脸，供界面直接展示，避免「分数和图对不上」。
+function suggestionScore(a, b) {
+  const repsA = a.reps.map((face) => face.embedding);
+  const repsB = b.reps.map((face) => face.embedding);
+  const centroid = cosine(a.centroid, b.centroid);
+  let best = { score: -2, faceA: null, faceB: null };
+  const cross = [];
+  for (const fa of a.reps) {
+    for (const fb of b.reps) {
+      const value = cosine(fa.embedding, fb.embedding);
+      cross.push(value);
+      if (value > best.score) best = { score: value, faceA: fa, faceB: fb };
+    }
+  }
+  const repScore = cross.length ? facePairScore(repsA, repsB) : -1;
+  return { score: Math.max(centroid, repScore), centroid, best };
 }
 function runPython(args, timeout = 120000) {
   return new Promise((resolve, reject) => {
@@ -1035,7 +1131,7 @@ class PreviewWorkerPool {
       }
       const task = this.queue.shift();
       slot.current = task;
-      const payload = JSON.stringify({ id: task.id, src: task.file, out: task.out, frame: task.frameIndex, maxSide: task.maxSide }) + '\n';
+      const payload = JSON.stringify({ id: task.id, src: task.file, out: task.out, frame: task.frameIndex, maxSide: task.maxSide, op: task.op, box: task.box }) + '\n';
       slot.child.stdin.write(payload, 'utf8');
     }
   }
@@ -1043,7 +1139,17 @@ class PreviewWorkerPool {
   run(file, out, frameIndex = 0, maxSide = 0) {
     if (this.disabled) return Promise.reject(new Error('预览进程池已停用'));
     return new Promise((resolve, reject) => {
-      const task = { id: `p${++this.sequence}`, file, out, frameIndex, maxSide, resolve, reject };
+      const task = { id: `p${++this.sequence}`, file, out, frameIndex, maxSide, op: 'preview', resolve, reject };
+      this.queue.push(task);
+      this.pump();
+    });
+  }
+
+  // 人脸小图走同一个常驻进程：以前每张脸都 spawn 一次解释器，人物视图首屏要等十几秒。
+  runCrop(file, out, box, frameIndex = 0) {
+    if (this.disabled) return Promise.reject(new Error('预览进程池已停用'));
+    return new Promise((resolve, reject) => {
+      const task = { id: `p${++this.sequence}`, file, out, frameIndex, maxSide: 0, op: 'crop', box, resolve, reject };
       this.queue.push(task);
       this.pump();
     });
@@ -1067,6 +1173,41 @@ async function makePreview(file, out, frameIndex = 0, maxSide = 0) {
     if (!processLevel) throw error;
     await runPython([path.join(prototypeRoot, 'media_preview.py'), file, out, String(frameIndex), String(maxSide)]);
   }
+}
+
+// ---------- 缩略图后台预热 ----------
+// 缩略图是按需生成的：第一次进一个上万张的目录，只能一张张现解码，一屏要十几秒才铺满。
+// 扫描完成后在后台按顺序提前生成，前台请求仍然优先（预热每次只放 1 张进队列，随时让位）。
+const PREWARM_LIMIT = Math.max(0, Number(process.env.SGY_PREWARM_LIMIT || 3000));
+const PREWARM_CONCURRENCY = Math.max(1, Number(process.env.SGY_PREWARM_CONCURRENCY || 1));
+const prewarmState = { queue: [], active: 0, total: 0, done: 0, label: '' };
+function anyJobRunning() {
+  for (const job of jobs.values()) if (['queued', 'running'].includes(job.status)) return true;
+  return false;
+}
+function schedulePrewarmTick() {
+  setTimeout(tickPrewarm, 200).unref();
+}
+function tickPrewarm() {
+  if (prewarmState.active >= PREWARM_CONCURRENCY || !prewarmState.queue.length) return;
+  if (anyJobRunning()) { setTimeout(tickPrewarm, 20000).unref(); return; }
+  const asset = prewarmState.queue.shift();
+  prewarmState.active += 1;
+  ensurePreview(asset, 0, 420)
+    .catch(() => {})
+    .finally(() => { prewarmState.active -= 1; prewarmState.done += 1; schedulePrewarmTick(); });
+}
+function prewarmSourceAssets(source, assets) {
+  if (!PREWARM_LIMIT) return;
+  const images = (assets || [])
+    .filter((asset) => asset.sourceId === source?.id && asset.type === 'image' && !rawExt.has(asset.extension))
+    .slice(0, PREWARM_LIMIT);
+  if (!images.length) return;
+  prewarmState.queue.push(...images);
+  prewarmState.total += images.length;
+  prewarmState.label = source?.label || '';
+  apiLog(`  prewarm: 排队 ${images.length} 张缩略图（${prewarmState.label}）\n`);
+  schedulePrewarmTick();
 }
 
 const previewConcurrency = Math.max(1, Number(process.env.SGY_PREVIEW_CONCURRENCY || 4));
@@ -1679,6 +1820,7 @@ function jobSnapshot(job) {
     total: job.total,
     processed: job.processed,
     completed: job.processed,
+    reused: Number(job.reused || 0),
     current: job.current || '',
     faces: job.faces,
     errors: job.errors,
@@ -1752,6 +1894,25 @@ function ignoredPeopleForSource(db, sourceId) {
   return (db.ignoredPeople || []).filter((person) => !person.sourceId || person.sourceId === sourceId);
 }
 
+// 判断某个当前分组是否就是以前被忽略的那一组。
+// 只按 id 匹配是错的：重新识别会按顺序重排 person-1..N，旧忽略记录里的 id 会指到另一个完全无关的人，
+// 表现就是"多张的角色被隐藏了"。所以这里改成按人脸位置键的重合度判断，两边都过半才算同一组。
+// 没有 faceKeys 的旧记录不做猜测，让它显示出来，用户再忽略一次即可。
+function ignoredPersonMatch(person, ignoredPeople) {
+  const keys = new Set((person?.hits || []).map(faceKey));
+  if (!keys.size) return false;
+  for (const ignored of ignoredPeople || []) {
+    if (ignored.sourceId && person.sourceId && ignored.sourceId !== person.sourceId) continue;
+    const ignoredKeys = Array.isArray(ignored.faceKeys) ? ignored.faceKeys : [];
+    if (!ignoredKeys.length) continue;
+    let overlap = 0;
+    for (const key of ignoredKeys) if (keys.has(key)) overlap += 1;
+    if (!overlap) continue;
+    if (overlap / ignoredKeys.length >= 0.6 && overlap / keys.size >= 0.6) return true;
+  }
+  return false;
+}
+
 // 单张照片被判定为误识别时，只摘出这张脸；这里保存它的位置键，供后续识别直接跳过。
 function excludedFaceKeySet(db) {
   return new Set((db.excludedFaces || []).map((item) => item?.faceKey).filter(Boolean));
@@ -1821,9 +1982,82 @@ function mergeCentroid(a, aCount, b, bCount) {
   return unitVector(merged) || a;
 }
 
+// ---------- 识别断点续跑 ----------
+// 以前分析结果只存在内存里，进程一退（关窗口、崩溃、重启）整段识别就白跑。
+// 这里把每张素材的人脸结果按文件源追加到 data/recognition/<sourceId>.jsonl：
+// 下次再识别时，指纹与文件修改时间都一致的条目直接复用，只补真正没算过的文件。
+const recognitionLedgerDir = path.join(DATA, 'recognition');
+// appendFile 不会自动建目录，缺目录时整轮台账都会静默写失败，这里启动即建好。
+try { fsSync.mkdirSync(recognitionLedgerDir, { recursive: true }); } catch (error) { apiLog(`  recognition-ledger: 建目录失败 ${error.message}\n`); }
+function ledgerFileOf(sourceId) { return path.join(recognitionLedgerDir, `${sourceId}.jsonl`); }
+function tidyFaces(result) {
+  return (result.faces || []).map((face) => ({
+    ...face,
+    box: (face.box || []).map((value) => Math.round(Number(value) * 10) / 10),
+    // 向量只保留 5 位小数：聚类是余弦相似度，这点误差不影响分组，文件能小一半。
+    embedding: Array.isArray(face.embedding) ? face.embedding.map((value) => Math.round(Number(value) * 1e5) / 1e5) : face.embedding,
+  }));
+}
+async function loadRecognitionLedger(sourceId, signature) {
+  const map = new Map();
+  let text;
+  try { text = await fs.readFile(ledgerFileOf(sourceId), 'utf8'); } catch { return map; }
+  for (const line of text.split('\n')) {
+    if (!line.trim()) continue;
+    let row;
+    try { row = JSON.parse(line); } catch { continue; }
+    if (!row || !row.id || row.sig !== signature) continue;
+    map.set(row.id, row);
+  }
+  return map;
+}
+function createLedgerWriter(sourceId) {
+  let chain = Promise.resolve();
+  let buffer = [];
+  const flush = () => {
+    if (!buffer.length) return chain;
+    const payload = `${buffer.join('\n')}\n`;
+    buffer = [];
+    chain = chain.then(() => fs.mkdir(recognitionLedgerDir, { recursive: true }))
+      .then(() => fs.appendFile(ledgerFileOf(sourceId), payload, 'utf8'))
+      .catch((error) => apiLog(`  recognition-ledger: 写入失败 ${error.message}\n`));
+    return chain;
+  };
+  return {
+    async push(row) {
+      buffer.push(JSON.stringify(row));
+      if (buffer.length >= 20) await flush();
+    },
+    flush,
+    // 识别结束后只保留当前文件源仍在册的素材，避免台账随改名/删除无限膨胀。
+    async prune(keepIds) {
+      await chain.catch(() => {});
+      try {
+        const text = await fs.readFile(ledgerFileOf(sourceId), 'utf8');
+        const kept = new Map();
+        for (const line of text.split('\n')) {
+          if (!line.trim()) continue;
+          let row;
+          try { row = JSON.parse(line); } catch { continue; }
+          if (keepIds.has(row.id)) kept.set(row.id, line);
+        }
+        await fs.mkdir(recognitionLedgerDir, { recursive: true });
+        const temp = `${ledgerFileOf(sourceId)}.tmp`;
+        await fs.writeFile(temp, kept.size ? `${[...kept.values()].join('\n')}\n` : '', 'utf8');
+        await fs.rename(temp, ledgerFileOf(sourceId));
+      } catch (error) { apiLog(`  recognition-ledger: 整理失败 ${error.message}\n`); }
+    },
+  };
+}
+
 async function runRecognitionJob(job, candidates, includeFolders, options = {}) {
   job.status = 'running';
   const facesByIndex = new Map();
+  // 断点续跑：命中台账的素材跳过推理，直接把上次的结果拿回来。
+  const ledgerSignature = inference.ledgerSignature();
+  const ledger = await loadRecognitionLedger(job.sourceId, ledgerSignature);
+  const ledgerWriter = createLedgerWriter(job.sourceId);
+  job.reused = 0;
   // 台账只记真正处理过的文件。以前把整批候选都记成「已扫」，中途取消或关窗口后，
   // 没处理完的那部分下一轮会被当成已扫描直接跳过，几轮下来就会出现「跑过好几轮，库却没覆盖」。
   const processedIds = new Set();
@@ -1838,6 +2072,16 @@ async function runRecognitionJob(job, candidates, includeFolders, options = {}) 
       const asset = candidates[index];
       job.current = asset.fileName;
       job.message = `正在识别 ${job.processed + 1} / ${job.total}：${asset.fileName}`;
+      const prior = ledger.get(asset.id);
+      if (prior && prior.mt === asset.modifiedAt && Number(prior.sz) === Number(asset.size)) {
+        // 上次已经算过且文件没变：直接复用，不占推理 worker。
+        facesByIndex.set(index, { faces: prior.faces || [], filterStats: prior.fs || emptyFilterStats() });
+        job.processed += 1;
+        job.reused = Number(job.reused || 0) + 1;
+        processedIds.add(asset.id);
+        if (job.processed % 5 === 0 || job.processed === job.total) jobs.set(job.id, job);
+        continue;
+      }
       const result = await inference.analyzeAsset(asset.path, { maxVideoFrames: 16 });
       if (job.cancelled) break;
       await applyHumanGate(asset, result);
@@ -1845,6 +2089,8 @@ async function runRecognitionJob(job, candidates, includeFolders, options = {}) 
       processedIds.add(asset.id);
       if (result.state === 'ok') {
         facesByIndex.set(index, { faces: result.faces || [], filterStats: result.filterStats });
+        // 每张算完就落盘，之后无论怎么退出，这部分工作都不会丢。
+        await ledgerWriter.push({ id: asset.id, mt: asset.modifiedAt, sz: asset.size, sig: ledgerSignature, faces: tidyFaces(result), fs: result.filterStats });
       } else {
         errors.push({ assetId: asset.id, path: asset.path, error: result.error || result.state });
         job.errors = errors.length;
@@ -1886,9 +2132,9 @@ async function runRecognitionJob(job, candidates, includeFolders, options = {}) 
   job.faces = facesForGrouping.length;
 
   const clustered = clusterFaces(facesForGrouping, {
-    threshold: Number(process.env.FACE_CLUSTER_THRESHOLD || 0.48),
+    threshold: Number(process.env.FACE_CLUSTER_THRESHOLD || 0.5),
     mergeThreshold: Number(process.env.FACE_CLUSTER_MERGE || 0.52),
-    folderBonus: Number(process.env.FACE_CLUSTER_FOLDER_BONUS || 0.05),
+    folderBonus: Number(process.env.FACE_CLUSTER_FOLDER_BONUS || 0),
   });
 
   const mode = options.mode === 'incremental' ? 'incremental' : 'full';
@@ -1974,10 +2220,12 @@ async function runRecognitionJob(job, candidates, includeFolders, options = {}) 
   job.people = people;
   job.errors = errors.length;
   const incrementalNote = mode === 'incremental' ? `（增量：并入 ${job.summary?.joined ?? 0} 组，新建 ${job.summary?.created ?? 0} 组）` : '';
-  job.message = job.cancelled ? '识别已取消' : `识别完成：保留 ${job.faces} 张人脸，过滤模糊 ${job.filterStats.filteredBlurry} 张、过小 ${job.filterStats.filteredSmall} 张、非真人 ${job.filterStats.filteredNonHuman || 0} 张、已忽略 ${job.filterStats.filteredIgnored} 张，形成 ${people.length} 组人物${incrementalNote}`;
+  job.message = job.cancelled ? '识别已取消' : `识别完成：保留 ${job.faces} 张人脸，过滤模糊 ${job.filterStats.filteredBlurry} 张、过小 ${job.filterStats.filteredSmall} 张、非真人 ${job.filterStats.filteredNonHuman || 0} 张、已忽略 ${job.filterStats.filteredIgnored} 张，形成 ${people.length} 组人物${incrementalNote}${job.reused ? `（复用上次结果 ${job.reused} 张）` : ''}`;
   job.status = job.cancelled ? 'cancelled' : 'completed';
   job.finishedAt = new Date().toISOString();
   db.recognitionRuns = { ...(db.recognitionRuns || {}), [job.sourceId]: recognitionSummary(job) };
+  await ledgerWriter.flush();
+  ledgerWriter.prune(new Set(candidates.map((asset) => asset.id))).catch(() => {});
   await saveDb(db);
   jobs.set(job.id, job);
 }
@@ -2365,14 +2613,16 @@ function personFolderSummary(db, person) {
     if (!owners.has(assetId)) owners.set(assetId, new Set());
     owners.get(assetId).add(item.id);
   }
-  const ignored = new Set((db.ignoredPeople || []).map((item) => item.personId || item.id));
+  const ignoredEntries = db.ignoredPeople || [];
+  const ignoredPersonById = new Map();
+  for (const item of db.people || []) ignoredPersonById.set(item.id, ignoredPersonMatch(item, ignoredEntries));
   const rows = [];
   for (const group of groups.values()) {
     const source = (db.sources || []).find((item) => item.id === group.sourceId);
     if (!source) continue;
     const bucket = (db.assets || []).filter((asset) => asset.sourceId === group.sourceId && folderWithin(asset.folder || '.', group.folder));
     const otherIds = new Set();
-    for (const asset of bucket) for (const pid of owners.get(asset.id) || []) if (pid !== person.id && !ignored.has(pid)) otherIds.add(pid);
+    for (const asset of bucket) for (const pid of owners.get(asset.id) || []) if (pid !== person.id && !ignoredPersonById.get(pid)) otherIds.add(pid);
     const otherNames = [...otherIds].map((pid) => (db.people || []).find((item) => item.id === pid)?.name || '待确认人物');
     rows.push({ sourceId: group.sourceId, sourceLabel: source.label || source.path, folder: group.folder, displayName: group.folder === '.' ? '根目录' : group.folder, isRoot: group.folder === '.' || group.folder === '', hit: group.hit, total: bucket.length, others: otherNames.length, otherNames, canTransfer: group.folder !== '.' && group.folder !== '' });
   }
@@ -2798,6 +3048,29 @@ const server = http.createServer(async (req, res) => {
       try { await openWithSystem(DATA); return json(res, 200, { opened: true, path: DATA }); }
       catch (error) { return json(res, 500, { opened: false, error: error.message }); }
     }
+    // 版本更新检测：只查 GitHub 最新 Release，发现新版本时前端直接跳到发布页，不在程序内下载。
+    if (req.method === 'GET' && url.pathname === '/api/update/check') {
+      const force = url.searchParams.get('force') === '1';
+      if (!force && updateCache.payload && Date.now() - updateCache.at < UPDATE_CACHE_MS) return json(res, 200, updateCache.payload);
+      try {
+        const release = await fetchLatestRelease();
+        const latest = String(release.tag_name || release.name || '').replace(/^v/i, '');
+        const payload = {
+          current: APP_VERSION,
+          latest: latest || null,
+          hasUpdate: Boolean(latest) && compareVersion(latest, APP_VERSION) > 0,
+          url: release.html_url || UPDATE_RELEASES_PAGE,
+          name: release.name || release.tag_name || null,
+          publishedAt: release.published_at || null,
+          checkedAt: new Date().toISOString(),
+        };
+        updateCache = { at: Date.now(), payload };
+        return json(res, 200, payload);
+      } catch (error) {
+        // 网络受限时也要给前端一个可读的结果，不能让它一直转圈。
+        return json(res, 200, { current: APP_VERSION, latest: null, hasUpdate: false, url: UPDATE_RELEASES_PAGE, error: error.message, checkedAt: new Date().toISOString() });
+      }
+    }
     if (req.method === 'GET' && url.pathname === '/api/jobs') {
       const sourceId = url.searchParams.get('sourceId');
       const matching = [...jobs.values()].filter((job) => !sourceId || job.sourceId === sourceId).sort((left, right) => right.startedAt.localeCompare(left.startedAt));
@@ -2927,10 +3200,10 @@ const server = http.createServer(async (req, res) => {
       if (typeof value.targetRoot !== 'string' || !value.targetRoot || !path.isAbsolute(value.targetRoot)) return json(res, 400, { error: '请选择有效的目标根目录' });
       const targetRoot = path.resolve(value.targetRoot);
       if (!(await fs.stat(targetRoot).then((stat) => stat.isDirectory(), () => false))) return json(res, 400, { error: '目标根目录不存在或不是文件夹' });
-      const ignoredIds = new Set((db.ignoredPeople || []).map((item) => item.personId || item.id));
+      const ignoredEntries = db.ignoredPeople || [];
       const results = { moved: [], skipped: [], failed: [] };
       for (const person of (db.people || [])) {
-        if (ignoredIds.has(person.id)) continue;
+        if (ignoredPersonMatch(person, ignoredEntries)) continue;
         const assetIds = [...new Set((person.assetIds || []).filter((id) => (db.assets || []).some((a) => a.id === id)))];
         if (!assetIds.length) { results.skipped.push({ personId: person.id, name: person.name, reason: '没有可移动的媒体' }); continue; }
         const folderPath = path.resolve(targetRoot, person.name || '待确认人物');
@@ -3080,38 +3353,74 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && url.pathname === '/api/people/suggestions') {      // 疑似同一人：只列出“相似但没到自动合并线”的分组对，交给用户决定，不自动改数据。
       const sourceId = url.searchParams.get('sourceId') || '';
       const limit = Math.max(1, Math.min(60, Number(url.searchParams.get('limit') || 20)));
-      const minScore = Number(url.searchParams.get('min') || 0.46);
-      const maxScore = Number(url.searchParams.get('max') || 0.52);
+      // 候选下限从「质心 0.46」改成「综合相似度 0.50」：质心会把多张脸平均掉，
+      // 0.46 起的一大片其实只是「都是东亚人脸」的基线相似度，不是同一人。
+      const minScore = Number(url.searchParams.get('min') || 0.50);
+      const maxScore = Number(url.searchParams.get('max') || 0.60);
+      const floor = Number(url.searchParams.get('floor') || Math.max(0.40, minScore - 0.10));
       const people = (db.people || []).filter((person) => !sourceId || personBelongsToSource(person, sourceId, db.assets || []));
-      const pairs = [];
-      for (let i = 0; i < people.length; i += 1) {
-        for (let j = i + 1; j < people.length; j += 1) {
-          const a = people[i]; const b = people[j];
-          if (!Array.isArray(a.centroid) || !Array.isArray(b.centroid) || a.centroid.length !== b.centroid.length) continue;
-          const score = cosine(a.centroid, b.centroid);
-          if (score < minScore || score >= maxScore) continue;
-          pairs.push({ a, b, score });
+      const embeddingIndex = await faceEmbeddingsByPath();
+      // 预计算每个分组的代表脸与质心，避免两两配对时重复读缓存。
+      const profiles = new Map();
+      for (const person of people) {
+        if (!Array.isArray(person.centroid) || !person.centroid.length) continue;
+        const reps = personFaceVectors(embeddingIndex, person, 8);
+        const centroid = personCentroidFromFaces(reps, person.centroid);
+        if (!centroid) continue;
+        profiles.set(person.id, { person, reps, centroid });
+      }
+      const list = [...profiles.values()];
+      const scored = [];
+      for (let i = 0; i < list.length; i += 1) {
+        for (let j = i + 1; j < list.length; j += 1) {
+          if (list[i].person.sourceId !== list[j].person.sourceId) continue;
+          // 任一分组在缓存里找不到人脸向量时，只剩质心可比，证据太弱，直接跳过。
+          if (!list[i].reps.length || !list[j].reps.length) continue;
+          const result = suggestionScore(list[i], list[j]);
+          if (!Number.isFinite(result.score) || result.score < floor) continue;
+          scored.push({ a: list[i], b: list[j], ...result });
         }
       }
-      pairs.sort((x, y) => y.score - x.score);
+      // 互为最佳匹配：A 最像 B、B 也最像 A 才算数。单边「最像」大多是大众脸撞车。
+      const bestOf = new Map();
+      for (const item of scored) {
+        const raise = (from, to, value) => { const cur = bestOf.get(from); if (!cur || value > cur.score) bestOf.set(from, { to, score: value }); };
+        raise(item.a.person.id, item.b.person.id, item.score);
+        raise(item.b.person.id, item.a.person.id, item.score);
+      }
+      const mutual = (item) => bestOf.get(item.a.person.id)?.to === item.b.person.id && bestOf.get(item.b.person.id)?.to === item.a.person.id;
+      const candidates = scored
+        .filter((item) => item.score >= minScore && item.score < maxScore)
+        .map((item) => ({ ...item, mutual: mutual(item) }))
+        .sort((x, y) => y.score - x.score);
       const folderIndex = personFolderIndex(db.assets || []);
       const foldersFull = (person) => foldersOfPerson(person, folderIndex);
-      const brief = (person) => ({
+      const brief = (person, face) => ({
         id: person.id, name: person.name, faceCount: person.faceCount || 0, sourceId: person.sourceId,
         representativeAssetId: person.representativeAssetId, representativePath: person.representativePath,
         representativeBox: person.representativeBox, representativeFrameIndex: person.representativeFrameIndex,
         assetIds: (person.assetIds || []).slice(0, 3),
         folders: foldersFull(person).slice(0, 4), folderCount: foldersFull(person).length,
         assetCount: (person.assetIds || []).length,
+        // 真正贡献这个分数的脸，界面对照时直接显示这两张，而不是分组的代表脸。
+        facePath: face?.path || '', faceBox: face?.box || null, faceFrameIndex: face?.frameIndex ?? null,
       });
-      const embeddingIndex = await faceEmbeddingsByPath();
-      const rows = pairs.slice(0, limit).map((pair) => {
-        const faceScore = facePairScore(personFaceVectors(embeddingIndex, pair.a), personFaceVectors(embeddingIndex, pair.b));
-        const foldersA = new Set(foldersFull(pair.a)); const foldersB = new Set(foldersFull(pair.b));
+      const rows = candidates.slice(0, limit).map((item) => {
+        const foldersA = new Set(foldersFull(item.a.person)); const foldersB = new Set(foldersFull(item.b.person));
         const sharedFolders = [...foldersA].filter((folder) => foldersB.has(folder)).length;
-        return { a: brief(pair.a), b: brief(pair.b), score: Math.round(pair.score * 1000) / 1000, faceScore: faceScore == null ? null : Math.round(faceScore * 1000) / 1000, sharedFolders };
+        const bestFaceA = item.best.faceA; const bestFaceB = item.best.faceB;
+        return {
+          a: brief(item.a.person, bestFaceA), b: brief(item.b.person, bestFaceB),
+          score: Math.round(item.score * 1000) / 1000,
+          centroidScore: Math.round(item.centroid * 1000) / 1000,
+          faceScore: Math.round(item.best.score * 1000) / 1000,
+          mutual: item.mutual,
+          // high：互为最佳且分数够高；weak：只是进了候选池，多数不是同一人。
+          verdict: item.mutual && item.score >= 0.52 ? 'high' : (item.mutual ? 'medium' : 'weak'),
+          sharedFolders,
+        };
       });
-      return json(res, 200, { pairs: rows });
+      return json(res, 200, { pairs: rows, scanned: list.length, candidates: candidates.length, minScore, maxScore });
     }
     if (req.method === 'POST' && url.pathname === '/api/people/merge') {
       const value = await body(req);
@@ -3181,7 +3490,21 @@ const server = http.createServer(async (req, res) => {
         representativeBox: ignoredPerson.representativeBox,
         representativeFrameIndex: ignoredPerson.representativeFrameIndex,
       };
-      if (!db.people.some((item) => item.id === restored.id)) db.people.push(restored);
+      // 重新识别后编号会重排，原 id 可能已经被另一组占用；这里按内容判断是否已存在同一组，
+      // 已有就不重复插入，没有则换一个没被占用的编号，避免把别人的分组顶掉。
+      const duplicate = db.people.find((item) => ignoredPersonMatch({ ...item, hits: item.hits || [] }, [ignoredPerson]));
+      if (!duplicate) {
+        const usedIds = new Set(db.people.map((item) => item.id));
+        if (usedIds.has(restored.id)) {
+          let nextIndex = db.people.reduce((max, item) => {
+            const matched = /-person-(\d+)$/.exec(String(item.id || ''));
+            return matched ? Math.max(max, Number(matched[1])) : max;
+          }, 0) + 1;
+          while (usedIds.has(`${ignoredPerson.sourceId}-person-${nextIndex}`)) nextIndex += 1;
+          restored.id = `${ignoredPerson.sourceId}-person-${nextIndex}`;
+        }
+        db.people.push(restored);
+      }
       // 恢复后候选数量和人脸数量应回到当前索引状态；同时清掉忽略操作留下的过期标记。
       refreshRecognitionRunAfterAssetChange(db, ignoredPerson.sourceId);
       if (db.recognitionRuns?.[ignoredPerson.sourceId]) {
@@ -3406,7 +3729,12 @@ const server = http.createServer(async (req, res) => {
         await fs.mkdir(path.dirname(out), { recursive: true });
         let lastError = null;
         for (let attempt = 0; attempt < 2; attempt += 1) {
-          try { await withPreviewSlot(() => runPython([path.join(prototypeRoot, 'face_crop.py'), asset.path, ...values.map(String), out, String(frame)])); lastError = null; break; } catch (error) { lastError = error; }
+          try { await previewPool.runCrop(asset.path, out, values, frame); lastError = null; break; } catch (error) {
+            lastError = error;
+            // 常驻进程出问题（重启、协议异常）时退回独立进程，保证人脸图仍能生成。
+            if (!/预览进程|EPIPE|ENOENT/.test(error.message)) break;
+            try { await withPreviewSlot(() => runPython([path.join(prototypeRoot, 'face_crop.py'), asset.path, ...values.map(String), out, String(frame)])); lastError = null; break; } catch (fallbackError) { lastError = fallbackError; }
+          }
         }
         if (lastError) {
           apiLog(`  face-preview error: ${asset.path} ${values.join(',')} ${lastError.message}\n`);
@@ -3419,7 +3747,10 @@ const server = http.createServer(async (req, res) => {
       const asset = assetFor(db, url.searchParams.get('path')); if (!asset) return json(res, 404, { error: '文件不在已索引的文件源中' });
       if (rawExt.has(asset.extension) || url.pathname === '/api/thumbnail' || asset.type === 'video' && url.pathname === '/api/thumbnail') {
         // 预览面板可按 w 请求更大尺寸的「兼容预览」：超大或异常 JPEG 交给服务端解码缩放，比浏览器直读原图稳。
-        const maxSide = url.pathname === '/api/thumbnail' ? Math.max(160, Math.min(3200, Number(url.searchParams.get('w') || 420))) : 1600;
+        // 尺寸只保留两档（网格 420 / 预览 1600）：以前 420/1600/2560 各存一份，
+        // 同一张图在磁盘上最多占三份，缓存很快就涨到几百 MB。
+        const requestedSide = url.pathname === '/api/thumbnail' ? Math.max(160, Math.min(3200, Number(url.searchParams.get('w') || 420))) : 1600;
+        const maxSide = url.pathname === '/api/thumbnail' ? (requestedSide >= 1100 ? 1600 : 420) : 1600;
         try { const file = await ensurePreview(asset, Number(url.searchParams.get('frame') || 0), maxSide); res.setHeader('cache-control', 'public, max-age=86400'); return streamFile(req, res, file, 'image/jpeg'); } catch (error) { return json(res, 500, { error: `生成媒体预览失败: ${error.message}` }); }
       }
       res.setHeader('cache-control', 'public, max-age=86400');
@@ -3427,13 +3758,16 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'POST' && url.pathname === '/api/source/remove') {
       const value = await body(req); if (!value.sourceId) return json(res, 400, { error: '缺少文件源' });
+      const targetSource = (db.sources || []).find((item) => item.id === value.sourceId);
       const remainingAssets = (db.assets || []).filter((asset) => asset.sourceId !== value.sourceId);
       const retainedAssetIds = new Set(remainingAssets.map((asset) => asset.id));
+      // 素材 id → 所属源，逐个人物查归属时不再整表扫描（1900 人物 × 3 万素材曾是这里的主要耗时）。
+      const assetSourceById = new Map(remainingAssets.map((asset) => [asset.id, asset.sourceId]));
       const keepTransferredCategories = (person) => {
         person.assetIds = (person.assetIds || []).filter((assetId) => retainedAssetIds.has(assetId));
         person.hits = (person.hits || []).filter((hit) => retainedAssetIds.has(hit.assetId));
         if (!person.assetIds.length) return false;
-        const retainedSources = [...new Set(remainingAssets.filter((asset) => person.assetIds.includes(asset.id)).map((asset) => asset.sourceId))];
+        const retainedSources = [...new Set(person.assetIds.map((assetId) => assetSourceById.get(assetId)).filter(Boolean))];
         person.sourceIds = [...new Set([...(person.sourceIds || []), ...retainedSources])].filter((sourceId) => db.sources.some((source) => source.id === sourceId && source.id !== value.sourceId));
         if (person.sourceId === value.sourceId) person.sourceId = retainedSources[0] || person.sourceIds[0];
         return true;
@@ -3444,7 +3778,18 @@ const server = http.createServer(async (req, res) => {
       db.sources = (db.sources || []).filter((source) => source.id !== value.sourceId); db.assets = remainingAssets; db.folders = (db.folders || []).filter((folder) => folder.sourceId !== value.sourceId);
       if (db.recognitionRuns) delete db.recognitionRuns[value.sourceId];
       for (const job of jobs.values()) if (job.sourceId === value.sourceId && ['queued', 'running'].includes(job.status)) job.cancelled = true;
-      await saveDb(db); return json(res, 200, publicDb(db));
+      // 索引变了要让 /api/index 重建缓存；写盘放后台排队，别让用户等十几 MB 序列化落盘。
+      dbRevision += 1;
+      saveDb(db).catch((error) => apiLog(`  source/remove saveDb failed: ${error.message}\n`));
+      // 只回必要字段：整库投影（几十 MB）由前端随后用 /api/index 的缓存版本对齐。
+      return json(res, 200, {
+        ok: true,
+        removedSourceId: value.sourceId,
+        removedLabel: targetSource?.label || null,
+        sources: db.sources,
+        assetCount: db.assets.length,
+        peopleCount: db.people.length,
+      });
     }
     if (req.method === 'POST' && url.pathname === '/api/source/settings') {
       const value = await body(req);
@@ -3462,7 +3807,10 @@ const server = http.createServer(async (req, res) => {
       if (!value.path || !String(value.path).trim()) return json(res, 400, { error: '缺少文件夹路径' });
       let source;
       try { source = await scanSourceIntoDb(db, value.path || ''); } catch (error) { return json(res, 400, { error: error.message }); }
-      await saveDb(db); return json(res, 200, { ...publicDb(db), source, scan: source.counts });
+      await saveDb(db);
+      // 扫完立刻在后台预热这个文件源的缩略图，第一次点进去不用再一张张现解码。
+      prewarmSourceAssets(source, db.assets);
+      return json(res, 200, { ...publicDb(db), source, scan: source.counts });
     }
     if (req.method === 'GET' && url.pathname === '/api/categories') {
       const sourceId = selectedSourceId(db, url.searchParams.get('sourceId'));

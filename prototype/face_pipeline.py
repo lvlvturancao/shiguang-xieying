@@ -26,6 +26,15 @@ RAW_EXTENSIONS = IMAGE_EXTENSIONS - {'.jpg', '.jpeg', '.png', '.webp', '.gif', '
 MIN_FACE_SIDE_PX = float(os.environ.get('FACE_MIN_SIDE_PX', '48'))
 MIN_FACE_SIDE_RATIO = float(os.environ.get('FACE_MIN_SIDE_RATIO', '0.012'))
 MIN_SHARPNESS = float(os.environ.get('FACE_MIN_SHARPNESS', '12'))
+# 上面的 Laplacian 方差是像素尺度的：大脸天然方差高、小脸天然低，而且干净、光滑的脸本身纹理少，
+# 用它判断"糊"会把清晰的自拍误杀（实测 199 张自拍里误杀 10 张全是很清楚的照片）。
+# 改成"退回检测器再看一眼"：把框外扩 45% 裁出来、缩到 320 边长，重新跑一次 YuNet，
+# 糊到不成形的脸、后脑勺、耳朵拿不到高分，这是实测区分度最好的一条。
+CROP_GATE_FACTOR = float(os.environ.get('FACE_CROP_GATE_FACTOR', '0.45'))
+CROP_GATE_SIDE = 320
+CROP_GATE_SCORE = float(os.environ.get('FACE_CROP_GATE_SCORE', '0.88'))
+CROP_GATE_SCORE_SMALL = float(os.environ.get('FACE_CROP_GATE_SCORE_SMALL', '0.84'))
+CROP_GATE_SMALL_SIDE = 64
 # 人脸检测在缩小后的图上执行（检测对这种分辨率不敏感），检测框再还原到原图坐标。
 # 视频帧存在运动模糊、侧脸和舞台强光，检测分数普遍低于静态照片，
 # 直接沿用照片的 0.9 阈值会漏掉大量真实人脸，因此视频单独用 0.7。
@@ -143,6 +152,29 @@ def _face_quality(frame, face, original_size=None, scale=1.0):
     return quality, None
 
 
+def crop_face_score(detector, frame, face):
+    """把脸框外扩后单独送检，返回最高分。糊脸、后脑勺、耳朵这类"不是脸"的东西分数明显偏低。"""
+    height, width = frame.shape[:2]
+    x, y, box_width, box_height = [float(value) for value in face[:4]]
+    margin_x = box_width * CROP_GATE_FACTOR
+    margin_y = box_height * CROP_GATE_FACTOR
+    left = max(0, int(round(x - margin_x)))
+    top = max(0, int(round(y - margin_y)))
+    right = min(width, int(round(x + box_width + margin_x)))
+    bottom = min(height, int(round(y + box_height + margin_y)))
+    crop = frame[top:bottom, left:right]
+    if crop.size == 0:
+        return 0.0
+    scale = CROP_GATE_SIDE / max(crop.shape[0], crop.shape[1])
+    if scale != 1.0:
+        crop = cv2.resize(crop, (max(1, int(round(crop.shape[1] * scale))), max(1, int(round(crop.shape[0] * scale)))))
+    detector.setInputSize((crop.shape[1], crop.shape[0]))
+    _, detected = detector.detect(crop)
+    if detected is None or not len(detected):
+        return 0.0
+    return float(max(float(row[-1]) for row in detected))
+
+
 def detect(frame, detector, recognizer, frame_index=None, time_ms=None, scale=1.0, original_size=None):
     height, width = frame.shape[:2]
     detector.setInputSize((width, height))
@@ -157,6 +189,15 @@ def detect(frame, detector, recognizer, frame_index=None, time_ms=None, scale=1.
         if filtered_reason:
             filter_stats['filtered'] += 1
             filter_stats['filteredSmall' if filtered_reason == 'small' else 'filteredBlurry'] += 1
+            continue
+        # 尺寸和清晰度都过了，再退回检测器确认"这张脸还像不像脸"；
+        # 糊成一团、后脑勺、耳朵在这里被拦下，不再生成特征、不写缓存。
+        gate_side = min(quality['minSide'], quality['width'], quality['height'])
+        gate_score = crop_face_score(detector, frame, face)
+        gate_limit = CROP_GATE_SCORE_SMALL if gate_side < CROP_GATE_SMALL_SIDE else CROP_GATE_SCORE
+        if gate_score < gate_limit:
+            filter_stats['filtered'] += 1
+            filter_stats['filteredBlurry'] += 1
             continue
         try:
             aligned = recognizer.alignCrop(frame, face)

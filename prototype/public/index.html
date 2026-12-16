@@ -70,6 +70,7 @@
     </div>
     <div id="content" class="grid"><div class="empty">请先添加文件源</div></div>
     <div class="bselbar" id="browseBulkBar"></div>
+    <div class="bselbar" id="peopleBulkBar"></div>
     <div class="bselbar" id="detailSelbar"></div>
   </main>
   <aside class="detail">
@@ -208,6 +209,16 @@
     <div class="about-data">
       <span class="about-data-label">数据目录</span>
       <code id="aboutDataDir">读取中…</code>
+    </div>
+    <div class="about-update">
+      <div class="about-update-main">
+        <span class="about-update-state" id="aboutUpdateState">尚未检查更新</span>
+        <button type="button" id="aboutCheckUpdate">检查更新</button>
+      </div>
+      <label class="about-update-auto" title="关掉后只能手动点「检查更新」">
+        <input type="checkbox" id="aboutAutoUpdate" checked>
+        每天自动检测更新
+      </label>
     </div>
     <div class="about-donate">
       <div class="about-donate-text">

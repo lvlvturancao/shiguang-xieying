@@ -6,12 +6,13 @@
 // 参数全部可通过环境变量覆盖，便于在不改代码的情况下对比效果。
 
 const DEFAULTS = {
-  threshold: 0.48,      // 单张脸并入已有组的最低相似度
+  threshold: 0.5,       // 单张脸并入已有组的最低相似度
   mergeThreshold: 0.52, // 两个组成组的最低相似度
-  folderBonus: 0.05,    // 同一文件夹内出现时的加成（连拍、同一场景）
+  folderBonus: 0,       // 同文件夹加成已移除：它把合并门槛从 0.48 压到 0.43，正是"一群小孩被并成一人"的主因
   repLimit: 8,          // 每组保留的代表脸数量
   topK: 3,              // 与代表脸比对时取最相似的几张求平均
   coarseMargin: 0.22,   // 先用质心粗筛，低于 threshold - margin 的组直接跳过
+  centroidBand: 0.1,    // 与组质心的相似度至少要达到 threshold - band，才能靠代表脸入组（防链式串联）
   maxMergeRounds: 12,
 };
 
@@ -56,19 +57,27 @@ function createGroup(face) {
     reps: [face.embedding],
     folders: new Set(face.folder == null ? [] : [face.folder]),
     firstIndex: 0,
+    centroid: null,
   };
 }
 
+// 质心缓存：以前每次比较都 normalize 一遍 128 维数组，1.4 万人脸要算 31 秒；
+// 组的质心只在有人脸并入时才变，缓存后同一轮的多次比较直接复用。
 function groupCentroid(group) {
-  return normalize(group.sum);
+  if (!group.centroid) group.centroid = normalize(group.sum);
+  return group.centroid;
 }
 
 function groupScore(group, face, options) {
   const reps = group.reps.length ? group.reps : [groupCentroid(group)];
   const scores = reps.map((rep) => cosine(face.embedding, rep));
-  let score = topKMean(scores, options.topK);
-  if (face.folder != null && group.folders.has(face.folder)) score = Math.min(1, score + options.folderBonus);
-  return score;
+  const repScore = topKMean(scores, options.topK);
+  const centroidScore = cosine(face.embedding, groupCentroid(group));
+  // 质心明显不像时直接否决：不能再靠某一张代表脸把新人拉进组，
+  // 否则一条弱边会把一群不同的人串成一片（person 88 那类）。
+  // 但只用"平均"会过度拆散同一个人不同角度（质心落在多个角度之间），所以这里用带宽而不是取平均。
+  if (centroidScore < options.threshold - options.centroidBand) return -1;
+  return repScore;
 }
 
 function absorb(target, incoming, repLimit) {
@@ -77,13 +86,16 @@ function absorb(target, incoming, repLimit) {
   target.reps = [...target.reps, ...incoming.reps].slice(0, repLimit);
   for (const folder of incoming.folders) target.folders.add(folder);
   target.firstIndex = Math.min(target.firstIndex, incoming.firstIndex);
+  target.centroid = null;
 }
 
 function pairScore(a, b, options) {
   const centroidScore = cosine(groupCentroid(a), groupCentroid(b));
   const cross = [];
   for (const repA of a.reps) for (const repB of b.reps) cross.push(cosine(repA, repB));
-  return Math.max(centroidScore, topKMean(cross, options.topK));
+  // 两个组要合并，必须"整个组的质心"和"代表脸交叉分"同时达标：取较小值，
+  // 防止两坨不同的人仅凭一对相似脸就被合并。
+  return Math.min(centroidScore, topKMean(cross, options.topK));
 }
 
 /**
@@ -110,6 +122,7 @@ export function clusterFaces(faces, options = {}) {
     if (best && bestScore >= opt.threshold) {
       best.faces.push(face);
       for (let i = 0; i < best.sum.length; i += 1) best.sum[i] += face.embedding[i];
+      best.centroid = null;
       if (best.reps.length < opt.repLimit) best.reps.push(face.embedding);
       if (face.folder != null) best.folders.add(face.folder);
       best.firstIndex = Math.min(best.firstIndex, index);

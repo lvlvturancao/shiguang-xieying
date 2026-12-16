@@ -120,6 +120,45 @@ def handle(request):
         raise RuntimeError('无法写入预览缓存')
 
 
+def load_full_image(src, frame_index):
+    """人脸坐标是原图像素，必须整幅解码；不能走 read_common 的 1/4 降采样（坐标会对不上）。"""
+    suffix = src.suffix.lower()
+    if suffix in RAW_EXTENSIONS:
+        return read_raw(src)
+    if suffix in VIDEO_EXTENSIONS:
+        return read_video(src, frame_index)
+    if suffix in PILLOW_EXTENSIONS:
+        return read_pillow(src)
+    image = cv2.imread(str(src), cv2.IMREAD_COLOR)
+    if image is None:
+        raise RuntimeError('无法读取图片')
+    return image
+
+
+def handle_crop(request):
+    """人脸小图：以前每张脸都要新起一个解释器（约 270ms），160 张人脸就是一分钟。
+    这里复用常驻进程，只在需要的区域外扩 25% 后裁剪。"""
+    source = Path(request['src'])
+    out = Path(request['out'])
+    frame_index = int(request.get('frame') or 0)
+    box = [float(value) for value in (request.get('box') or [])]
+    if len(box) < 4:
+        raise RuntimeError('缺少人脸区域')
+    image = load_full_image(source, frame_index)
+    x, y, width, height = box[:4]
+    pad = max(10, int(max(width, height) * 0.25))
+    left = max(0, int(x) - pad)
+    top = max(0, int(y) - pad)
+    right = min(image.shape[1], int(x + width) + pad)
+    bottom = min(image.shape[0], int(y + height) + pad)
+    crop = image[top:bottom, left:right]
+    if crop.size == 0:
+        raise RuntimeError('人脸区域超出图像范围')
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if not cv2.imwrite(str(out), crop, [cv2.IMWRITE_JPEG_QUALITY, 90]):
+        raise RuntimeError('无法写入人脸预览')
+
+
 def main():
     cv2.setNumThreads(1)
     # 预热一次编解码器，让第一张图不再承担初始化成本。
@@ -132,7 +171,10 @@ def main():
         try:
             request = json.loads(line.decode('utf-8'))
             request_id = request.get('id')
-            handle(request)
+            if request.get('op') == 'crop':
+                handle_crop(request)
+            else:
+                handle(request)
             reply = {'id': request_id, 'ok': True}
         except Exception as error:  # noqa: BLE001 - 单张失败不能拖垮整条常驻进程
             reply = {'id': request_id, 'ok': False, 'error': str(error)}

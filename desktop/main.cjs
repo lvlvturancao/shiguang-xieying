@@ -1,5 +1,5 @@
 // 拾光撷影 桌面壳：启动本地服务 + 独立应用窗口
-const { app, BrowserWindow, dialog, shell, Menu } = require('electron');
+const { app, BrowserWindow, dialog, shell, Menu, ipcMain } = require('electron');
 const { spawn } = require('node:child_process');
 const path = require('node:path');
 const fs = require('node:fs');
@@ -207,6 +207,22 @@ function firstPaintBackground() {
 }
 
 function createWindow() {
+  // 原生文件夹选择器：挂在主窗口上做模态，避免独立进程弹出的对话框跑到窗口后面。
+  ipcMain.handle('sgy:pick-folder', async (event, options = {}) => {
+    const parent = BrowserWindow.fromWebContents(event.sender) || mainWindow || undefined;
+    try {
+      const result = await dialog.showOpenDialog(parent, {
+        title: options.title || '选择文件夹',
+        buttonLabel: options.buttonLabel || '选择文件夹',
+        defaultPath: typeof options.defaultPath === 'string' && options.defaultPath.trim() ? options.defaultPath : undefined,
+        properties: ['openDirectory', 'createDirectory', 'dontAddToRecent'],
+      });
+      if (result.canceled || !result.filePaths || !result.filePaths[0]) return { path: null, reason: 'cancelled' };
+      return { path: result.filePaths[0], reason: 'selected' };
+    } catch (error) {
+      return { path: null, reason: 'error', error: error.message };
+    }
+  });
   mainWindow = new BrowserWindow({
     width: 1440,
     height: 920,
@@ -217,7 +233,12 @@ function createWindow() {
     show: false,
     autoHideMenuBar: true,
     icon: path.join(appRoot, 'icon.png'),
-    webPreferences: { contextIsolation: true, nodeIntegration: false, spellcheck: false },
+    webPreferences: {
+      contextIsolation: true,
+      nodeIntegration: false,
+      spellcheck: false,
+      preload: path.join(__dirname, 'preload.cjs'),
+    },
   });
   Menu.setApplicationMenu(null);
   mainWindow.once('ready-to-show', () => mainWindow.show());

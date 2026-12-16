@@ -37,6 +37,9 @@ Remove-Item (Join-Path $dist 'resources\default_app.asar') -Force -ErrorAction S
 $appDir = Join-Path $dist 'resources\app'
 New-Item -ItemType Directory -Force -Path $appDir | Out-Null
 Copy-Item (Join-Path $desktop 'main.cjs') $appDir -Force
+if (Test-Path (Join-Path $desktop 'preload.cjs')) {
+  Copy-Item (Join-Path $desktop 'preload.cjs') $appDir -Force
+}
 Copy-Item (Join-Path $desktop 'package.json') $appDir -Force
 Copy-Item (Join-Path $assets 'icon-src.png') (Join-Path $appDir 'icon.png') -Force
 
@@ -52,7 +55,7 @@ if (Test-Path $rcedit) {
     --set-version-string 'ProductName' '拾光撷影' `
     --set-version-string 'FileDescription' '拾光撷影 · 本地图片视频管理与智能分类' `
     --set-version-string 'CompanyName' '拾光撷影' `
-    --set-file-version '0.1.0' --set-product-version '0.1.0'
+    --set-file-version '0.1.1' --set-product-version '0.1.1'
 }
 
 $desktopPath = [Environment]::GetFolderPath('Desktop')
@@ -65,6 +68,7 @@ $lnk.Description = '拾光撷影 · 照片人物分类'
 $lnk.Save()
 
 Write-Host "构建完成: $dist"
+
 
 
 

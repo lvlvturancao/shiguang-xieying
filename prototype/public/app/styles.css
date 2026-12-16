@@ -325,6 +325,7 @@ select{font-size:12px;padding:6px 9px;border:1px solid var(--line);border-radius
     .suggest-row .sname{font-size:12.5px;font-weight:600;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
     .suggest-row .sscore{font-size:11px;color:var(--ink-3)}
     .suggest-row.strong .sscore{color:var(--person)}
+    .suggest-row.mid .sscore{color:var(--warn,#b4761a)}
     .suggest-row.weak .sscore{color:var(--ink-3)}
     .suggest-row button{padding:4px 9px;font-size:11.5px;border-radius:6px;border:1px solid var(--src-line);background:var(--src-bg);color:var(--src);font-weight:600;flex:none}
     .suggest-row button.ghost{border-color:var(--line);background:var(--panel);color:var(--ink-3);font-weight:500}
@@ -737,6 +738,25 @@ select{font-size:12px;padding:6px 9px;border:1px solid var(--line);border-radius
 .about-data{display:flex;align-items:center;gap:10px;font-size:12px;padding:9px 11px;border:1px dashed var(--line-2);border-radius:10px;background:var(--panel-2)}
 .about-data-label{flex:none;color:var(--ink-3)}
 .about-data code{flex:1 1 auto;min-width:0;background:transparent;padding:0;overflow-wrap:anywhere;color:var(--ink-2)}
+.about-update{display:flex;flex-direction:column;gap:8px;margin-top:10px;padding:9px 11px;border:1px solid var(--line);border-radius:10px;background:var(--panel)}
+.about-update-main{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.about-update-state{font-size:12px;color:var(--ink-2);min-width:0;overflow-wrap:anywhere}
+.about-update-state.fresh{color:var(--src);font-weight:600}
+.about-update-state.fail{color:var(--ink-3)}
+.about-update-main button{flex:none;font-size:12px;padding:4px 10px}
+.about-update-main a{font-size:12px;font-weight:600;color:#fff;background:var(--src);text-decoration:none;padding:5px 10px;border-radius:8px;white-space:nowrap}
+.about-update-main a:hover{background:var(--src-hover)}
+.about-update-auto{display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--ink-3);cursor:pointer;user-select:none}
+.about-update-auto input{margin:0;cursor:pointer}
+.scan-empty{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;text-align:center;padding:48px 24px}
+.scan-empty strong{font-size:14px;color:var(--ink)}
+.scan-empty .sub{max-width:520px;overflow-wrap:anywhere}
+.scan-spin{width:26px;height:26px;border-radius:50%;border:2px solid var(--line-2,var(--line));border-top-color:var(--src);animation:scan-spin .9s linear infinite}
+@keyframes scan-spin{to{transform:rotate(360deg)}}
+.update-tip{position:fixed;right:18px;bottom:18px;z-index:60;display:flex;align-items:center;gap:10px;padding:10px 12px;border-radius:12px;border:1px solid var(--line);background:var(--panel);box-shadow:0 10px 30px rgba(0,0,0,.18);font-size:12.5px}
+.update-tip a{font-weight:600;color:var(--src);text-decoration:none}
+.update-tip a:hover{text-decoration:underline}
+.update-tip button{border:0;background:transparent;color:var(--ink-3);font-size:15px;line-height:1;cursor:pointer;padding:0 2px}
 .about-donate{display:flex;align-items:center;gap:16px;margin-top:12px;padding:12px 14px;border:1px solid var(--line);border-radius:12px;background:linear-gradient(140deg,var(--panel-2),var(--panel))}
 .about-donate-text{flex:1 1 auto;min-width:0}
 .about-donate-text b{font-size:12.5px;font-weight:600;color:var(--ink)}
