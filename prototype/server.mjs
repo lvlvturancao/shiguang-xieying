@@ -19,7 +19,7 @@ const DATA = process.env.SGY_DATA_DIR ? path.resolve(process.env.SGY_DATA_DIR) :
 try { fsSync.mkdirSync(DATA, { recursive: true }); } catch { /* 目录不可写时后续读写自会报错 */ }
 const dataFile = path.join(DATA, 'index.json');
 const uiSettingsFile = path.join(DATA, 'ui-settings.json');
-const uiSettingKeys = ['detailTab', 'sortPerson', 'faceFilter', 'showIgnored', 'sortFolder', 'dirFolder', 'mediaType', 'transferScope', 'transferScopeTouched', 'transferMode', 'transferKeepName', 'transferTarget', 'browseView', 'browseSort', 'browseDir', 'detailView', 'detailSort', 'detailDir', 'detailFSort', 'detailFDir', 'browseDensity', 'detailDensity', 'peopleView', 'peopleType', 'peopleDensity', 'toolsOpen', 'browseSearchScope', 'listColWidths', 'layoutLeft', 'layoutRight', 'collapseLeft', 'collapseRight', 'theme', 'smartView', 'smartDensity', 'smartSort', 'smartDir', 'resFilter', 'updateCheck', 'updateCheckAt'];
+const uiSettingKeys = ['detailTab', 'sortPerson', 'faceFilter', 'showIgnored', 'sortFolder', 'dirFolder', 'mediaType', 'transferScope', 'transferScopeTouched', 'transferMode', 'transferKeepName', 'transferTarget', 'browseView', 'browseSort', 'browseDir', 'detailView', 'detailSort', 'detailDir', 'detailFSort', 'detailFDir', 'browseDensity', 'detailDensity', 'peopleView', 'peopleType', 'peopleDensity', 'toolsOpen', 'browseSearchScope', 'listColWidths', 'layoutLeft', 'layoutRight', 'collapseLeft', 'collapseRight', 'theme', 'smartView', 'smartDensity', 'smartSort', 'smartDir', 'resFilter', 'updateCheck', 'updateCheckAt', 'videoVolume'];
 const port = Number(process.env.PORT || 4173);
 // 软件版本：发行版由 main.cjs 传 app.getVersion()；开发态回落到 desktop/package.json
 const APP_VERSION = (() => {

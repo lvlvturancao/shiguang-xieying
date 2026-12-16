@@ -2,7 +2,7 @@
   'use strict';
   const $ = id => document.getElementById(id);
   const SETTINGS_KEY = 'shiguang-xieying.settings.v1';
-  const SETTINGS_DEFAULTS = { detailTab: 'photos', sortPerson: 'media-desc', faceFilter: 0, showIgnored: false, sortFolder: 'count', dirFolder: 'desc', mediaType: 'all', transferScope: 'photos', transferScopeTouched: false, transferMode: 'move', transferKeepName: true, transferTarget: '', browseView: 'grid', browseSort: 'name', browseDir: 'asc', detailView: 'grid', detailSort: 'date', detailDir: 'desc', detailFSort: 'count', detailFDir: 'desc', browseDensity: 'normal', detailDensity: 'normal', peopleView: 'grid', peopleType: 'all', peopleDensity: 'normal', toolsOpen: true, browseSearchScope: 'dir', listColWidths: {}, layoutLeft: 258, layoutRight: 320, collapseLeft: false, collapseRight: false, theme: 'system', smartView: 'grid', smartDensity: 'normal', smartSort: 'date', smartDir: 'desc', resFilter: 'all', updateCheck: true, updateCheckAt: 0, suggestBoxOpen: true };
+  const SETTINGS_DEFAULTS = { detailTab: 'photos', sortPerson: 'media-desc', faceFilter: 0, showIgnored: false, sortFolder: 'count', dirFolder: 'desc', mediaType: 'all', transferScope: 'photos', transferScopeTouched: false, transferMode: 'move', transferKeepName: true, transferTarget: '', browseView: 'grid', browseSort: 'name', browseDir: 'asc', detailView: 'grid', detailSort: 'date', detailDir: 'desc', detailFSort: 'count', detailFDir: 'desc', browseDensity: 'normal', detailDensity: 'normal', peopleView: 'grid', peopleType: 'all', peopleDensity: 'normal', toolsOpen: true, browseSearchScope: 'dir', listColWidths: {}, layoutLeft: 258, layoutRight: 320, collapseLeft: false, collapseRight: false, theme: 'system', smartView: 'grid', smartDensity: 'normal', smartSort: 'date', smartDir: 'desc', resFilter: 'all', updateCheck: true, updateCheckAt: 0, suggestBoxOpen: true, videoVolume: 1 };
   let settings = (() => { try { return { ...SETTINGS_DEFAULTS, ...(JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}') || {}) }; } catch { return { ...SETTINGS_DEFAULTS }; } })();
   function saveSettings(patch) {
     if (patch) Object.assign(settings, patch);
@@ -3416,6 +3416,7 @@
     const preview = asset.type === 'video' ? `<video class="preview" controls autoplay src="${esc(mediaUrl('media', asset))}"></video>` : `<img class="preview" src="${esc(previewSrc)}" alt="${esc(asset.fileName)}" decoding="async">`;
     $('selected').innerHTML = `${preview}<strong>${esc(asset.fileName)}</strong><p class="sub file-meta">${esc(asset.path)}<br>${asset.size ? fmtSize(asset.size) : ''}${dimsText(asset) ? ` · ${dimsText(asset)}` : ''} · ${asset.type === 'video' ? '视频' : '图片'}<br>文件夹：${esc(asset.folder || '根目录')}</p><div class="detail-actions"><button id="openAsset" class="primary">打开文件</button><button id="openFolder" class="secondary">打开所在文件夹</button><button id="copyAssetPath" class="secondary">复制路径</button><button id="renameAsset" class="secondary">重命名</button><button id="deleteAsset" class="danger">移入回收站</button></div><p class="file-operation-hint">重命名会保留原文件夹；删除会调用 Windows 回收站，并同步移除分类结果。</p>`;
     if (asset.type !== 'video') wirePreviewImage($('selected').querySelector('img.preview'), asset, raw);
+    else wirePreviewVideo($('selected').querySelector('video.preview'));
     $('openAsset').onclick = () => openAsset(asset.path); $('openFolder').onclick = () => openAsset(asset.path, true); $('copyAssetPath').onclick = () => copyAssetPath(asset); $('renameAsset').onclick = () => renameAsset(asset); $('deleteAsset').onclick = () => deleteAsset(asset);
   }
   const thumbnailUrl = (asset, width) => `/api/thumbnail?path=${pathQuery(asset.path)}&w=${width}`;
@@ -3435,6 +3436,18 @@
     });
     img.addEventListener('load', () => {
       if (stage >= 2) setStatus('已用兼容预览显示这张图片，原图可点「打开文件」查看');
+    });
+  }
+  // 视频预览音量：沿用上次调好的音量，不用每次从 100% 开始。
+  let videoVolumeTimer = 0;
+  function wirePreviewVideo(video) {
+    if (!video) return;
+    const saved = Number(settings.videoVolume);
+    video.volume = Number.isFinite(saved) ? Math.min(1, Math.max(0, saved)) : 1;
+    video.addEventListener('volumechange', () => {
+      clearTimeout(videoVolumeTimer);
+      // 拖动音量条会连续触发，等停手 300ms 再落盘，避免每次拖动都写一遍设置
+      videoVolumeTimer = setTimeout(() => saveSettings({ videoVolume: video.volume }), 300);
     });
   }
   async function openAsset(filePath, folderOnly = false) { try { await readJson(await fetch('/api/open', {method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify({path:filePath, folderOnly})})); } catch (error) { $('selected').insertAdjacentHTML('beforeend', `<div class="error">打开失败：${esc(error.message)}</div>`); } }
