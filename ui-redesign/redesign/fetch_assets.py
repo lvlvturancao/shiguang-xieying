@@ -1,5 +1,6 @@
 """下载并压缩原型素材（仅用于 UI 设计稿，来源为本地生成的临时素材图）"""
 import os, sys, urllib.request
+from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "work" / "python-deps"))
 import cv2
 
