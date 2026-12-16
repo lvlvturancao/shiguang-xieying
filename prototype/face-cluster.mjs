@@ -1,8 +1,10 @@
 // 人脸聚类。
-// 相比"逐张与质心比较、单遍贪心"的做法，这里做了三件事：
+// 相比"逐张与质心比较、单遍贪心"的做法，这里做了几件事：
 // 1) 先按人脸质量排序建组，避免糊脸、侧脸先占坑把质心拉偏；
-// 2) 与组内质量最高的若干张代表脸做 top-k 平均比对，而不是只看质心；
-// 3) 聚类结束后把质心/代表脸高度相似的组合并（二次合并），解决"同一人被拆成两组"。
+// 2) 视频先"同一视频内聚类"合成一个单元（只取最清晰的几张算质心），再拿单元参与跨视频聚类：
+//    一个人在一个视频里只投一票，不会被十几帧重复投票、被剪进别人的组；
+// 3) 同一素材（同一个视频/同一张合影）里的不同单元永不合并：同框即不同人；
+// 4) 聚类结束后把质心/代表脸高度相似的组合并（二次合并），解决"同一人被拆成两组"。
 // 参数全部可通过环境变量覆盖，便于在不改代码的情况下对比效果。
 
 const DEFAULTS = {
@@ -14,6 +16,20 @@ const DEFAULTS = {
   coarseMargin: 0.22,   // 先用质心粗筛，低于 threshold - margin 的组直接跳过
   centroidBand: 0.1,    // 与组质心的相似度至少要达到 threshold - band，才能靠代表脸入组（防链式串联）
   maxMergeRounds: 12,
+  // 视频专用：同一视频的多帧先合成单元；同一视频的不同单元绝不合并
+  collapseByAsset: true,
+  collapseThreshold: 0.45,
+  collapseTopFaces: 3,
+  mergeMinFaces: 1,
+  // 同一素材的人脸是否互斥（视频单元层面必须开；视频内部的逐帧聚类要关，否则同一个人每帧都成一组）
+  blockSameAsset: true,
+  // 同一视频里只出现 1 帧的"路人单元"直接丢掉：16 帧采样里一闪而过的背景脸/海报脸，
+  // 单独成组会把同一个视频挂到第二个、第三个人物下（实测短视频源 36% 的视频挂在 ≥2 组）。
+  dropStrayUnits: true,
+  // 需要几个视频单元共同认可才允许并进一个已经很厚（≥3 单元）的组，0/1 表示关闭
+  videoSupport: 0,
+  // 二次合并时"对上"的代表脸所占比例下限，0 表示关闭
+  mergeQuorum: 0,
 };
 
 export function cosine(a, b) {
@@ -50,18 +66,28 @@ function normalize(vec) {
   return vec.map((value) => value / norm);
 }
 
+// 单元（视频里的一簇多帧）取最清晰的几张算质心：糊帧会把质心拉偏，
+// 但只取一张又太依赖角度，取前 3 张是实测最稳的折中。
+function centroidOf(faces, limit) {
+  const picked = [...faces].sort((a, b) => qualityScore(b) - qualityScore(a)).slice(0, limit || faces.length);
+  const sum = new Array(picked[0].embedding.length).fill(0);
+  for (const face of picked) for (let i = 0; i < sum.length; i += 1) sum[i] += face.embedding[i] / picked.length;
+  return normalize(sum);
+}
+
 function createGroup(face) {
   return {
     faces: [face],
     sum: [...face.embedding],
     reps: [face.embedding],
     folders: new Set(face.folder == null ? [] : [face.folder]),
+    assetIds: new Set(face.assetId ? [face.assetId] : []),
     firstIndex: 0,
     centroid: null,
   };
 }
 
-// 质心缓存：以前每次比较都 normalize 一遍 128 维数组，1.4 万人脸要算 31 秒；
+// 质心缓存：以前每次比较都 normalize 一遍 512 维数组，1.4 万人脸要算几十秒；
 // 组的质心只在有人脸并入时才变，缓存后同一轮的多次比较直接复用。
 function groupCentroid(group) {
   if (!group.centroid) group.centroid = normalize(group.sum);
@@ -69,14 +95,25 @@ function groupCentroid(group) {
 }
 
 function groupScore(group, face, options) {
+  // 同一素材里的另一个单元绝不并入（同框即不同人）
+  if (options.blockSameAsset && face.assetId && group.assetIds.has(face.assetId)) return -1;
   const reps = group.reps.length ? group.reps : [groupCentroid(group)];
   const scores = reps.map((rep) => cosine(face.embedding, rep));
   const repScore = topKMean(scores, options.topK);
   const centroidScore = cosine(face.embedding, groupCentroid(group));
   // 质心明显不像时直接否决：不能再靠某一张代表脸把新人拉进组，
   // 否则一条弱边会把一群不同的人串成一片（person 88 那类）。
-  // 但只用"平均"会过度拆散同一个人不同角度（质心落在多个角度之间），所以这里用带宽而不是取平均。
   if (centroidScore < options.threshold - options.centroidBand) return -1;
+  // 视频单元要进已经很"厚"的组，必须有不止一个单元认它：
+  // 一个长得像的单元就能挂进大组，是巨型混合组滚雪球的主要入口。
+  // 组还小（<3 个视频单元）时不设此限，否则新出现的同一个人永远并不进来。
+  if (face.assetType === 'video' && options.videoSupport >= 2) {
+    const videoUnits = group.faces.filter((unit) => unit.assetType === 'video');
+    if (videoUnits.length >= 3) {
+      const supporting = videoUnits.filter((unit) => cosine(face.embedding, unit.embedding) >= options.threshold - 0.02).length;
+      if (supporting < options.videoSupport) return -1;
+    }
+  }
   return repScore;
 }
 
@@ -85,27 +122,76 @@ function absorb(target, incoming, repLimit) {
   for (let i = 0; i < target.sum.length; i += 1) target.sum[i] += incoming.sum[i];
   target.reps = [...target.reps, ...incoming.reps].slice(0, repLimit);
   for (const folder of incoming.folders) target.folders.add(folder);
+  for (const assetId of incoming.assetIds) target.assetIds.add(assetId);
   target.firstIndex = Math.min(target.firstIndex, incoming.firstIndex);
   target.centroid = null;
 }
 
-function pairScore(a, b, options) {
-  const centroidScore = cosine(groupCentroid(a), groupCentroid(b));
+// 组里"真实人脸"的数量（视频单元一个单元可能装着十几帧）
+function memberCount(group) {
+  return group.faces.reduce((sum, face) => sum + (face.faceCount || 1), 0);
+}
+
+function pairScore(a, b, options) {  const centroidScore = cosine(groupCentroid(a), groupCentroid(b));
   const cross = [];
   for (const repA of a.reps) for (const repB of b.reps) cross.push(cosine(repA, repB));
+  // 两组合并还要求"多数代表脸都对得上"：只看 top-3 均值时，两个不同的人只要各有几张
+  // 同角度的脸就能合并，合并出来的大组再继续吸人，最后滚成几百张脸的混合组。
+  if (options.mergeQuorum > 0) {
+    const floor = options.mergeThreshold - 0.08;
+    const pass = cross.filter((value) => value >= floor).length / cross.length;
+    if (pass < options.mergeQuorum) return -1;
+  }
   // 两个组要合并，必须"整个组的质心"和"代表脸交叉分"同时达标：取较小值，
   // 防止两坨不同的人仅凭一对相似脸就被合并。
   return Math.min(centroidScore, topKMean(cross, options.topK));
 }
 
+// 视频：同一素材的多帧先就地聚成一个人，再拿"单元"参与跨视频聚类。
+// 这样一个人在一个视频里只贡献一个向量，不同的人即使长得像也不会被多帧投票粘连。
+function collapseByAsset(faces, options) {
+  const buckets = new Map();
+  let solo = 0;
+  for (const face of faces) {
+    const key = face.assetType === 'video' && face.assetId ? face.assetId : `__solo_${solo++}`;
+    if (!buckets.has(key)) buckets.set(key, []);
+    buckets.get(key).push(face);
+  }
+  const units = [];
+  for (const [key, list] of buckets) {
+    const local = list.length > 1
+      ? clusterFaces(list, { ...options, collapseByAsset: false, blockSameAsset: false, threshold: options.collapseThreshold, mergeThreshold: options.collapseThreshold, mergeMinFaces: 1 })
+      : [{ faces: list, centroid: list[0].embedding }];
+    const best = local.reduce((top, group) => (!top || group.faces.length > top.faces.length ? group : top), null);
+    for (const group of local) {
+      // 只闪 1 帧的次要单元当噪声丢掉（主单元至少 2 帧时）
+      if (options.dropStrayUnits && best && group !== best && group.faces.length < 2 && best.faces.length >= 2) continue;
+      const top = [...group.faces].sort((a, b) => qualityScore(b) - qualityScore(a))[0];
+      units.push({
+        embedding: centroidOf(group.faces, options.collapseTopFaces),
+        score: top.score,
+        quality: top.quality,
+        assetId: key.startsWith('__solo_') ? null : key,
+        assetType: top.assetType,
+        folder: top.folder,
+        path: top.path,
+        members: group.faces,
+        faceCount: group.faces.length,
+      });
+    }
+  }
+  return units;
+}
+
 /**
- * @param {Array<{embedding:number[], folder?:string, quality?:object, score?:number}>} faces
+ * @param {Array<{embedding:number[], assetId?:string, assetType?:string, folder?:string, quality?:object, score?:number}>} faces
  * @param {object} options 覆盖 DEFAULTS 的部分参数
  * @returns {Array<{faces:Array, centroid:number[], faceCount:number}>} 组按第一张脸在原数组中的顺序排列
  */
 export function clusterFaces(faces, options = {}) {
   const opt = { ...DEFAULTS, ...options };
-  const ordered = faces
+  const collapsed = opt.collapseByAsset ? collapseByAsset(faces, opt) : faces;
+  const ordered = collapsed
     .map((face, index) => ({ face, index }))
     .sort((a, b) => qualityScore(b.face) - qualityScore(a.face) || a.index - b.index);
 
@@ -125,6 +211,7 @@ export function clusterFaces(faces, options = {}) {
       best.centroid = null;
       if (best.reps.length < opt.repLimit) best.reps.push(face.embedding);
       if (face.folder != null) best.folders.add(face.folder);
+      if (face.assetId) best.assetIds.add(face.assetId);
       best.firstIndex = Math.min(best.firstIndex, index);
     } else {
       const group = createGroup(face);
@@ -138,8 +225,13 @@ export function clusterFaces(faces, options = {}) {
     let merged = false;
     for (let i = 0; i < groups.length; i += 1) {
       for (let j = i + 1; j < groups.length; j += 1) {
-        if (pairScore(groups[i], groups[j], opt) < opt.mergeThreshold) continue;
-        absorb(groups[i], groups[j], opt.repLimit);
+        const a = groups[i];
+        const b = groups[j];
+        // 同素材的两个组绝不合并：一个视频/一张合影里出现两个单元，只能是两个人。
+        if (opt.blockSameAsset && a.assetIds.size && [...b.assetIds].some((id) => a.assetIds.has(id))) continue;
+        if (Math.min(memberCount(a), memberCount(b)) < opt.mergeMinFaces) continue;
+        if (pairScore(a, b, opt) < opt.mergeThreshold) continue;
+        absorb(a, b, opt.repLimit);
         groups.splice(j, 1);
         j -= 1;
         merged = true;
@@ -150,7 +242,12 @@ export function clusterFaces(faces, options = {}) {
 
   return groups
     .sort((a, b) => a.firstIndex - b.firstIndex)
-    .map((group) => ({ faces: group.faces, centroid: groupCentroid(group), faceCount: group.faces.length }));
+    .map((group) => ({
+      // 视频单元里装着多帧，输出时展开成真实人脸，下游的计数、裁剪、预览都按人脸算。
+      faces: group.faces.flatMap((face) => face.members || [face]),
+      centroid: groupCentroid(group),
+      faceCount: group.faces.reduce((sum, face) => sum + (face.faceCount || 1), 0),
+    }));
 }
 
 export { DEFAULTS as CLUSTER_DEFAULTS };

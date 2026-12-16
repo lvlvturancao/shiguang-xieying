@@ -20,6 +20,9 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from image_io import imread_bgr
+
 ROOT = Path(__file__).resolve().parent.parent
 MODELS = Path(os.environ.get('FACE_MODELS_DIR', ROOT / 'models'))
 DATA = ROOT / 'prototype' / 'data'
@@ -156,7 +159,7 @@ class HumanGate:
         return results
 
     def judge_path(self, path, boxes):
-        image = cv2.imread(str(path), cv2.IMREAD_COLOR)
+        image = imread_bgr(path)
         if image is None:
             raise GateError('图片无法读取')
         return self.judge(image, boxes)

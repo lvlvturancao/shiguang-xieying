@@ -17,10 +17,12 @@
 2. 用余弦相似度 + 校准温度做 softmax，要求“最高分够高且与第二名拉开差距”才落类；
 3. 二维码/条码、证件、票据、自拍这几个有确定性特征的类别用视觉规则兜底或加严。
 """
+import base64
 import hashlib
 import json
 import os
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -106,6 +108,46 @@ GUARD_MARGIN_BY_CLASS = {
     "architecture": float(os.environ.get("SGY_ARCH_MARGIN", "0.05")),
     "scan": float(os.environ.get("SGY_SCAN_MARGIN", "0.04")),
 }
+# 结构类：靠卡片比例、白纸版面、可解码二维码这类硬证据成立，GUARD 就是误检防线。
+# 本库校准不参与这几类，几十张标注不足以推翻结构判定。
+CALIB_HARD_CLASSES = {"card", "qrcode", "receipt", "scan"}
+# 校准只在出厂门槛的 70%~130% 之间摆动：往下放要注意精确率，往上收只用来挡住“美食/自拍”这类
+# 天生容易被别的类别蹭分的类，不允许被少量样本把整类拉到天上去。
+CALIB_DOWN = float(os.environ.get("SGY_CALIB_DOWN", "0.70"))
+CALIB_UP = float(os.environ.get("SGY_CALIB_UP", "1.30"))
+# 近邻校准：判到“其它”时，用本库标注照片投票把它救回来。
+CALIB_KNN_MIN = float(os.environ.get("SGY_CALIB_KNN", "0.75"))   # 最近邻相似度下限
+CALIB_KNN_K = 5                                                   # 参与投票的近邻个数
+CALIB_KNN_AGREE = float(os.environ.get("SGY_CALIB_KNN_AGREE", "0.6"))  # 5 邻里同标签占比下限
+CALIB_KNN_MARGIN = 0.02                                           # 最近邻要比不同标签的近邻领先多少
+# 软兜底：本库大量“普通场景照”（街景、室内、展馆、门票、菜桌）的 CLIP 分布是平坦的，
+# 每类只有 0.09~0.18，谁都不够各自的硬门槛，于是整批落进“其他”。这类图并不是“真的什么都不像”，
+# 只是没有一类特别像。这里给场景/文档大类一个低一档的第二次机会，
+# 但仍要求“比其他更像”（同时过绝对分和与其它类的差距），拿不准就继续留在其他。
+# 人物三兄弟（人物/自拍/合影）和卡证、二维码、二次元不参与：它们错了代价太大。
+SOFT_FLOOR = {
+    "architecture": float(os.environ.get("SGY_SOFT_ARCH", "0.100")),
+    "landscape": float(os.environ.get("SGY_SOFT_LAND", "0.080")),
+    "art": float(os.environ.get("SGY_SOFT_ART", "0.110")),
+    "scan": float(os.environ.get("SGY_SOFT_SCAN", "0.090")),
+    "receipt": float(os.environ.get("SGY_SOFT_RECEIPT", "0.105")),
+    "food": float(os.environ.get("SGY_SOFT_FOOD", "0.100")),
+    "plant": float(os.environ.get("SGY_SOFT_PLANT", "0.085")),
+    "digital": float(os.environ.get("SGY_SOFT_DIGITAL", "0.120")),
+    "animal": float(os.environ.get("SGY_SOFT_ANIMAL", "0.130")),
+}
+# “艺术”是最好使的垃圾桶：雕像、彩灯、纹样、墙绘都能沾上边，容易把亭子、真动物一起吞掉。
+# 第二名是更具体的类（建筑/动物/植物/美食/风景）且分数咬得很紧时，让具体类优先。
+SOFT_TIE = float(os.environ.get("SGY_SOFT_TIE", "0.020"))
+SOFT_SPECIFIC = ("architecture", "animal", "plant", "food", "landscape")
+SOFT_MARGIN = float(os.environ.get("SGY_SOFT_MARGIN", "0.006"))    # 与“其它”的最小差距
+SOFT_ON = os.environ.get("SGY_SOFT", "1") != "0"
+
+
+def factory_floor(name):
+    """出厂合格门槛：绝对门槛和 GUARD 里更严的那个。校准也以它为基准。"""
+    return max(ABS_BY_CLASS.get(name, ABS_MIN), GUARD.get(name, 0.0))
+
 # 合影：真实检测到 2 张以上、尺寸不太小的人脸；张数过多通常是舞台/人群远景，不算合影
 GROUP_FACES_MIN = int(os.environ.get("SGY_GROUP_FACES_MIN", "2"))
 GROUP_FACES_MAX = int(os.environ.get("SGY_GROUP_FACES_MAX", "6"))
@@ -129,6 +171,53 @@ PERSON_RESCUE_PRIOR = float(os.environ.get("SGY_PERSON_RESCUE_PRIOR", "0.05"))
 # 救援前还要看脸框里有没有肤色：石雕、佛像、海报里的人脸几乎没有肤色色相，
 # 真人脸实测 0.33~0.96，白色雕像 0.007，门槛取 0.10 足够分得开。
 PERSON_RESCUE_SKIN = float(os.environ.get("SGY_PERSON_RESCUE_SKIN", "0.10"))
+# 人物是最“占画面主体”的语义：一张人像写真即使 CLIP 把票投给了艺术/二次元/其它，
+# 只要检测到真实人脸（有肤色、不是画），也应当收进人物。这是“人物优先”的兜底。
+PERSON_FIRST_PRIOR = float(os.environ.get("SGY_PERSON_FIRST_PRIOR", "0.048"))
+PERSON_UMBRELLA = ("person", "selfie", "group")
+# 人体特写（肩背、腿、皮肤特写）：没脸可检、画面是单色调大片平整肤色，
+# CLIP 没有“皮肤”这一概念，常把它投给美食或其它。这三个量一起看才安全：
+# 细节少（边缘密度低）、色相单一（熵低）、最大肤色连通块大。
+BODY_FLAT_EDGE = float(os.environ.get("SGY_BODY_EDGE", "0.10"))
+BODY_FLAT_ENTROPY = float(os.environ.get("SGY_BODY_ENTROPY", "3.0"))
+BODY_FLAT_BLOB = float(os.environ.get("SGY_BODY_BLOB", "0.30"))
+# 放宽一档：CLIP 自己已经把“人物”排第一、只是分差不够时，门槛可以降下来，
+# 因为这批图靠 CLIP 排名确认了方向，肤色纹理只用来排除风景/静物。
+BODY_SOFT_EDGE = float(os.environ.get("SGY_BODY_SOFT_EDGE", "0.16"))
+BODY_SOFT_ENTROPY = float(os.environ.get("SGY_BODY_SOFT_ENTROPY", "3.8"))
+BODY_SOFT_BLOB = float(os.environ.get("SGY_BODY_SOFT_BLOB", "0.25"))
+# 光有“平整肤色”还不够：博物馆展柜、米色墙面、白瓷盘也满足。
+# 再加一道“人物分 × 肤色块占比”的联合门槛：人体特写两者都高，展柜和日落照片至少缺一项。
+BODY_PERSON_MIN = float(os.environ.get("SGY_BODY_PERSON_MIN", "0.055"))
+BODY_SKIN_SCORE = float(os.environ.get("SGY_BODY_SKIN_SCORE", "0.05"))
+# 人体检测（YOLOX-tiny，COCO 的 person 类）：皮肤纹理只对“整幅皮肤特写”有效，
+# 半身/全身写真、背对镜头、侧脸遮脸这些没脸可检又有大量细节的画面，纹理分不出来，
+# 只能靠“画面里到底有没有人”来判。模型 19MB，只在无脸且 CLIP 还惦记着人物时才跑。
+BODY_DETECT_ON = os.environ.get("SGY_BODY_DETECT", "1") != "0"
+BODY_DETECT_SCORE = float(os.environ.get("SGY_BODY_DETECT_SCORE", "0.40"))
+BODY_DETECT_AREA = float(os.environ.get("SGY_BODY_DETECT_AREA", "0.20"))
+# 人体检测不依赖 CLIP 的态度：CLIP 把人物拍进了数码/风景/建筑，它照样要能翻案。
+BODY_DETECT_CLIP_MIN = float(os.environ.get("SGY_BODY_DETECT_CLIP_MIN", "0.0"))
+# 人的框基本都是竖长条；抱枕、靠垫这类“大体块”会被误当成人，按高宽比剔掉。
+BODY_DETECT_AR = float(os.environ.get("SGY_BODY_DETECT_AR", "0.8"))
+BODY_DETECT_INPUT = int(os.environ.get("SGY_BODY_DETECT_INPUT", "416"))
+# 允许被人体检测改判的类：默认全部（any）。检测本身就是“画面里到底有没有人”的独立证据，
+# 不该被 CLIP 的标签挡住。设成逗号列表可只放开指定几类，设成 none 全关。
+BODY_DETECT_LABELS = {name.strip() for name in os.environ.get("SGY_BODY_DETECT_LABELS", "any").split(",") if name.strip()}
+# 数人时单框的最小面积：合影里被挤小的第二个人常常只占 10% 左右
+BODY_DETECT_COUNT_AREA = float(os.environ.get("SGY_BODY_DETECT_COUNT_AREA", "0.08"))
+BODY_DETECT_STRIDES = (8, 16, 32)
+# 检测定类：画面里够大的人 ≥1 个时，CLIP 只在人物三兄弟里选，不再和风景/数码/艺术抢名额。
+# 合影：CLIP 的合影分达到人物分的这个比例就认合影（人数已经证明是多人）。
+BODY_GROUP_RATIO = float(os.environ.get("SGY_BODY_GROUP_RATIO", "0.6"))
+# 自拍：单人脸够大、脸占比够高，且 CLIP 自拍分达到人物分的这个比例。
+BODY_SELFIE_RATIO = float(os.environ.get("SGY_BODY_SELFIE_RATIO", "0.8"))
+# 雕塑/佛像：CLIP 艺术分达到人物分的这个比例、且画面几乎没有肤色时，不按人物处理。
+BODY_SCULPT_RATIO = float(os.environ.get("SGY_BODY_SCULPT_RATIO", "0.9"))
+# CLIP 对非人物类很笃定时（分数 ≥ 0.12 且达到人物分的 2 倍），检测不抢：
+# 这类画面里检出的“人”多半是拍照的手、胳膊或人像海报，不是主体。
+BODY_VETO_SCORE = float(os.environ.get("SGY_BODY_VETO_SCORE", "0.12"))
+BODY_VETO_RATIO = float(os.environ.get("SGY_BODY_VETO_RATIO", "2.0"))
 GUARD_MARGIN = float(os.environ.get("SGY_GUARD_MARGIN", "0.05"))          # 与第二名的概率差
 # 守卫否掉第一候选后允许降级的大类：只放“整幅画面都是它”的风景，
 # 否则弱分的食物/数码会把无关照片捡走（实测出现过乌龟、水葫芦被当美食）。
@@ -248,6 +337,15 @@ PROMPTS = {
         "a photo of a person indoors",
         "a full body photo of a person",
         "a photo of someone at a tourist spot",
+        # 人像写真/时尚摄影是「人物」的大头，但旧提示词只有生活化描述，
+        # 结果红毯、影棚、杂志大片被“艺术（印花裙像画）”“二次元（皮肤太光滑）”抢走。
+        "a fashion photograph of a woman posing in a dress",
+        "a full body studio photo of a fashion model",
+        "a portrait photograph of a woman looking at the camera",
+        "a celebrity posing on the red carpet",
+        "a glamour photo of a woman wearing a long evening gown",
+        "a magazine editorial photo of a woman in a stylish outfit",
+        "a photo of a person wearing a patterned or floral dress",
     ],
     "selfie": [
         "a selfie of one person taken at arm's length with the front camera",
@@ -393,6 +491,8 @@ CALIB_PATH = Path(os.environ.get("SGY_CALIBRATION", str(DATA / "calibration.json
 CALIB_MIN_SAMPLES = 12
 CALIB_MAX_WEIGHT = 0.65
 CALIB_FLOOR = {}
+CALIB_KNN_LABELS = []
+CALIB_KNN_MATRIX = None
 
 
 def load_calibration():
@@ -405,15 +505,67 @@ def load_calibration():
     return data if isinstance(data.get("classes"), dict) else None
 
 
+def _load_neighbors(data):
+    """解码标注照片的图像特征（int8 量化），供判到“其它”时做近邻投票。"""
+    global CALIB_KNN_LABELS, CALIB_KNN_MATRIX
+    CALIB_KNN_LABELS, CALIB_KNN_MATRIX = [], None
+    payload = data.get("neighbors") or {}
+    vectors, labels = [], []
+    dim = int(payload.get("dim") or 0)
+    if dim <= 0:
+        return
+    for name, encoded in (payload.get("classes") or {}).items():
+        if name not in NAMES or name in CALIB_HARD_CLASSES or not encoded:
+            continue
+        try:
+            raw = base64.b64decode(encoded)
+        except Exception:
+            continue
+        count = len(raw) // dim
+        if count <= 0:
+            continue
+        block = np.frombuffer(raw[:count * dim], dtype=np.int8).reshape(count, dim).astype(np.float32) / 127.0
+        vectors.append(block)
+        labels.extend([name] * count)
+    if not vectors:
+        return
+    CALIB_KNN_MATRIX = np.vstack(vectors)
+    CALIB_KNN_LABELS = labels
+
+
+def calibration_rescue(feature):
+    """只用本库标注照片做近邻投票。相似度和一致率都过线才改判，避免把不相干的图塞进某类。"""
+    if CALIB_KNN_MATRIX is None or not CALIB_KNN_LABELS:
+        return None
+    sims = CALIB_KNN_MATRIX @ feature
+    if sims.size == 0:
+        return None
+    order = np.argsort(sims)[::-1][:CALIB_KNN_K]
+    top = [(float(sims[i]), CALIB_KNN_LABELS[int(i)]) for i in order]
+    votes = {}
+    for _score, name in top:
+        votes[name] = votes.get(name, 0) + 1
+    name, count = max(votes.items(), key=lambda item: item[1])
+    if count / float(len(top)) < CALIB_KNN_AGREE:
+        return None
+    best_score = top[0][0]
+    if best_score < CALIB_KNN_MIN:
+        return None
+    runner = max((score for score, label in top if label != name), default=0.0)
+    if best_score - runner < CALIB_KNN_MARGIN:
+        return None
+    return name, round(best_score, 4)
+
+
 def apply_calibration(protos, data):
-    """只用校准结果里的阈值，不动原型向量。
+    """用校准结果微调每类的合格门槛，并装载近邻样本。
 
     混入用户图像原型会把握手相似度推到 0.99、让整类无脑胜出（实测），
-    所以本库校准只做一件事：按你的标注微调每类的合格门槛，CLIP 打分逻辑完全不变。
+    所以门槛之外不动 CLIP 打分；想用上“本库长什么样”，走判到「其它」之后的近邻投票。
     """
     applied = 0
     for name, entry in (data.get("classes") or {}).items():
-        if name not in NAMES or not isinstance(entry, dict):
+        if name not in NAMES or name in CALIB_HARD_CLASSES or not isinstance(entry, dict):
             continue
         count = int(entry.get("count") or 0)
         if count < CALIB_MIN_SAMPLES:
@@ -425,11 +577,13 @@ def apply_calibration(protos, data):
             continue
         if value <= 0:
             continue
-        # 双保险：即使校准文件被手改过，门槛也只允许在出厂值附近 ±35% 内。
-        base = ABS_BY_CLASS.get(name, ABS_MIN)
-        CALIB_FLOOR[name] = round(min(base * 1.35, max(base * 0.65, value)), 4)
+        # 双保险：即使校准文件被手改过，门槛也只能在出厂值 70%~105% 之间。
+        base = factory_floor(name)
+        CALIB_FLOOR[name] = round(min(base * CALIB_UP, max(base * CALIB_DOWN, value)), 4)
         applied += 1
+    _load_neighbors(data)
     return applied
+
 
 PRE = json.loads((MODELS / "clip-preprocessor.json").read_text(encoding="utf-8"))
 SIZE = PRE.get("size", {}).get("shortest_edge") or PRE.get("crop_size", 224)
@@ -561,7 +715,7 @@ def _readable(text):
 
 
 class Rules:
-    """确定性视觉规则：二维码/条码、证件、票据、人脸占比。"""
+    """确定性视觉规则：二维码/条码、证件、票据、人脸占比、人体检测。"""
     def __init__(self):
         self.qr = cv2.QRCodeDetector()
         self.barcode = cv2.barcode.BarcodeDetector() if hasattr(cv2, "barcode") else None
@@ -569,6 +723,12 @@ class Rules:
             self.faces = cv2.FaceDetectorYN.create(str(MODELS / "yunet.onnx"), "", (320, 320), 0.7, 0.3, 5000)
         except Exception:  # noqa: BLE001
             self.faces = None
+        self.person_net = None
+        if BODY_DETECT_ON:
+            try:
+                self.person_net = cv2.dnn.readNetFromONNX(str(MODELS / "body-person.onnx"))
+            except Exception:  # noqa: BLE001
+                self.person_net = None
 
     def qr_score(self, image):
         """2=能解码的二维码/条码，1=检测到结构，0=没有。"""
@@ -715,6 +875,33 @@ class Rules:
             return 1.0
         return skin / total
 
+    def skin_stats(self, image):
+        """整幅画面的“皮肤质感”三件套：(边缘密度, 色相熵, 最大肤色连通块占比)。
+
+        人体特写没有脸可检，靠 CLIP 也分不清“皮肤”和“食物”，但这三个量能分：
+        整幅皮肤特写细节极少、色相单一、一大块连续肤色；食物和风景至少占一样不同。
+        """
+        height, width = image.shape[:2]
+        scale = 256 / max(height, width)
+        small = cv2.resize(image, (max(1, int(width * scale)), max(1, int(height * scale)))) if scale < 1 else image
+        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+        edge = float((cv2.Canny(gray, 60, 140) > 0).mean())
+        hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+        hue = hsv[..., 0].astype(np.float32) * 2
+        hist, _ = np.histogram(hue, bins=36, range=(0, 360))
+        prob = hist / max(1, hist.sum())
+        entropy = float(-(prob[prob > 0] * np.log2(prob[prob > 0])).sum())
+        ycrcb = cv2.cvtColor(small, cv2.COLOR_BGR2YCrCb)
+        sat, val = hsv[..., 1], hsv[..., 2]
+        _, cr, cb_ = cv2.split(ycrcb)
+        mask = ((cr >= 133) & (cr <= 180) & (cb_ >= 80) & (cb_ <= 135)
+                & (sat >= 30) & (val >= 40)).astype(np.uint8)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(mask, 8)
+        blob = float(stats[1:, cv2.CC_STAT_AREA].max()) / mask.size if count > 1 else 0.0
+        return edge, entropy, blob
+
     def brightness(self, image):
         """整幅画面的平均亮度（0~255），用来把舞台、夜间霓虹这类“暗场”排除在风景之外。"""
         height, width = image.shape[:2]
@@ -722,6 +909,64 @@ class Rules:
         small = cv2.resize(image, (max(1, int(width * scale)), max(1, int(height * scale)))) if scale < 1 else image
         gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
         return float(gray.mean())
+
+    def person_stats(self, image):
+        """返回 (最高置信度, 最大框面积占比, 人数)；模型缺失时返回 (0, 0, 0)。
+
+        人数用于区分人物/合影：一个人和两个人以上的画面，CLIP 的三兄弟候选要分开用。
+        YOLOX 导出的 ONNX 只给 (1, N, 85) 的原始输出（x/y/w/h 是相对网格的偏移），
+        解码和 NMS 都在这里做，不额外依赖 onnxruntime 之外的东西。
+        """
+        net = self.person_net
+        if net is None:
+            return 0.0, 0.0, 0
+        size = BODY_DETECT_INPUT
+        height, width = image.shape[:2]
+        scale = min(size / height, size / width)
+        canvas = np.full((size, size, 3), 114, np.uint8)
+        small = image
+        if scale < 1:
+            small = cv2.resize(image, (max(1, int(round(width * scale))), max(1, int(round(height * scale)))))
+        canvas[:small.shape[0], :small.shape[1]] = small[:size, :size]
+        blob = cv2.dnn.blobFromImage(canvas, 1.0, (size, size), swapRB=True, crop=False)
+        net.setInput(blob)
+        out = np.asarray(net.forward()).reshape(-1, 85)
+        grids, strides = [], []
+        for stride in BODY_DETECT_STRIDES:
+            side = size // stride
+            grid = np.stack(np.meshgrid(np.arange(side), np.arange(side)), 0).reshape(2, -1).T
+            grids.append(grid)
+            strides.append(np.full((grid.shape[0], 1), stride, np.float32))
+        grid = np.concatenate(grids, 0)
+        stride = np.concatenate(strides, 0)
+        if out.shape[0] != grid.shape[0]:
+            return 0.0, 0.0, 0
+        cx = (out[:, 0:1] + grid[:, 0:1]) * stride
+        cy = (out[:, 1:2] + grid[:, 1:2]) * stride
+        w = np.exp(out[:, 2:3]) * stride
+        h = np.exp(out[:, 3:4]) * stride
+        # 只要 person 类（COCO 第 0 类）：检出别人（车、动物）对“是不是人像”没意义。
+        person = (1 / (1 + np.exp(-out[:, 4:5]))) * (1 / (1 + np.exp(-out[:, 5:6])))
+        person = person[:, 0]
+        keep = person > 0.2
+        if not keep.any():
+            return 0.0, 0.0, 0
+        boxes = np.stack([cx[keep, 0] - w[keep, 0] / 2, cy[keep, 0] - h[keep, 0] / 2, w[keep, 0], h[keep, 0]], 1)
+        scores = person[keep]
+        index = cv2.dnn.NMSBoxes(boxes.tolist(), scores.tolist(), 0.2, 0.45)
+        best, area, count = 0.0, 0.0, 0
+        for i in np.array(index).ravel():
+            box_w, box_h = float(boxes[i][2]), float(boxes[i][3])
+            # 人的框是竖长条，抱枕/靠垫/沙发靠背这类横向大块不参与
+            if box_h < box_w * BODY_DETECT_AR:
+                continue
+            box_area = float(box_w * box_h) / (size * size)
+            # 数人时放宽到单框 8%：合影里被挤小的那个人常常够不到 20%
+            if scores[i] >= BODY_DETECT_SCORE and box_area >= BODY_DETECT_COUNT_AREA:
+                count += 1
+            if scores[i] > best:
+                best, area = float(scores[i]), box_area
+        return best, area, count
 
     def face_ratio(self, image):
         if self.faces is None:
@@ -771,13 +1016,18 @@ def probabilities(feature, protos, negatives, scale=None, other_min=None):
 
 def _passes(name, prior, runner):
     """某一类“自己够格”的条件：绝对分过门槛 + 与它后面那一名的差距过门槛。"""
-    floor = CALIB_FLOOR.get(name, ABS_BY_CLASS.get(name, ABS_MIN))
-    if name in GUARD:
-        floor = max(floor, GUARD[name])
+    floor = CALIB_FLOOR.get(name)
+    if floor is None:
+        # 校准没覆盖这类（或属于结构硬类）：用出厂门槛。
+        floor = factory_floor(name)
+    else:
+        # 校准门槛可以压到 GUARD 以下，但不低于该类的基础绝对门槛。
+        floor = max(floor, ABS_BY_CLASS.get(name, ABS_MIN))
     if prior < floor * CLASS_FACTOR:
         return False
     need = MARGIN_BY_CLASS.get(name, MARGIN)
     if name in GUARD:
+        # 差距要求和绝对门槛是两码事：校准只动门槛，不动“必须领先第二名多少”。
         need = max(need, GUARD_MARGIN_BY_CLASS.get(name, GUARD_MARGIN))
     return (prior - runner) >= need * CLASS_FACTOR
 
@@ -787,15 +1037,20 @@ def rerank(class_probs, exclude=(), walk=False):
 
     walk=False：只看“排除后排名第一”的那个（原来的行为）。
     walk=True：按分数往下走，谁先够格就认谁——用在“第一名被否掉/只差一点没拉开”的场景。
+
+    “人物/自拍/合影”在界面上同属人物页，评估“人物”时不该被自拍、合影的分数当第二名挤掉；
+    人物写真（尤其半身/全身）常常三者分数挨得很近，这一条以前把它们全推进了“其它”。
     """
     ranked = [int(i) for i in np.argsort(class_probs)[::-1] if NAMES[int(i)] not in exclude]
     if not ranked:
         return None
     for pos, idx in enumerate(ranked if walk else ranked[:1]):
+        name = NAMES[idx]
         prior = float(class_probs[idx])
-        rest = [float(class_probs[j]) for j in ranked[pos + 1:]]
+        rest = [float(class_probs[j]) for j in ranked[pos + 1:]
+                if not (name == "person" and NAMES[j] in PERSON_UMBRELLA)]
         runner = rest[0] if rest else 0.0
-        if _passes(NAMES[idx], prior, runner):
+        if _passes(name, prior, runner):
             return NAMES[idx], round(prior, 4)
     return None
 
@@ -816,6 +1071,36 @@ def decide(feature, protos, negatives):
     return picked[0], picked[1], "clip"
 
 
+def soft_assign(class_probs, other_prob, face_count=0, body_n=0):
+    """落“其它”前的最后一次机会：场景/文档大类过软门槛、并且明显强于“其它”时才收。
+
+    只在排名前两位里挑：前两名都不像，说明这张图确实没有可归的大类，留在“其它”更诚实。
+    """
+    if not SOFT_ON:
+        return None
+    ranked = np.argsort(class_probs)[::-1][:2]
+    cands = []
+    for idx in ranked:
+        name = NAMES[int(idx)]
+        prior = float(class_probs[int(idx)])
+        if name in SOFT_FLOOR and prior >= SOFT_FLOOR[name] and (prior - other_prob) >= SOFT_MARGIN:
+            # 泳池、水族馆这类高饱和蓝绿画面会把“动物”抬上来，画面里明摆着有人就不算动物
+            if name == "animal" and (face_count >= 1 or body_n >= 1):
+                continue
+            cands.append((name, prior))
+    if not cands:
+        return None
+    if len(cands) == 2 and cands[0][0] == "art" and cands[1][0] in SOFT_SPECIFIC \
+            and cands[0][1] - cands[1][1] < SOFT_TIE:
+        cands.reverse()
+    # 票据和文字只差“有没有金额/抬头”，体检表、说明书这种带表格的纸用户都算文字，咬得紧时给文字
+    if len(cands) == 2 and cands[0][0] == "receipt" and cands[1][0] == "scan" \
+            and cands[0][1] - cands[1][1] < SOFT_TIE:
+        cands.reverse()
+    name, prior = cands[0]
+    return name, round(prior, 4), "soft"
+
+
 def main():
     task_file = Path(sys.argv[1])
     threads = int(sys.argv[2]) if len(sys.argv) > 2 else 4
@@ -830,6 +1115,14 @@ def main():
     vision = session("clip-vision-quantized.onnx", 2)
     input_name = vision.get_inputs()[0].name
     rules = Rules()
+    # YuNet/二维码检测器都不是线程安全的：多个线程共用一个实例会随机抛异常，
+    # 表现就是进度条跳过去、个别图片无声无息地失败。每个线程各自持有一份。
+    local = threading.local()
+
+    def thread_rules():
+        if getattr(local, "rules", None) is None:
+            local.rules = Rules()
+        return local.rules
 
     def classify(index):
         path = paths[index]
@@ -847,6 +1140,7 @@ def main():
             label, score, source = decide(feature, protos, negatives)
             class_probs, other_prob = probabilities(feature, protos, negatives)
             # 规则只在 CLIP 也“觉得像”时生效，避免把普通横幅照片误判成证件
+            rules = thread_rules()
             qr = rules.qr_score(image)
             card_i, receipt_i, qr_i = NAMES.index("card"), NAMES.index("receipt"), NAMES.index("qrcode")
             scan_i = NAMES.index("scan")
@@ -858,6 +1152,11 @@ def main():
             anime_p = float(class_probs[NAMES.index("anime")])
             human_p = max(float(class_probs[NAMES.index(k)]) for k in ("person", "selfie", "group"))
             looks_drawn = anime_p >= ANIME_RIVAL and (anime_p - human_p) >= ANIME_GAP
+            # 人体检测先跑：先知道画面里有几个人，再决定 CLIP 该在哪个小范围内选。
+            # 纸质类（证件/票据/扫描件）和画作不需要，跳过省时间。
+            body_score, body_area, body_n = 0.0, 0.0, 0
+            if BODY_DETECT_ON and not looks_drawn and qr == 0 and not card_struct and not paper_struct:
+                body_score, body_area, body_n = rules.person_stats(image)
             if qr == 2:
                 label, score, source = "qrcode", 0.99, "qr"
             elif qr == 1 and class_probs[qr_i] >= QR_STRUCT_MIN * CLASS_FACTOR:
@@ -893,6 +1192,37 @@ def main():
                             label, score, source = "selfie", round(selfie_p, 4), "face"
                     elif ok_face and ratio >= FACE_BOOST and selfie_p >= max(FACE_PRIOR, SELFIE_CLIP_MIN * 0.62 * CLASS_FACTOR):
                         label, score, source = "selfie", round(selfie_p, 4), "face"
+            # 检测定类：检测已经证明画面里有够大的人，就不再让 CLIP 去和风景/数码/艺术抢名额——
+            # 那正是人物照片大量掉进“其它/美食/艺术”的根因。这里只让 CLIP 在人物三兄弟里挑一个。
+            if BODY_DETECT_ON and source == "clip" and body_n >= 1 \
+                    and body_score >= BODY_DETECT_SCORE and body_area >= BODY_DETECT_AREA:
+                person_i0, selfie_i0, group_i0 = NAMES.index("person"), NAMES.index("selfie"), NAMES.index("group")
+                p_person = float(class_probs[person_i0])
+                p_selfie = float(class_probs[selfie_i0])
+                p_group = float(class_probs[group_i0])
+                # 铜像、佛像、雕塑也会被人体检出“人”，而 CLIP 往往已经把票投给艺术类。
+                # 真人会有肤色，青铜/石材没有，用这一点把它们留在艺术里。
+                p_art = float(class_probs[NAMES.index("art")])
+                sculpture = p_art >= max(p_person, p_selfie, p_group) * BODY_SCULPT_RATIO \
+                    and rules.face_skin(image) < PERSON_RESCUE_SKIN
+                # CLIP 对某个非人物类非常笃定时（分数够高、又是人物分的两倍以上），
+                # 说明那是真正的静物/美食/数码主体，检测框很可能只是画面里的手、胳膊或道具：
+                # 这种情况不改判，交给后面的专项规则（皮肤特写、证件结构等）处理。
+                own = float(class_probs[NAMES.index(label)]) if label in NAMES else 0.0
+                confident_other = label not in PERSON_UMBRELLA \
+                    and own >= BODY_VETO_SCORE and own >= BODY_VETO_RATIO * max(p_person, p_selfie, p_group)
+                if sculpture:
+                    label, score, source = "art", round(max(p_art, 0.3), 4), "sculpt"
+                elif confident_other:
+                    pass
+                elif body_n >= 2 and p_group >= BODY_GROUP_RATIO * max(p_person, 1e-6):
+                    label, score, source = "group", round(max(p_group, 0.3), 4), "body"
+                elif big_faces == 1 and ratio >= SELFIE_FACE_MIN \
+                        and p_selfie >= SELFIE_CLIP_MIN * CLASS_FACTOR \
+                        and p_selfie >= BODY_SELFIE_RATIO * max(p_person, 1e-6):
+                    label, score, source = "selfie", round(max(p_selfie, 0.3), 4), "body"
+                else:
+                    label, score, source = "person", round(max(p_person, 0.3), 4), "body"
             # 人物：以人为主体的照片（“人物”页最终展示的是人物 + 自拍 + 合影全集，
             # 这里只负责把既不是自拍、也不够合影条件的那种补进人物）。
             # 有人脸证据时允许 CLIP 排名前二的人物候选成立，救回“人在景里但脸不大”的游客照；
@@ -922,6 +1252,12 @@ def main():
                 runner_up = float(np.max(np.delete(class_probs, umbrella)))
                 need = (PERSON_GUARD_FACE if face_hint else PERSON_GUARD_MIN) * CLASS_FACTOR
                 need_margin = (PERSON_MARGIN_FACE if face_hint else PERSON_MARGIN) * CLASS_FACTOR
+                # 全身/腿部人像经常一张脸都检不出来（脸太小或被裁掉），CLIP 仍能把“人”排第一。
+                # 这种“人物已经是第一名、且明显拉开第二名”的情况不再按无人脸的高门槛否掉，
+                # 否则写真、走秀、红毯全身照会整批掉进“其它”；差距要求提高，海滩空景这类靠边的不跟。
+                if person_rank == 1 and face_count == 0:
+                    need = min(need, ABS_MIN * CLASS_FACTOR)
+                    need_margin = max(need_margin, 0.03)
                 if person_p < need or (person_p - runner_up) < need_margin:
                     alt = rerank(class_probs, set(NAMES) - FALLBACK_CLASSES)
                     if alt:
@@ -933,7 +1269,9 @@ def main():
                 prior = float(class_probs[NAMES.index(label)])
                 ranked_all = list(np.argsort(class_probs)[::-1])
                 runner_up = float(class_probs[ranked_all[1]]) if len(ranked_all) > 1 else 0.0
-                reject = (prior < GUARD[label] * CLASS_FACTOR) or (prior - runner_up) < GUARD_MARGIN_BY_CLASS.get(label, GUARD_MARGIN) * CLASS_FACTOR
+                # 校准生效的类以校准门槛为准，否则这里的 GUARD 会把上面的校准再顶回去。
+                gate = CALIB_FLOOR.get(label, GUARD[label])
+                reject = (prior < gate * CLASS_FACTOR) or (prior - runner_up) < GUARD_MARGIN_BY_CLASS.get(label, GUARD_MARGIN) * CLASS_FACTOR
                 if label == "animal" and not reject:
                     # 画面里有明显人脸时（合影、动物园到此一游）不当动物
                     reject = ratio > ANIMAL_FACE_MAX
@@ -953,9 +1291,50 @@ def main():
                         label, score, source = alt[0], alt[1], "clip"
                     else:
                         label, score, source = "other", round(prior, 4), "clip"
+            # 人物优先兜底：人像写真（尤其半身/全身、精修图）常被 CLIP 投给艺术、二次元或其它，
+            # 但这是用户明确的期望——画面主体是人就归人物。
+            # 只在“人物分已经和最像的那类咬得很紧（≥80%）”时生效，避免静物/博物馆展柜被抢。
+            best_name = NAMES[int(class_probs.argmax())]
+            has_face = face_count >= 1 and face_area >= PERSON_FACE_HINT_AREA
+            # 肤色检查用来挡住石雕/佛像/海报人脸；但红毯、影棚、冷白调人像会被压成“无肤色”，
+            # 所以当最像的类别是“艺术”时放宽（真雕塑的人像分远够不到 80% 这条线）。
+            skin_ok = rules.face_skin(image) >= PERSON_RESCUE_SKIN or best_name == "art"
+            if source == "clip" and label not in PERSON_UMBRELLA and not looks_drawn \
+                    and has_face \
+                    and person_rank <= 3 \
+                    and person_p >= PERSON_FIRST_PRIOR * CLASS_FACTOR \
+                    and person_p >= 0.80 * float(class_probs.max()) \
+                    and skin_ok:
+                label, score, source = "person", round(max(person_p, 0.3), 4), "face"
+            # 人体特写兜底：没有脸、画面是“低细节 + 单色调 + 一大片肤色”时，
+            # CLIP 会把它认成美食（烤肉、面条的提示词和皮肤纹理最像）或干脆留在其它。
+            # 这类图是写真里的肩背/腿部特写，按“人物优先”收进人物。
+            if source == "clip" and face_count == 0 and not looks_drawn \
+                    and label in ("food", "other", "selfie", "art"):
+                body_edge, body_entropy, body_blob = rules.skin_stats(image)
+                strong_body = (body_edge < BODY_FLAT_EDGE and body_entropy < BODY_FLAT_ENTROPY
+                               and body_blob >= BODY_FLAT_BLOB)
+                # 放宽档只给“CLIP 自己已经投给人物”的图：排名第一说明方向对，
+                # 肤色纹理只用来挡掉海滩、沙丘、木纹这类同样平整但没人物的画面。
+                soft_body = (person_rank == 1 and body_edge < BODY_SOFT_EDGE
+                             and body_entropy < BODY_SOFT_ENTROPY and body_blob >= BODY_SOFT_BLOB)
+                if strong_body or soft_body:
+                    if person_p >= BODY_PERSON_MIN and person_p * body_blob >= BODY_SKIN_SCORE:
+                        label, score, source = "person", round(max(person_p, 0.3), 4), "skin"
             # 风景兜底只对“确实像风景”的暗场网开一面：低分 + 画面明显偏暗 → 退回其他
             if label == "landscape" and source == "clip" and score < LAND_DARK_CUT and rules.brightness(image) < LAND_DARK_LEVEL:
                 label, score, source = "other", round(score, 4), "clip"
+            # 近邻校准：CLIP 和规则都没收下、要落“其它”时，看本库标注照片里有没有几乎一样的画面。
+            # 只用来救回“同场景/同构图”的照片，相似度和 5 邻一致率都得明显过线。
+            if label == "other":
+                rescued = calibration_rescue(feature)
+                if rescued:
+                    label, score, source = rescued[0], rescued[1], "calib"
+                else:
+                    # 近邻也救不回来时，给场景/文档大类一个软门槛的第二次机会。
+                    soft = soft_assign(class_probs, other_prob, face_count, body_n)
+                    if soft:
+                        label, score, source = soft
             emit({"i": index, "c": label, "s": score, "r": source})
         except Exception:
             if os.environ.get("SGY_DEBUG"):

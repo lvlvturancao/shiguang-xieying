@@ -175,13 +175,15 @@
     <div class="about-head">
       <div class="about-title">
         <div class="about-name">本库校准</div>
-        <div class="about-tagline">用你自己的照片教会分类器，越用越准</div>
+        <div class="about-tagline">用你自己的照片教会分类器，全库全局生效</div>
       </div>
     </div>
-    <p class="about-desc">分类器出厂时用的是通用提示词，合格门槛是按别人的照片标定的。你在「智能分类」里每手动改一次分类，就是一条只属于你这个库的标注：校准会统计这些标注，把每类的门槛往你照片的实际分布上靠。它只调门槛，不改识别逻辑；样本不够的类别继续用出厂值兜底。全部在本机计算，不上传任何照片。</p>
+    <p class="about-desc">分类器出厂时用的是通用提示词，合格门槛是按别人的照片标定的。你在「智能分类」里每手动改一次分类，就是一条只属于你这个库的标注：校准会统计这些标注，把每类的门槛往你照片的实际分布上靠。它只调门槛，不改识别逻辑；样本不够的类别继续用出厂值兜底。<b>校准对整个库全局生效</b>：标注来自哪个文件源都会被一起统计，训练出的门槛对每个文件源都适用，不需要按源分别校准。全部在本机计算，不上传任何照片。</p>
     <div class="calib-body" id="calibBody">读取中…</div>
     <div class="dialog-actions">
       <button type="button" id="calibHintBtn">怎么用？</button>
+      <button type="button" id="calibCancel" hidden>取消校准</button>
+      <button type="button" id="calibReset" title="删除本库校准结果，所有类别回到出厂门槛（手动标注保留）">还原默认</button>
       <button type="button" id="calibRebuild">重新校准</button>
       <button type="button" class="primary" data-close-calib>好</button>
     </div>

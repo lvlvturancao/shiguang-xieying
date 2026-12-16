@@ -31,8 +31,9 @@ const CACHE_MAX_BYTES = 60 * 1024 * 1024;
 const CACHE_MAX_ENTRIES = 20000;
 // 视频抽样帧数：12 帧在长视频上步长过大，容易错过正脸；16 帧覆盖率更好且成本可控。
 const VIDEO_FRAMES = 16;
-// 检测口径版本号：Python 端视频置信度调整后递增，让旧缓存失效。
-const pipelineVersion = 'video-conf-0.7-16f';
+// 检测口径版本号：Python 端视频置信度/最小脸/清晰度门槛调整后递增，让旧缓存与旧台账失效。
+// 2026-12-17：视频检测分 0.7→0.8、最小脸 96px、清晰度 25、裁剪复检 0.90。
+const pipelineVersion = 'video-conf-0.8-q2-16f';
 
 function pythonEnvironment() {
   const current = process.env.PYTHONPATH ? `${dependencyRoot}${path.delimiter}${process.env.PYTHONPATH}` : dependencyRoot;

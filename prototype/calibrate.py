@@ -4,6 +4,7 @@
 只改门槛，不改 CLIP 打分和原型向量；样本/反例不足、区分度不够的类别不写入，
 分类器继续用出厂参数（这就是兜底）。
 """
+import base64
 import hashlib
 import importlib.util
 import json
@@ -64,11 +65,16 @@ def extract(feature_session, input_name, path):
 
 
 def best_threshold(pos_scores, neg_scores):
-    """在「本类正样本 vs 被标为其他的样本」上扫阈值，取 F1 最高且不过度收紧的那个。"""
+    """在“本类正样本 vs 被标成别的类（含其他）的样本”上扫阈值。
+
+    目标是让同类照片别再掉进「其他」，所以优先取“精确率 >= 0.85 且召回 >= 0.85 的最低门槛”；
+    达不到这条线（样本太杂、类别天生不纯）就退回 F1 最优点，不和数据较劲。
+    实测把门槛一味往低放会让风景的精确率从 0.92 掉到 0.55——那不是修复，是制造新错误。
+    """
     if not pos_scores or not neg_scores:
         return None, 0.0
-    best_t, best_f1 = None, 0.0
-    for step in range(11, 61):
+    best_f1, best_t = 0.0, None
+    for step in range(10, 61):
         t = step * 0.005
         tp = sum(1 for score in pos_scores if score >= t)
         fp = sum(1 for score in neg_scores if score >= t)
@@ -77,8 +83,18 @@ def best_threshold(pos_scores, neg_scores):
         recall = tp / (tp + fn) if tp + fn else 0.0
         f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
         if f1 > best_f1:
-            best_t, best_f1 = t, f1
+            best_f1, best_t = f1, t
+        if precision >= 0.85 and recall >= 0.85:
+            return t, f1
     return best_t, best_f1
+
+
+def quantize(vectors):
+    """unit float32 → int8（base64），体积压到 1/4，近邻相似度误差 <0.01。"""
+    matrix = np.asarray(vectors, dtype=np.float32)
+    q = np.round(np.clip(matrix, -1.0, 1.0) * 127.0).astype(np.int8)
+    return base64.b64encode(q.tobytes()).decode("ascii")
+
 
 
 def main():
@@ -99,14 +115,23 @@ def main():
     by_class = {}
     for asset_id, label in usable:
         by_class.setdefault(label, []).append((asset_id, paths[asset_id]))
+    total = sum(len(items[:400]) for items in by_class.values())
+    emit({"stage": "prepare", "done": 0, "total": total, "progress": f"共 {len(usable)} 条标注，开始提取图像特征"})
     features = {}
+    done = 0
     for label, items in by_class.items():
         picked = items[:400]
         for asset_id, path in picked:
             vec = extract(vision, input_name, path)
             if vec is not None:
                 features[asset_id] = (label, vec)
-        emit({"progress": f"{label}: {sum(1 for a, _ in features.items() if features[a][0] == label)} 张特征就绪"})
+            done += 1
+            if done % 10 == 0 or done == total:
+                emit({"stage": "extract", "done": done, "total": total,
+                      "progress": f"提取图像特征 {done}/{total}"})
+        emit({"stage": "extract", "done": done, "total": total,
+              "progress": f"{label}: {sum(1 for a, _ in features.items() if features[a][0] == label)} 张特征就绪"})
+    emit({"stage": "fit", "done": total, "total": max(total, 1), "progress": "特征提取完成，正在拟合门槛…"})
 
     classes = {}
     counts = {}
@@ -120,6 +145,10 @@ def main():
     # 用出厂文本原型算分（和真实分类完全一致），再在你的标注上找最适合本库的门槛。
     probs = {asset_id: cb.probabilities(vec, protos, negatives)[0] for asset_id, (_label, vec) in features.items()}
     for label in list(classes):
+        if label in cb.CALIB_HARD_CLASSES:
+            # 结构类靠卡片比例/白纸版面/二维码证据成立，几十张标注推不翻，保持出厂门槛。
+            classes[label]["skipped"] = "结构类不参与校准"
+            continue
         index = cb.NAMES.index(label)
         if classes[label]["count"] < cb.CALIB_MIN_SAMPLES:
             classes[label]["skipped"] = "样本不足"
@@ -134,23 +163,38 @@ def main():
         neg_scores = [float(probs[a][index]) / cb.CLASS_FACTOR for a in negatives_ids]
         threshold, f1 = best_threshold(pos_scores, neg_scores)
         if not threshold or f1 < 0.6:
+            # 区分度不够（比如只有十几张建筑、又和风景高度重叠），宁可用出厂值，
+            # 否则几十张样本会把整类门槛拉到一个和真实分布无关的位置。
             classes[label]["skipped"] = "区分度不足"
             classes[label]["f1"] = round(f1, 3)
             continue
-        # 门槛只在出厂值附近 ±30% 内摆动，避免几十张样本把整类拉飞。
-        base = cb.ABS_BY_CLASS.get(label, cb.ABS_MIN)
+        # 门槛相对“出厂合格线”（绝对门槛与 GUARD 里更严的那个）浮动，只许往下放到 70%，向上最多 105%。
+        base = cb.factory_floor(label)
         classes[label]["thresholdRaw"] = round(threshold, 4)
         classes[label]["base"] = round(base, 4)
-        classes[label]["threshold"] = round(min(base * 1.3, max(base * 0.7, threshold)), 4)
+        classes[label]["threshold"] = round(min(base * cb.CALIB_UP, max(base * cb.CALIB_DOWN, threshold)), 4)
         classes[label]["f1"] = round(f1, 3)
 
+    # 标注照片的图像特征一起存下来：分类时判到「其它」的照片可以先和它们比一比，
+    # 同场景/同构图的照片就能直接沿用你的标注，而不是靠门槛去猜。
+    neighbors = {"dim": 0, "classes": {}}
+    for label, vectors in counts.items():
+        if label == "other" or label in cb.CALIB_HARD_CLASSES:
+            continue
+        picked = vectors[:400]
+        if not picked:
+            continue
+        neighbors["dim"] = len(picked[0])
+        neighbors["classes"][label] = quantize(picked)
+
     payload = {
-        "version": 1,
+        "version": 2,
         "builtAt": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "promptVersion": cb.PROMPT_VERSION,
         "source": hashlib.sha1(json.dumps(sorted(labels.items())).encode("utf-8")).hexdigest()[:12],
         "samples": len(features),
         "classes": classes,
+        "neighbors": neighbors,
         "minSamples": cb.CALIB_MIN_SAMPLES,
     }
     out_file.parent.mkdir(parents=True, exist_ok=True)

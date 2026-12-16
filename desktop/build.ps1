@@ -53,9 +53,9 @@ if (Test-Path $rcedit) {
   & $rcedit (Join-Path $dist '拾光撷影.exe') `
     --set-icon (Join-Path $assets '拾光撷影.ico') `
     --set-version-string 'ProductName' '拾光撷影' `
-    --set-version-string 'FileDescription' '拾光撷影 · 本地图片视频管理与智能分类' `
+    --set-version-string 'FileDescription' '拾光撷影' `
     --set-version-string 'CompanyName' '拾光撷影' `
-    --set-file-version '0.1.1' --set-product-version '0.1.1'
+    --set-file-version '0.1.2' --set-product-version '0.1.2'
 }
 
 $desktopPath = [Environment]::GetFolderPath('Desktop')
@@ -64,10 +64,11 @@ $lnk = $ws.CreateShortcut((Join-Path $desktopPath '拾光撷影.lnk'))
 $lnk.TargetPath = Join-Path $dist '拾光撷影.exe'
 $lnk.WorkingDirectory = $dist
 $lnk.IconLocation = Join-Path $dist '拾光撷影.ico'
-$lnk.Description = '拾光撷影 · 照片人物分类'
+$lnk.Description = '拾光撷影'
 $lnk.Save()
 
 Write-Host "构建完成: $dist"
+
 
 
 

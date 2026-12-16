@@ -241,6 +241,17 @@ function createWindow() {
     },
   });
   Menu.setApplicationMenu(null);
+  // 无菜单栏时 Chromium 的默认刷新快捷键不生效，这里补上：Ctrl+R / F5 重载界面，
+  // Ctrl+Shift+R 忽略缓存重载（改了前端 JS/CSS 时用）。
+  mainWindow.webContents.on('before-input-event', (event, input) => {
+    if (input.type !== 'keyDown') return;
+    const key = String(input.key || '').toLowerCase();
+    const isReload = key === 'f5' || (input.control && !input.alt && key === 'r');
+    if (!isReload) return;
+    event.preventDefault();
+    if (input.shift) mainWindow.webContents.reloadIgnoringCache();
+    else mainWindow.webContents.reload();
+  });
   mainWindow.once('ready-to-show', () => mainWindow.show());
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:/i.test(url) && !url.includes(`${HOST}:${PORT}`)) shell.openExternal(url);

@@ -16,6 +16,9 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from image_io import imread_bgr
+
 IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.webp', '.gif', '.heic', '.heif', '.avif', '.tif', '.tiff', '.bmp',
                     '.cr2', '.cr3', '.nef', '.arw', '.dng', '.raf', '.rw2', '.orf', '.pef', '.srw'}
 VIDEO_EXTENSIONS = {'.mp4', '.mov', '.mkv', '.avi', '.webm', '.m4v', '.wmv', '.m2ts', '.mts', '.ts', '.mpg', '.mpeg', '.flv', '.3gp', '.vob', '.rmvb', '.rm'}
@@ -26,6 +29,13 @@ RAW_EXTENSIONS = IMAGE_EXTENSIONS - {'.jpg', '.jpeg', '.png', '.webp', '.gif', '
 MIN_FACE_SIDE_PX = float(os.environ.get('FACE_MIN_SIDE_PX', '48'))
 MIN_FACE_SIDE_RATIO = float(os.environ.get('FACE_MIN_SIDE_RATIO', '0.012'))
 MIN_SHARPNESS = float(os.environ.get('FACE_MIN_SHARPNESS', '12'))
+# 视频帧的人脸要单独一套门槛：短视频压缩重、运动模糊多，小脸和糊脸算出来的特征会把
+# 不同的人粘在一起（实测短视频源 61% 的分组里混了互相相似度 <0.35 的脸）。
+# 所以视频宁缺勿错：脸要更大、更清晰，检测分也回到照片的水平。
+VIDEO_MIN_FACE_SIDE_PX = float(os.environ.get('FACE_VIDEO_MIN_SIDE_PX', '96'))
+VIDEO_MIN_SHARPNESS = float(os.environ.get('FACE_VIDEO_MIN_SHARPNESS', '25'))
+VIDEO_CROP_GATE_SCORE = float(os.environ.get('FACE_VIDEO_CROP_GATE', '0.90'))
+VIDEO_CROP_GATE_SCORE_SMALL = float(os.environ.get('FACE_VIDEO_CROP_GATE_SMALL', '0.88'))
 # 上面的 Laplacian 方差是像素尺度的：大脸天然方差高、小脸天然低，而且干净、光滑的脸本身纹理少，
 # 用它判断"糊"会把清晰的自拍误杀（实测 199 张自拍里误杀 10 张全是很清楚的照片）。
 # 改成"退回检测器再看一眼"：把框外扩 45% 裁出来、缩到 320 边长，重新跑一次 YuNet，
@@ -42,7 +52,7 @@ MAX_DETECT_SIDE = 1600
 # 照片的检测分数：0.9 会把远景、侧脸、逆光的大量真人判成「没检测到」，
 # 降到 0.8 后同一批素材能多捞回一批真脸，误检交给后面的聚类和人工确认。
 IMAGE_SCORE_THRESHOLD = float(os.environ.get('FACE_IMAGE_SCORE_THRESHOLD', '0.8'))
-VIDEO_SCORE_THRESHOLD = float(os.environ.get('FACE_VIDEO_SCORE_THRESHOLD', '0.7'))
+VIDEO_SCORE_THRESHOLD = float(os.environ.get('FACE_VIDEO_SCORE_THRESHOLD', '0.8'))
 # 相机内嵌 JPEG 预览的短边低于该值时不可信，回退 RAW 全解码。
 MIN_PREVIEW_SIDE = 600
 
@@ -78,7 +88,7 @@ def read_image(path: Path):
             raise
         except Exception as exc:
             raise PipelineError('unreadable', f'RAW 解码失败: {exc}') from exc
-    image = cv2.imread(str(path), cv2.IMREAD_COLOR)
+    image = imread_bgr(path)
     if image is None:
         raise PipelineError('unreadable', '图片无法读取或格式不受支持')
     return image, 'file'
@@ -115,11 +125,12 @@ def _empty_filter_stats():
     }
 
 
-def _face_quality(frame, face, original_size=None, scale=1.0):
+def _face_quality(frame, face, original_size=None, scale=1.0, video=False):
     """计算脸框大小和局部清晰度；调用方先按尺寸过滤，再做特征提取。
     frame 是检测图（可能被缩放），original_size 是原图尺寸，用于保持“按原图比例过滤路人”的口径不变。
     注意：actual_width/actual_height 是检测图上的像素，门槛算出来是原图像素，必须乘 scale 换算到同一坐标系，
-    否则 5312×3984 的照片缩到 1600 后，等于要求原图脸高 ≥ 短边 8.3%（约 330px），远景人脸会被整批误杀。"""
+    否则 5312×3984 的照片缩到 1600 后，等于要求原图脸高 ≥ 短边 8.3%（约 330px），远景人脸会被整批误杀。
+    视频单独用一套更高的下限（VIDEO_MIN_FACE_SIDE_PX / VIDEO_MIN_SHARPNESS）。"""
     height, width = frame.shape[:2]
     x, y, box_width, box_height = [float(value) for value in face[:4]]
     left = max(0, int(round(x)))
@@ -130,7 +141,8 @@ def _face_quality(frame, face, original_size=None, scale=1.0):
     actual_height = max(0, bottom - top)
     min_side = min(actual_width, actual_height)
     src_w, src_h = original_size or (width, height)
-    required_min_side = max(MIN_FACE_SIDE_PX, min(src_w, src_h) * MIN_FACE_SIDE_RATIO)
+    floor_px = VIDEO_MIN_FACE_SIDE_PX if video else MIN_FACE_SIDE_PX
+    required_min_side = max(floor_px, min(src_w, src_h) * MIN_FACE_SIDE_RATIO)
     required_in_frame = required_min_side * scale
     quality = {
         'width': actual_width,
@@ -147,7 +159,7 @@ def _face_quality(frame, face, original_size=None, scale=1.0):
     # 因为极小脸的方差受采样噪声影响很大。
     sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var()) if gray.size else 0.0
     quality['sharpness'] = round(sharpness, 3)
-    if sharpness < MIN_SHARPNESS:
+    if sharpness < (VIDEO_MIN_SHARPNESS if video else MIN_SHARPNESS):
         return quality, 'blurry'
     return quality, None
 
@@ -175,7 +187,7 @@ def crop_face_score(detector, frame, face):
     return float(max(float(row[-1]) for row in detected))
 
 
-def detect(frame, detector, recognizer, frame_index=None, time_ms=None, scale=1.0, original_size=None):
+def detect(frame, detector, recognizer, frame_index=None, time_ms=None, scale=1.0, original_size=None, video=False):
     height, width = frame.shape[:2]
     detector.setInputSize((width, height))
     _, detected = detector.detect(frame)
@@ -185,7 +197,7 @@ def detect(frame, detector, recognizer, frame_index=None, time_ms=None, scale=1.
         return output, filter_stats
     for face in detected:
         filter_stats['detected'] += 1
-        quality, filtered_reason = _face_quality(frame, face, original_size or (height, width), scale)
+        quality, filtered_reason = _face_quality(frame, face, original_size or (height, width), scale, video=video)
         if filtered_reason:
             filter_stats['filtered'] += 1
             filter_stats['filteredSmall' if filtered_reason == 'small' else 'filteredBlurry'] += 1
@@ -195,6 +207,8 @@ def detect(frame, detector, recognizer, frame_index=None, time_ms=None, scale=1.
         gate_side = min(quality['minSide'], quality['width'], quality['height'])
         gate_score = crop_face_score(detector, frame, face)
         gate_limit = CROP_GATE_SCORE_SMALL if gate_side < CROP_GATE_SMALL_SIDE else CROP_GATE_SCORE
+        if video:
+            gate_limit = VIDEO_CROP_GATE_SCORE_SMALL if gate_side < CROP_GATE_SMALL_SIDE else VIDEO_CROP_GATE_SCORE
         if gate_score < gate_limit:
             filter_stats['filtered'] += 1
             filter_stats['filteredBlurry'] += 1
@@ -258,7 +272,7 @@ def analyze_video(path, detector, recognizer, max_frames, video_detector=None):
         time_ms = (index / fps * 1000.0) if fps > 0 else None
         original_size = frame.shape[:2]
         frame, scale = _resize_for_detection(frame)
-        sampled_faces, sampled_stats = detect(frame, detector, recognizer, index, time_ms, scale=scale, original_size=original_size)
+        sampled_faces, sampled_stats = detect(frame, detector, recognizer, index, time_ms, scale=scale, original_size=original_size, video=True)
         faces.extend(sampled_faces)
         for key, value in sampled_stats.items():
             filter_stats[key] += value
