@@ -77,6 +77,8 @@ const liveRecognition = new Map();
 // 同时跑不会缩短总时间，只会互相抢核，并让界面唯一的进度条在两个任务之间来回跳。
 // 这里统一串行：同一时刻只允许一个任务真正运行，后来的排队，等前一个结束自动开始。
 const HEAVY_JOB_LABELS = { recognize: '人物识别', category: '智能分类', duplicate: '重复扫描', resolution: '读取分辨率', 'video-supplement': '视频补全' };
+// running 任务长时间无进度（素材超时漏网时）判定僵死，自动结束并释放槽位，避免按钮永久“识别中”。
+const JOB_IDLE_TIMEOUT_MS = Number(process.env.SGY_JOB_IDLE_TIMEOUT_MS || 180000);
 let runningJobId = null;
 let jobSeq = 0;
 
@@ -102,6 +104,7 @@ function launchJob(job) {
   job.status = 'running';
   job.queuedAt = job.queuedAt || null;
   job.startedAt = job.startedAt || new Date().toISOString();
+  job.lastProgressAt = Date.now();
   apiLog(`  queue: start ${jobLabel(job)} job=${job.id} source=${job.sourceId}\n`);
   Promise.resolve()
     .then(() => job.start())
@@ -138,6 +141,24 @@ function pumpJobs() {
   const next = queuedJobs()[0];
   if (next) launchJob(next);
 }
+
+// 僵死兜底：running 任务长时间不推进（素材超时也没兜住），自动结束并释放槽位，避免按钮永久“识别中”。
+function reapStaleJobs() {
+  const now = Date.now();
+  for (const job of jobs.values()) {
+    if (job.status !== 'running') continue;
+    const last = job.lastProgressAt || (job.startedAt ? Date.parse(job.startedAt) : now);
+    if (Number.isNaN(last) || now - last < JOB_IDLE_TIMEOUT_MS) continue;
+    job.status = 'failed';
+    job.error = '任务长时间无响应，已自动结束';
+    job.message = '任务长时间无响应，已自动结束';
+    job.finishedAt = new Date().toISOString();
+    if (runningJobId === job.id) runningJobId = null;
+  }
+  pumpJobs();
+}
+const reapTimer = setInterval(() => reapStaleJobs(), 30000);
+if (reapTimer.unref) reapTimer.unref();
 
 // 入队并尝试启动。已经有任务在跑就排队，返回排队信息给前端提示。
 function enqueueJob(job, start) {
@@ -2584,6 +2605,7 @@ async function runRecognitionJob(job, candidates, includeFolders, options = {}) 
         // 上次已经算过且文件没变：直接复用，不占推理 worker。
         facesByIndex.set(index, { faces: prior.faces || [], filterStats: prior.fs || emptyFilterStats() });
         job.processed += 1;
+        job.lastProgressAt = Date.now();
         job.reused = Number(job.reused || 0) + 1;
         processedIds.add(asset.id);
         if (job.processed % 5 === 0 || job.processed === job.total) jobs.set(job.id, job);
@@ -2594,6 +2616,7 @@ async function runRecognitionJob(job, candidates, includeFolders, options = {}) 
       if (job.cancelled) break;
       await applyHumanGate(asset, result);
       job.processed += 1;
+      job.lastProgressAt = Date.now();
       processedIds.add(asset.id);
       if (result.state === 'ok') {
         facesByIndex.set(index, { faces: result.faces || [], filterStats: result.filterStats });

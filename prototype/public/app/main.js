@@ -2893,45 +2893,54 @@
   }
   async function pollJob(jobId) {
     currentJob = jobId; updateRecognizeButton(true);
-    for (;;) {
-      const job = await readJson(await fetch(`/api/jobs/${encodeURIComponent(jobId)}`));
-      // 进度只回写到任务所属的文件源：切到别的库时条子清零、状态栏不跟着报，
-      // 但轮询继续跑（切回该库的下一次循环会自动接着显示），完成时也照样把结果写进库。
-      const jobSource = job.sourceId || currentJobSource || null;
-      currentJobSource = jobSource;
-      const visible = !jobSource || !activeSource || jobSource === activeSource;
-      const total = Number(job.total || job.totalCount || 0), done = Number(job.completed || job.processed || 0);
-      if (visible) {
-        syncRecogLive(job);
-        paintJobProgress(jobId, total ? done / total * 100 : (job.progress ?? 0), job.status === 'queued' ? (job.message || '排队中，等待前面的任务结束') : (job.message || `人物识别中：${done}${total ? ` / ${total}` : ''}，当前文件 ${job.current || ''}`), jobSource);
-      } else if (progressOwner === jobId) {
-        setProgress(0);
-      }
-      if (job.status === 'completed' || job.status === 'done' || job.state === 'completed') {
-        releaseJobProgress(jobId); if (visible) clearRecogLive();
-        if (job.db) db = {...db, ...job.db}; else if (job.people) db.people = job.people;
-        const sourceId = job.sourceId || activeSource, sourcePeople = sourceId ? (db.people || []).filter(person => person.sourceId === sourceId) : (db.people || []), run = job.recognitionRun || {sourceId, status:'completed', faces:job.faces ?? job.faceCount ?? 0, total, processed:done, filterStats:job.filterStats || {}, peopleCount:(job.people || sourcePeople).length, finishedAt:job.finishedAt || new Date().toISOString()};
-        if (sourceId) db.recognitionRuns = {...(db.recognitionRuns || {}), [sourceId]: run};
-        updateRecognizeButton(false); currentJob = null;
-        if (!visible) { render(); return; }
-        setProgress(100);
-        if (job.kind === 'video-supplement') {
-          const summary = job.summary || {};
-          setStatus(`视频补全完成：处理 ${summary.videos ?? total} 个视频，新增 ${summary.created ?? 0} 组，${summary.joined ?? 0} 组并入现有人物`);
-          toast(`视频补全完成：新增 ${summary.created ?? 0} 组，并入 ${summary.joined ?? 0} 组`);
-          setView('people'); render(); return;
+    try {
+      for (;;) {
+        const job = await readJson(await fetch(`/api/jobs/${encodeURIComponent(jobId)}`));
+        // 进度只回写到任务所属的文件源：切到别的库时条子清零、状态栏不跟着报，
+        // 但轮询继续跑（切回该库的下一次循环会自动接着显示），完成时也照样把结果写进库。
+        const jobSource = job.sourceId || currentJobSource || null;
+        currentJobSource = jobSource;
+        const visible = !jobSource || !activeSource || jobSource === activeSource;
+        const total = Number(job.total || job.totalCount || 0), done = Number(job.completed || job.processed || 0);
+        if (visible) {
+          syncRecogLive(job);
+          paintJobProgress(jobId, total ? done / total * 100 : (job.progress ?? 0), job.status === 'queued' ? (job.message || '排队中，等待前面的任务结束') : (job.message || `人物识别中：${done}${total ? ` / ${total}` : ''}，当前文件 ${job.current || ''}`), jobSource);
+        } else if (progressOwner === jobId) {
+          setProgress(0);
         }
-        const filtered = job.filterStats || {};
-        setStatus(`识别完成：保留 ${job.faces ?? job.faceCount ?? 0} 张人脸，过滤模糊 ${filtered.filteredBlurry ?? 0} 张、过小 ${filtered.filteredSmall ?? 0} 张，形成 ${(job.people || sourcePeople).length} 个候选分组（不是最终人数）`);
-        setView('people'); return;
+        if (job.status === 'completed' || job.status === 'done' || job.state === 'completed') {
+          releaseJobProgress(jobId); if (visible) clearRecogLive();
+          if (job.db) db = {...db, ...job.db}; else if (job.people) db.people = job.people;
+          const sourceId = job.sourceId || activeSource, sourcePeople = sourceId ? (db.people || []).filter(person => person.sourceId === sourceId) : (db.people || []), run = job.recognitionRun || {sourceId, status:'completed', faces:job.faces ?? job.faceCount ?? 0, total, processed:done, filterStats:job.filterStats || {}, peopleCount:(job.people || sourcePeople).length, finishedAt:job.finishedAt || new Date().toISOString()};
+          if (sourceId) db.recognitionRuns = {...(db.recognitionRuns || {}), [sourceId]: run};
+          updateRecognizeButton(false); currentJob = null;
+          if (!visible) { render(); return; }
+          setProgress(100);
+          if (job.kind === 'video-supplement') {
+            const summary = job.summary || {};
+            setStatus(`视频补全完成：处理 ${summary.videos ?? total} 个视频，新增 ${summary.created ?? 0} 组，${summary.joined ?? 0} 组并入现有人物`);
+            toast(`视频补全完成：新增 ${summary.created ?? 0} 组，并入 ${summary.joined ?? 0} 组`);
+            setView('people'); render(); return;
+          }
+          const filtered = job.filterStats || {};
+          setStatus(`识别完成：保留 ${job.faces ?? job.faceCount ?? 0} 张人脸，过滤模糊 ${filtered.filteredBlurry ?? 0} 张、过小 ${filtered.filteredSmall ?? 0} 张，形成 ${(job.people || sourcePeople).length} 个候选分组（不是最终人数）`);
+          setView('people'); return;
+        }
+        if (job.status === 'cancelled' || job.state === 'cancelled') {
+          releaseJobProgress(jobId); updateRecognizeButton(false); currentJob = null;
+          if (visible) { setProgress(0); setStatus(job.message || '识别已取消'); }
+          return;
+        }
+        if (job.status === 'failed' || job.state === 'failed' || job.error) {
+          releaseJobProgress(jobId); clearRecogLive(); updateRecognizeButton(false); currentJob = null;
+          throw new Error(job.error || job.message || '人物识别失败');
+        }
+        await new Promise(resolve => setTimeout(resolve, 700));
       }
-      if (job.status === 'cancelled' || job.state === 'cancelled') {
-        releaseJobProgress(jobId); updateRecognizeButton(false); currentJob = null;
-        if (visible) { setProgress(0); setStatus(job.message || '识别已取消'); }
-        return;
-      }
-      if (job.status === 'failed' || job.state === 'failed' || job.error) { releaseJobProgress(jobId); throw new Error(job.error || job.message || '人物识别失败'); }
-      await new Promise(resolve => setTimeout(resolve, 700));
+    } catch (error) {
+      // 任务 404/网络异常/失败：复位按钮与进度，不再无限轮询残留状态。
+      releaseJobProgress(jobId); clearRecogLive(); updateRecognizeButton(false); currentJob = null;
+      throw error;
     }
   }
   async function supplementVideos() {

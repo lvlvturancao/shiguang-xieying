@@ -31,6 +31,10 @@ const CACHE_MAX_BYTES = 60 * 1024 * 1024;
 const CACHE_MAX_ENTRIES = 20000;
 // 视频抽样帧数：12 帧在长视频上步长过大，容易错过正脸；16 帧覆盖率更好且成本可控。
 const VIDEO_FRAMES = 16;
+// 单素材推理超时兜底：解码挂死（如部分 rmvb/损坏视频 read 阻塞）时不让任务永久卡住。
+// 图片很快，视频给长一些；都可用环境变量覆盖。
+const ASSET_IMAGE_TIMEOUT_MS = Number(process.env.FACE_ASSET_IMAGE_TIMEOUT_MS || 15000);
+const ASSET_VIDEO_TIMEOUT_MS = Number(process.env.FACE_ASSET_VIDEO_TIMEOUT_MS || 90000);
 // 检测口径版本号：Python 端视频置信度/最小脸/清晰度门槛调整后递增，让旧缓存与旧台账失效。
 // 2026-12-17：视频检测分 0.7→0.8、最小脸 96px、清晰度 25、裁剪复检 0.90。
 const pipelineVersion = 'video-conf-0.8-q2-16f';
@@ -193,40 +197,52 @@ export class LocalInferenceProvider {
 
   // ---- 常驻 Python worker 池：每 worker 加载一次模型，通过 stdin/stdout JSON 行收发任务 ----
 
-  _startWorkers() {
-    if (this._workers.length) return;
-    for (let i = 0; i < WORKER_COUNT; i++) {
-      const proc = spawn(this.python, [this.script, '--worker'], { windowsHide: true, env: pythonEnvironment() });
-      const worker = { id: i, proc, pending: new Map(), buf: '' };
-      worker.proc.stdout.on('data', (chunk) => {
-        worker.buf += chunk.toString('utf8');
-        let idx;
-        while ((idx = worker.buf.indexOf('\n')) >= 0) {
-          const line = worker.buf.slice(0, idx);
-          worker.buf = worker.buf.slice(idx + 1);
-          if (!line.trim()) continue;
-          let msg;
-          try { msg = JSON.parse(line); } catch { continue; }
-          const entry = worker.pending.get(msg.id);
-          if (!entry) continue;
-          worker.pending.delete(msg.id);
-          if (entry.key && msg.result && msg.result.state === 'ok') {
-            this._cache.set(entry.key, msg.result);
-            this._scheduleCacheSave();
-          }
-          entry.resolve(msg.result);
+  _spawnWorker() {
+    const proc = spawn(this.python, [this.script, '--worker'], { windowsHide: true, env: pythonEnvironment() });
+    const worker = { id: this._workers.length, proc, pending: new Map(), buf: '' };
+    worker.proc.stdout.on('data', (chunk) => {
+      worker.buf += chunk.toString('utf8');
+      let idx;
+      while ((idx = worker.buf.indexOf('\n')) >= 0) {
+        const line = worker.buf.slice(0, idx);
+        worker.buf = worker.buf.slice(idx + 1);
+        if (!line.trim()) continue;
+        let msg;
+        try { msg = JSON.parse(line); } catch { continue; }
+        const entry = worker.pending.get(msg.id);
+        if (!entry) continue;
+        worker.pending.delete(msg.id);
+        if (entry.key && msg.result && msg.result.state === 'ok') {
+          this._cache.set(entry.key, msg.result);
+          this._scheduleCacheSave();
         }
-      });
-      worker.proc.stderr.on('data', () => { /* worker 诊断输出保留到默认 stderr，不阻塞 */ });
-      worker.proc.on('close', () => {
-        const failed = [...worker.pending.entries()];
-        worker.pending.clear();
-        for (const [, entry] of failed) entry.resolve({ state: 'error', faces: [], error: '识别 worker 意外退出' });
-        const index = this._workers.indexOf(worker);
-        if (index >= 0) this._workers.splice(index, 1);
-      });
-      this._workers.push(worker);
-    }
+        entry.resolve(msg.result);
+      }
+    });
+    worker.proc.stderr.on('data', () => { /* worker 诊断输出保留到默认 stderr，不阻塞 */ });
+    worker.proc.on('close', () => {
+      const failed = [...worker.pending.entries()];
+      worker.pending.clear();
+      for (const [, entry] of failed) entry.resolve({ state: 'error', faces: [], error: '识别 worker 意外退出' });
+      const index = this._workers.indexOf(worker);
+      if (index >= 0) this._workers.splice(index, 1);
+    });
+    this._workers.push(worker);
+    return worker;
+  }
+
+  _startWorkers() {
+    while (this._workers.length < WORKER_COUNT) this._spawnWorker();
+  }
+
+  // 素材超时判定 worker 已卡在解码上：摘掉并补一个新 worker，避免后续任务继续挂死在同一个进程。
+  _restartWorker(worker) {
+    const index = this._workers.indexOf(worker);
+    if (index >= 0) this._workers.splice(index, 1);
+    for (const [, entry] of worker.pending) entry.resolve({ state: 'error', faces: [], error: 'worker 已重启' });
+    worker.pending.clear();
+    try { worker.proc.kill(); } catch { /* 进程可能已退出，忽略 */ }
+    this._startWorkers();
   }
 
   _pickWorker() {
@@ -303,8 +319,17 @@ export class LocalInferenceProvider {
     this._startWorkers();
     const worker = this._pickWorker();
     const id = ++this._seq;
+    const isVideo = /\.(mp4|mov|mkv|avi|webm|m4v|wmv|m2ts|mts|ts|mpg|mpeg|flv|3gp|vob|rmvb|rm)$/i.test(file);
+    const timeoutMs = isVideo ? ASSET_VIDEO_TIMEOUT_MS : ASSET_IMAGE_TIMEOUT_MS;
     return new Promise((resolve) => {
-      worker.pending.set(id, { resolve, key });
+      let settled = false;
+      const finish = (result) => { if (settled) return; settled = true; clearTimeout(timer); resolve(result); };
+      const timer = setTimeout(() => {
+        // 超时基本可判定 worker 卡在解码上：回错误结果并重启该 worker，不让后续任务继续挂死。
+        finish({ state: 'error', faces: [], error: `素材处理超时（${Math.round(timeoutMs / 1000)}s），已跳过` });
+        this._restartWorker(worker);
+      }, timeoutMs);
+      worker.pending.set(id, { resolve: finish, key });
       worker.proc.stdin.write(JSON.stringify({ id, path: file, maxVideoFrames: options.maxVideoFrames || VIDEO_FRAMES }) + '\n');
     });
   }
