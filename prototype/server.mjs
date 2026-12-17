@@ -2371,6 +2371,8 @@ function clusterOptionsFor(faces) {
       collapseTopFaces: 3,
       mergeMinFaces: 2,
       mergeQuorum: Number(process.env.FACE_CLUSTER_MERGE_QUORUM || 0.5),
+      // 混在照片源里的视频单元同样需要厚组多单元认可，避免跨视频路人串成大组；图片单元不受此限。
+      videoSupport: Number(process.env.FACE_CLUSTER_VIDEO_SUPPORT || 2),
     };
   }
   // 短视频源实测：原口径 61% 的分组里混着相似度 <0.35 的陌生人。收紧到 0.55/0.60，
