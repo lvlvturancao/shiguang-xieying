@@ -2355,20 +2355,22 @@ function createLedgerWriter(sourceId) {
   };
 }
 
-// 聚类口径：视频占多数的文件源（如短视频库）走严格模式，照片库维持原口径，避免照片分组被过度拆散。
+// 聚类口径：视频占多数的文件源（如短视频库）走严格模式；照片源在原门槛上小幅收紧，
+// 并补二次合并的多数代表脸校验，避免两张相似脸并组后滚成跨文件夹的混合大组。
 function clusterOptionsFor(faces) {
   const total = faces.length || 1;
   const videoFaces = faces.filter((face) => face.assetType === 'video').length;
   const videoHeavy = videoFaces / total >= 0.5;
   if (!videoHeavy) {
     return {
-      threshold: Number(process.env.FACE_CLUSTER_THRESHOLD || 0.5),
-      mergeThreshold: Number(process.env.FACE_CLUSTER_MERGE || 0.52),
+      threshold: Number(process.env.FACE_CLUSTER_THRESHOLD || 0.52),
+      mergeThreshold: Number(process.env.FACE_CLUSTER_MERGE || 0.55),
       folderBonus: Number(process.env.FACE_CLUSTER_FOLDER_BONUS || 0),
       collapseByAsset: true,
       collapseThreshold: Number(process.env.FACE_CLUSTER_COLLAPSE || 0.45),
       collapseTopFaces: 3,
-      mergeMinFaces: 1,
+      mergeMinFaces: 2,
+      mergeQuorum: Number(process.env.FACE_CLUSTER_MERGE_QUORUM || 0.5),
     };
   }
   // 短视频源实测：原口径 61% 的分组里混着相似度 <0.35 的陌生人。收紧到 0.55/0.60，
