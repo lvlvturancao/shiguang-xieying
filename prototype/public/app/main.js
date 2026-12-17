@@ -3387,14 +3387,17 @@
       if (input == null) return;
       finalName = input.trim();
     }
+    setSyncBusy('正在合并人物分组…');
     try {
       const result = await readJson(await fetch('/api/people/merge', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sourceId: a.sourceId, targetPersonId: a.id, mergeIds: [a.id, b.id], name: finalName || '' }) }));
       if (Array.isArray(result.people) && Array.isArray(result.sources)) db = { ...db, ...result }; else { db.people = result.people || db.people; db.organizationFolders = result.organizationFolders || db.organizationFolders || []; }
       mergeSuggestLoadedFor = '';
-      setStatus(`已合并为「${finalName || '待确认人物'}」`);
-      await loadMergeSuggestions(true);
+      // 先把合并结果渲染出来；疑似推荐后台再算，不阻塞本次合并完成。
       if (view === 'people' && !personDetail) renderPeople();
+      setStatus(`已合并为「${finalName || '待确认人物'}」`);
+      loadMergeSuggestions(true);
     } catch (error) { setStatus(`合并失败：${error.message}`, 'error'); }
+    finally { clearSyncBusy(); }
   }
   async function mergeSelectedPeople() {
     if (syncBusyBlock()) return;
@@ -3417,14 +3420,16 @@
       if (input == null) return;
       finalName = input.trim();
     }
+    setSyncBusy(`正在合并 ${people.length} 个人物分组…`);
     try {
       const result = await readJson(await fetch('/api/people/merge', {method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify({sourceId, targetPersonId: target.id, mergeIds: people.map(p => p.id), name: finalName || ''})}));
       if (Array.isArray(result.people) && Array.isArray(result.sources)) db = {...db, ...result}; else { db.people = result.people || db.people; db.organizationFolders = result.organizationFolders || db.organizationFolders || []; }
       selectedMergePeople.clear(); personSelectMode = false;
       activePerson = null; activeFolder = null;
-      setStatus(`已合并为「${finalName || '待确认人物'}」（共 ${totalFaces} 张人脸）`);
       render();
+      setStatus(`已合并为「${finalName || '待确认人物'}」（共 ${totalFaces} 张人脸）`);
     } catch (error) { setStatus(`合并失败：${error.message}`, 'error'); }
+    finally { clearSyncBusy(); }
   }
   async function organizeAllPeople() {
     if (syncBusyBlock()) return;
