@@ -1,0 +1,79 @@
+import { cosine } from './pure.mjs';
+
+function unitVector(vector) {
+  if (!Array.isArray(vector) || !vector.length) return null;
+  let sum = 0;
+  for (const value of vector) sum += value * value;
+  const length = Math.sqrt(sum);
+  return length ? vector.map((value) => value / length) : null;
+}
+
+function mergeCentroid(a, aCount, b, bCount) {
+  if (!a) return b;
+  if (!b) return a;
+  const wa = Math.max(0, Number(aCount) || 0), wb = Math.max(0, Number(bCount) || 0);
+  const total = wa + wb;
+  if (!total) return a;
+  const merged = a.map((value, index) => value * (wa / total) + (b[index] ?? 0) * (wb / total));
+  return unitVector(merged) || a;
+}
+
+// 人工干预过的分组：用户命名过或手动合并过。全量重跑也保留为锚点，不被自动聚类拆散。
+function isAnchorPerson(person) {
+  return Boolean(person) && ((person.name && !/^待确认人物\s*\d+$/.test(person.name)) || (Array.isArray(person.mergedIds) && person.mergedIds.length > 0));
+}
+
+/**
+ * 把本轮聚类结果 groups 挂到现有分组 previous 上。
+ * - incremental：现有分组全部保留，新脸并入最相似的组，并不上就新建。
+ * - full：同样以现有分组为锚点回灌；本次没被新聚类接上的旧分组，只有人工锚点保留，自动旧壳以新聚类为准丢弃。
+ */
+export function composePeopleFromGroups(groups, { mode, previous = [], sourceId, includeFolders }) {
+  const joinThreshold = Number(process.env.FACE_CLUSTER_JOIN || 0.5);
+  const kept = previous.map((person) => ({ ...person, _matched: false }));
+  let nextIndex = kept.reduce((max, person) => {
+    const matched = /-person-(\d+)$/.exec(String(person.id || ''));
+    return matched ? Math.max(max, Number(matched[1])) : max;
+  }, 0);
+  let joined = 0, created = 0;
+  for (const group of groups) {
+    const centroid = unitVector(group.centroid);
+    let best = null, bestScore = -1;
+    for (const person of kept) {
+      if (!person.centroid) continue;
+      const score = cosine(person.centroid, group.centroid);
+      if (score > bestScore) { bestScore = score; best = person; }
+    }
+    if (best && bestScore >= joinThreshold) {
+      const gained = group.faces.map(({ embedding, ...face }) => face);
+      best.hits = [...(best.hits || []), ...gained];
+      best.assetIds = [...new Set([...(best.assetIds || []), ...group.faces.map((face) => face.assetId)])];
+      if (includeFolders) best.folders = [...new Set([...(best.folders || []), ...group.faces.map((face) => face.folder)])];
+      best.faceCount = best.hits.length;
+      best.centroid = mergeCentroid(best.centroid, best.faceCount - gained.length, centroid, gained.length);
+      best._matched = true;
+      joined += 1;
+    } else {
+      nextIndex += 1;
+      created += 1;
+      kept.push({
+        id: `${sourceId}-person-${nextIndex}`,
+        name: `待确认人物 ${nextIndex}`,
+        sourceId,
+        faceCount: group.faces.length,
+        assetIds: [...new Set(group.faces.map((face) => face.assetId))],
+        folders: includeFolders ? [...new Set(group.faces.map((face) => face.folder))] : [],
+        hits: group.faces.map(({ embedding, ...face }) => face),
+        centroid: group.centroid,
+        representativeAssetId: group.faces[0]?.assetId,
+        representativePath: group.faces[0]?.path,
+        representativeBox: group.faces[0]?.box,
+        representativeFrameIndex: group.faces[0]?.frameIndex,
+        _matched: true,
+      });
+    }
+  }
+  const result = mode === 'full' ? kept.filter((person) => person._matched || isAnchorPerson(person)) : kept;
+  for (const person of result) delete person._matched;
+  return { people: result, joined, created };
+}

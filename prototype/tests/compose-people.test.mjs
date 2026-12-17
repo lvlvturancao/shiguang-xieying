@@ -1,0 +1,68 @@
+// 人物分组挂载纯逻辑单测（node:test）。
+// 只喂构造向量与人脸记录，不加载 ONNX、不调 Python worker、不扫素材库。
+// 运行：node --test prototype/tests/compose-people.test.mjs
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { composePeopleFromGroups } from '../lib/compose-people.mjs';
+
+// 构造一个聚类簇：centroid 为单位向量，faces 带素材归属。
+function grp(centroid, assetIds, folder = 'f') {
+  return {
+    centroid,
+    faces: assetIds.map((id) => ({ assetId: id, folder, box: [0, 0, 1, 1], frameIndex: 0 })),
+  };
+}
+
+function person(id, name, centroid, assetIds, mergedIds) {
+  return {
+    id, name, sourceId: 's1', centroid, assetIds,
+    folders: ['f'], hits: assetIds.map((assetId) => ({ assetId, box: [0, 0, 1, 1], frameIndex: 0 })),
+    faceCount: assetIds.length, mergedIds: mergedIds || [],
+  };
+}
+
+test('全量重跑：相似新簇并入人工锚点，保留其命名与归属', () => {
+  const previous = [
+    person('p1', '张三', [1, 0, 0], ['a1'], ['old-1']), // 人工锚点
+    person('p2', '待确认人物 2', [0, 1, 0], ['b1']),  // 自动分组
+  ];
+  const groups = [grp([0.99, 0.01, 0], ['a2'])];
+  const { people, joined } = composePeopleFromGroups(groups, { mode: 'full', previous, sourceId: 's1' });
+  assert.equal(joined, 1);
+  assert.equal(people.length, 1); // 未接上的自动旧壳被丢弃
+  const anchor = people.find((p) => p.id === 'p1');
+  assert.ok(anchor, '人工锚点应保留');
+  assert.equal(anchor.name, '张三');
+  assert.deepEqual(anchor.mergedIds, ['old-1']);
+  assert.ok(anchor.assetIds.includes('a1') && anchor.assetIds.includes('a2'));
+});
+
+test('全量重跑：本次没接上的人工锚点仍保留，不被自动聚类拆散', () => {
+  const previous = [person('p1', '张三', [1, 0, 0], ['a1'], ['old-1'])];
+  const groups = [grp([0, 1, 0], ['z1'])]; // 与锚点正交，接不上
+  const { people } = composePeopleFromGroups(groups, { mode: 'full', previous, sourceId: 's1' });
+  assert.equal(people.length, 2); // 锚点保留 + 新建簇
+  const anchor = people.find((p) => p.id === 'p1');
+  assert.ok(anchor && anchor.name === '张三');
+  assert.ok(people.some((p) => p.assetIds.includes('z1')));
+});
+
+test('增量模式：现有分组全部保留，新脸并入最相似的组', () => {
+  const previous = [
+    person('p1', '张三', [1, 0, 0], ['a1']),
+    person('p2', '待确认人物 2', [0, 1, 0], ['b1']),
+  ];
+  const groups = [grp([0.99, 0.01, 0], ['a2'])];
+  const { people } = composePeopleFromGroups(groups, { mode: 'incremental', previous, sourceId: 's1' });
+  assert.equal(people.length, 2); // 增量不清旧壳
+  assert.ok(people.some((p) => p.id === 'p2'));
+  assert.ok(people.find((p) => p.id === 'p1').assetIds.includes('a2'));
+});
+
+test('无前序分组时，全量与增量都正常新建簇', () => {
+  const groups = [grp([1, 0, 0], ['x1']), grp([0, 1, 0], ['y1'])];
+  const full = composePeopleFromGroups(groups, { mode: 'full', previous: [], sourceId: 's1' });
+  const inc = composePeopleFromGroups(groups, { mode: 'incremental', previous: [], sourceId: 's1' });
+  assert.equal(full.people.length, 2);
+  assert.equal(inc.people.length, 2);
+});

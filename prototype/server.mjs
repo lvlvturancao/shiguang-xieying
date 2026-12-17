@@ -12,6 +12,7 @@ import { spawn, execFile, execFileSync } from 'node:child_process';
 import { LocalInferenceProvider, pythonEnvironment, prototypeRoot } from './inference-provider.mjs';
 import { clusterFaces } from './face-cluster.mjs';
 import { pruneCacheDir } from './cache-prune.mjs';
+import { composePeopleFromGroups } from './lib/compose-people.mjs';
 import {
   compareVersion, id, typeOf, isWithin, cosine,
   faceQualityWeight, personCentroidFromFaces, suggestionScore,
@@ -2286,24 +2287,6 @@ async function revealWithSystem(target) {
   });
 }
 
-function unitVector(vector) {
-  if (!Array.isArray(vector) || !vector.length) return null;
-  let sum = 0;
-  for (const value of vector) sum += value * value;
-  const length = Math.sqrt(sum);
-  return length ? vector.map((value) => value / length) : null;
-}
-
-function mergeCentroid(a, aCount, b, bCount) {
-  if (!a) return b;
-  if (!b) return a;
-  const wa = Math.max(0, Number(aCount) || 0), wb = Math.max(0, Number(bCount) || 0);
-  const total = wa + wb;
-  if (!total) return a;
-  const merged = a.map((value, index) => value * (wa / total) + (b[index] ?? 0) * (wb / total));
-  return unitVector(merged) || a;
-}
-
 // ---------- 识别断点续跑 ----------
 // 以前分析结果只存在内存里，进程一退（关窗口、崩溃、重启）整段识别就白跑。
 // 这里把每张素材的人脸结果按文件源追加到 data/recognition/<sourceId>.jsonl：
@@ -2370,71 +2353,6 @@ function createLedgerWriter(sourceId) {
       } catch (error) { apiLog(`  recognition-ledger: 整理失败 ${error.message}\n`); }
     },
   };
-}
-
-// 把聚类结果组装成人物对象（全量重建 / 增量并入两种口径），识别中途的实时结果也走这里，保证预览就是最终结构。
-function composePeopleFromGroups(groups, { mode, previous = [], sourceId, includeFolders }) {
-  if (mode !== 'incremental') {
-    const people = groups.map((group, index) => ({
-      id: `${sourceId}-person-${index + 1}`,
-      name: `待确认人物 ${index + 1}`,
-      sourceId,
-      faceCount: group.faces.length,
-      assetIds: [...new Set(group.faces.map((face) => face.assetId))],
-      folders: includeFolders ? [...new Set(group.faces.map((face) => face.folder))] : [],
-      hits: group.faces.map(({ embedding, ...face }) => face),
-      centroid: group.centroid,
-      representativeAssetId: group.faces[0]?.assetId,
-      representativePath: group.faces[0]?.path,
-      representativeBox: group.faces[0]?.box,
-      representativeFrameIndex: group.faces[0]?.frameIndex,
-    }));
-    return { people, joined: 0, created: people.length };
-  }
-  // 增量：新脸先自己聚成组，再按质心相似度并入现有人物；并不上就新增一组。
-  const joinThreshold = Number(process.env.FACE_CLUSTER_JOIN || 0.5);
-  const kept = previous.map((person) => ({ ...person }));
-  let nextIndex = kept.reduce((max, person) => {
-    const matched = /-person-(\d+)$/.exec(String(person.id || ''));
-    return matched ? Math.max(max, Number(matched[1])) : max;
-  }, 0);
-  let joined = 0, created = 0;
-  for (const group of groups) {
-    const centroid = unitVector(group.centroid);
-    let best = null, bestScore = -1;
-    for (const person of kept) {
-      if (!person.centroid) continue;
-      const score = cosine(person.centroid, group.centroid);
-      if (score > bestScore) { bestScore = score; best = person; }
-    }
-    if (best && bestScore >= joinThreshold) {
-      const gained = group.faces.map(({ embedding, ...face }) => face);
-      best.hits = [...(best.hits || []), ...gained];
-      best.assetIds = [...new Set([...(best.assetIds || []), ...group.faces.map((face) => face.assetId)])];
-      if (includeFolders) best.folders = [...new Set([...(best.folders || []), ...group.faces.map((face) => face.folder)])];
-      best.faceCount = best.hits.length;
-      best.centroid = mergeCentroid(best.centroid, best.faceCount - gained.length, centroid, gained.length);
-      joined += 1;
-    } else {
-      nextIndex += 1;
-      created += 1;
-      kept.push({
-        id: `${sourceId}-person-${nextIndex}`,
-        name: `待确认人物 ${nextIndex}`,
-        sourceId,
-        faceCount: group.faces.length,
-        assetIds: [...new Set(group.faces.map((face) => face.assetId))],
-        folders: includeFolders ? [...new Set(group.faces.map((face) => face.folder))] : [],
-        hits: group.faces.map(({ embedding, ...face }) => face),
-        centroid: group.centroid,
-        representativeAssetId: group.faces[0]?.assetId,
-        representativePath: group.faces[0]?.path,
-        representativeBox: group.faces[0]?.box,
-        representativeFrameIndex: group.faces[0]?.frameIndex,
-      });
-    }
-  }
-  return { people: kept, joined, created };
 }
 
 // 聚类口径：视频占多数的文件源（如短视频库）走严格模式，照片库维持原口径，避免照片分组被过度拆散。
