@@ -3982,7 +3982,10 @@ const server = http.createServer(async (req, res) => {
       if (db.recognitionRuns?.[sourceId]) {
         db.recognitionRuns[sourceId] = { ...db.recognitionRuns[sourceId], peopleCount: (db.people || []).filter((item) => personBelongsToSource(item, sourceId, db.assets || [])).length, stale: true, staleReason: '人物已手动合并，建议重新执行人物识别以应用过滤规则' };
       }
-      await saveDb(db);
+      // 落盘放后台节流写：合并在内存改完即可返回。全库 42MB 序列化与网络盘写盘不阻塞本次交互，
+      // 进程退出前 beforeExit 会兜底同步写一次；这里先把 revision 顶掉，让索引缓存失效，下次拉取拿到合并后结果。
+      saveDb(db);
+      dbRevision += 1;
       apiLog(`  people/merge: source=${sourceId} target=${targetPersonId} merged=${toMerge.map((p) => p.id).join(',') || 'none'}\n`);
       return json(res, 200, { ...publicDb(db), merged: true, mergedPerson: merged });
     }

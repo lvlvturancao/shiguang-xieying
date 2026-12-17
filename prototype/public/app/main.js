@@ -3374,7 +3374,6 @@
   }
   function closeSuggestDialog() { $('suggestDialog').close(); suggestPair = null; suggestPairFaces = null; }
   async function mergePersonPair(aId, bId) {
-    if (syncBusyBlock()) return;
     const a = personRecords().find(p => p.id === aId), b = personRecords().find(p => p.id === bId);
     if (!a || !b) return;
     if (a.sourceId !== b.sourceId) { setStatus('只能合并同一个文件源里的分组', 'error'); return; }
@@ -3387,7 +3386,6 @@
       if (input == null) return;
       finalName = input.trim();
     }
-    setSyncBusy('正在合并人物分组…');
     try {
       const result = await readJson(await fetch('/api/people/merge', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sourceId: a.sourceId, targetPersonId: a.id, mergeIds: [a.id, b.id], name: finalName || '' }) }));
       if (Array.isArray(result.people) && Array.isArray(result.sources)) db = { ...db, ...result }; else { db.people = result.people || db.people; db.organizationFolders = result.organizationFolders || db.organizationFolders || []; }
@@ -3397,10 +3395,8 @@
       setStatus(`已合并为「${finalName || '待确认人物'}」`);
       loadMergeSuggestions(true);
     } catch (error) { setStatus(`合并失败：${error.message}`, 'error'); }
-    finally { clearSyncBusy(); }
   }
   async function mergeSelectedPeople() {
-    if (syncBusyBlock()) return;
     const people = personRecords().filter(p => personInSource(p) && selectedMergePeople.has(p.id));
     if (people.length < 2) { setStatus('至少勾选两个人物才能合并', 'error'); return; }
     const sourceId = people[0].sourceId;
@@ -3420,7 +3416,6 @@
       if (input == null) return;
       finalName = input.trim();
     }
-    setSyncBusy(`正在合并 ${people.length} 个人物分组…`);
     try {
       const result = await readJson(await fetch('/api/people/merge', {method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify({sourceId, targetPersonId: target.id, mergeIds: people.map(p => p.id), name: finalName || ''})}));
       if (Array.isArray(result.people) && Array.isArray(result.sources)) db = {...db, ...result}; else { db.people = result.people || db.people; db.organizationFolders = result.organizationFolders || db.organizationFolders || []; }
@@ -3428,8 +3423,8 @@
       activePerson = null; activeFolder = null;
       render();
       setStatus(`已合并为「${finalName || '待确认人物'}」（共 ${totalFaces} 张人脸）`);
+      loadMergeSuggestions(true);
     } catch (error) { setStatus(`合并失败：${error.message}`, 'error'); }
-    finally { clearSyncBusy(); }
   }
   async function organizeAllPeople() {
     if (syncBusyBlock()) return;
