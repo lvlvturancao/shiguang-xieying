@@ -171,7 +171,8 @@ function collapseByAsset(faces, options) {
         embedding: centroidOf(group.faces, options.collapseTopFaces),
         score: top.score,
         quality: top.quality,
-        assetId: key.startsWith('__solo_') ? null : key,
+        // 保留原始素材 id：图片单元虽由 solo 键聚合，但同框互斥要靠 assetId 比对，不能清成 null。
+        assetId: top.assetId ?? null,
         assetType: top.assetType,
         folder: top.folder,
         path: top.path,

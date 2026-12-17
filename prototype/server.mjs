@@ -12,6 +12,11 @@ import { spawn, execFile, execFileSync } from 'node:child_process';
 import { LocalInferenceProvider, pythonEnvironment, prototypeRoot } from './inference-provider.mjs';
 import { clusterFaces } from './face-cluster.mjs';
 import { pruneCacheDir } from './cache-prune.mjs';
+import {
+  compareVersion, id, typeOf, isWithin, cosine,
+  faceQualityWeight, personCentroidFromFaces, suggestionScore,
+  validateWindowsFileName, emptyFilterStats, mergeFilterStats,
+} from './lib/pure.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 // 用户数据目录：发行版由 main.cjs 通过 SGY_DATA_DIR 指向安装目录下的 data，开发时仍是 prototype/data
@@ -39,16 +44,6 @@ const UPDATE_RELEASES_PAGE = `https://github.com/${UPDATE_REPO}/releases/latest`
 const UPDATE_API = `https://api.github.com/repos/${UPDATE_REPO}/releases/latest`;
 const UPDATE_CACHE_MS = 6 * 60 * 60 * 1000;
 let updateCache = { at: 0, payload: null };
-
-function compareVersion(left, right) {
-  const parse = (value) => String(value || '').replace(/^v/i, '').split(/[.+-]/).map((part) => Number(part) || 0);
-  const a = parse(left); const b = parse(right);
-  for (let i = 0; i < Math.max(a.length, b.length); i += 1) {
-    const x = a[i] || 0; const y = b[i] || 0;
-    if (x !== y) return x > y ? 1 : -1;
-  }
-  return 0;
-}
 
 function fetchLatestRelease() {
   return new Promise((resolve, reject) => {
@@ -182,9 +177,7 @@ function queueSnapshot() {
 // 目录列举缓存：同一目录在 15 秒内重复展开/刷新直接命中，避免反复走 SMB 往返；任何写操作后清空。
 const folderListCache = new Map();
 const FOLDER_LIST_TTL_MS = 15000;
-const imageExt = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif', '.heic', '.heif', '.avif', '.tif', '.tiff', '.bmp', '.cr2', '.cr3', '.nef', '.arw', '.dng', '.raf', '.rw2', '.orf', '.pef', '.srw']);
 const rawExt = new Set(['.cr2', '.cr3', '.nef', '.arw', '.dng', '.raf', '.rw2', '.orf', '.pef', '.srw']);
-const videoExt = new Set(['.mp4', '.mov', '.mkv', '.avi', '.webm', '.m4v', '.wmv', '.m2ts', '.mts', '.ts', '.mpg', '.mpeg', '.flv', '.3gp', '.vob', '.rmvb', '.rm']);
 const previewTypes = { '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp', '.gif': 'image/gif', '.bmp': 'image/bmp', '.heic': 'image/heic', '.avif': 'image/avif', '.tif': 'image/tiff', '.tiff': 'image/tiff', '.mp4': 'video/mp4', '.mov': 'video/quicktime', '.webm': 'video/webm', '.m4v': 'video/mp4', '.wmv': 'video/x-ms-wmv' };
 
 let dbCache = null;
@@ -323,6 +316,37 @@ function foldersOfPerson(person, folderIndex) {
 // 「包含命中文件夹」：识别命中照片所在的那个文件夹整份算进该人物分组。
 // person.assetIds 仍然只存真正命中的媒体，文件夹只是在读取/下发和整理动作里展开，
 // 所以勾选与取消勾选随时可切换、可还原，不需要重跑识别。
+// 但整份展开必须要求「这个目录基本就是这个人」：目录里命中占比 ≥ 80% 才展开。
+// 早前无条件展开，一条命中就能把 37 个素材的混合目录整份算进来（实测短视频库
+// 79% 的展开量来自占比 <10% 的目录），分组因此塞满别人的视频。
+const FOLDER_INCLUDE_MIN_COVERAGE = (() => {
+  const raw = Number(process.env.SGY_FOLDER_COVERAGE || 0.8);
+  return Number.isFinite(raw) ? Math.min(1, Math.max(0.5, raw)) : 0.8;
+})();
+// 只有一条命中就整份展开，等于拿一张脸赌整个目录，也一并要求至少 2 条命中。
+const FOLDER_INCLUDE_MIN_HITS = (() => {
+  const raw = Number(process.env.SGY_FOLDER_MIN_HITS || 2);
+  return Number.isFinite(raw) ? Math.max(1, Math.round(raw)) : 2;
+})();
+function folderCoverageMap(person, scope) {
+  const map = new Map();
+  if (!person || !scope) return map;
+  const hits = new Map();
+  for (const assetId of person.assetIds || []) {
+    const folder = scope.folderIndex.get(assetId);
+    if (!folder) continue;
+    const key = `${person.sourceId}|${folder}`;
+    hits.set(key, (hits.get(key) || 0) + 1);
+  }
+  for (const [key, hit] of hits) {
+    const total = (scope.buckets.get(key) || []).length;
+    const coverage = total ? hit / total : 0;
+    // 文件源根目录不做整份展开/整体整理，避免一命中就吃掉整个库
+    const rootLevel = key.endsWith('|根目录');
+    map.set(key, { hit, total, coverage, eligible: !rootLevel && total > 0 && coverage >= FOLDER_INCLUDE_MIN_COVERAGE && hit >= FOLDER_INCLUDE_MIN_HITS });
+  }
+  return map;
+}
 function folderBuckets(assets) {
   const buckets = new Map();
   for (const asset of assets || []) {
@@ -347,8 +371,9 @@ function scopedAssetIds(person, scope) {
   const detected = person?.assetIds || [];
   if (!detected.length || !folderInclusionEnabled(person, scope)) return detected;
   const out = new Set(detected);
-  for (const folder of foldersOfPerson({ assetIds: detected, folders: person.folders }, scope.folderIndex)) {
-    const list = scope.buckets.get(`${person.sourceId}|${folder}`);
+  for (const [key, info] of folderCoverageMap(person, scope)) {
+    if (!info.eligible) continue;
+    const list = scope.buckets.get(key);
     if (!list) continue;
     for (const assetId of list) out.add(assetId);
   }
@@ -374,7 +399,10 @@ function publicDb(db) {
     // 开着「包含命中文件夹」时，下发的是“命中照片 + 所在文件夹里的其它媒体”，界面计数与选中范围都按这个来。
     const assetIds = scopedAssetIds(record, scope);
     const folderIncluded = folderInclusionEnabled(record, scope) && assetIds.length > (record.assetIds || []).length;
-    return { ...record, folders, assetIds, folderIncluded };
+    // 整份计入带进来的素材不是识别命中，前端标成「疑似非本人」，避免和真正命中的混在一起。
+    const hitIds = new Set(record.assetIds || []);
+    const folderExtras = folderIncluded ? assetIds.filter((assetId) => !hitIds.has(assetId)) : [];
+    return { ...record, folders, assetIds, folderIncluded, folderExtras };
   };
   return {
     ...rest,
@@ -393,9 +421,6 @@ function indexPayloads(db) {
   if (!indexCache.gzip) indexCache.gzip = gzipSync(indexCache.json);
   return indexCache;
 }
-function id(value) { return crypto.createHash('sha1').update(String(value)).digest('hex').slice(0, 16); }
-function typeOf(file) { const ext = path.extname(file).toLowerCase(); return imageExt.has(ext) ? 'image' : videoExt.has(ext) ? 'video' : null; }
-function isWithin(candidate, parent) { const c = path.resolve(candidate).toLowerCase(); const p = path.resolve(parent).toLowerCase(); return c === p || c.startsWith(`${p}${path.sep}`); }
 async function walk(dir, base, out, excludedPaths = []) {
   // 目录串行遍历、文件元数据并发读取：网络映射盘上逐个 stat 会有明显往返延迟，
   // 串行时 5000 个文件要一分多钟，并发后通常降到十几秒。
@@ -664,7 +689,6 @@ function pickFolder(description, initialPath) {
     });
   });
 }
-function cosine(a, b) { let dot = 0; let na = 0; let nb = 0; for (let i = 0; i < a.length; i += 1) { dot += a[i] * b[i]; na += a[i] * a[i]; nb += b[i] * b[i]; } return dot / (Math.sqrt(na * nb) || 1); }
 function assetFor(db, file) {
   if (!file || typeof file !== 'string') return null;
   const candidate = path.resolve(file);
@@ -967,17 +991,6 @@ async function isNetworkPath(target) {
   } catch { return false; }
 }
 
-function validateWindowsFileName(name) {
-  if (typeof name !== 'string') return '新文件名不能为空';
-  const trimmed = name.trim();
-  if (!trimmed) return '新文件名不能为空';
-  if (trimmed === '.' || trimmed === '..') return '新文件名无效';
-  if (trimmed !== path.basename(trimmed) || /[\\/]/.test(trimmed)) return '只能修改文件名，不能包含路径';
-  if (/^[\x00-\x1f]/.test(trimmed) || /[<>:"|?*\x00-\x1f]/.test(trimmed)) return '文件名包含 Windows 不允许的字符';
-  if (/[ .]$/.test(trimmed)) return '文件名不能以空格或句点结尾';
-  if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i.test(trimmed)) return '文件名是 Windows 保留名称';
-  return null;
-}
 
 async function resolveIndexedAsset(db, value) {
   const asset = value?.assetId ? (db.assets || []).find((item) => item.id === value.assetId) : assetFor(db, value?.path);
@@ -1143,14 +1156,6 @@ async function faceEmbeddingsByPath() {
   } catch { /* 缓存不可用时静默降级，只用质心分数 */ }
   return faceEmbeddingIndex;
 }
-function faceQualityWeight(face) {
-  // 与 face-cluster.mjs 的 qualityScore 同口径：脸越大、越清晰、检测分越高，越可信。
-  const quality = face?.quality || {};
-  const side = Number(quality.minSide || 0) || 1;
-  const sharpness = Number(quality.sharpness || 0);
-  const detector = Number(face?.score || 0.9);
-  return side * (1 + Math.log1p(Math.max(0, sharpness))) * (0.5 + detector);
-}
 function personFaceVectors(index, person, limit = 8) {
   // 只取每个分组里质量最高的若干张脸做代表：糊脸/小脸会把相似度整体拉低，
   // 之前取「检测分最高的 3 张」经常取到侧脸和远景，导致同一人被拆开。
@@ -1170,42 +1175,6 @@ function personFaceVectors(index, person, limit = 8) {
     return Number(quality.minSide || 0) >= 64 && Number(quality.sharpness || 0) >= 25;
   });
   return (solid.length ? solid : out).slice(0, limit);
-}
-function facePairScore(va, vb) {
-  if (!va.length || !vb.length) return null;
-  const all = [];
-  for (const x of va) for (const y of vb) all.push(cosine(x, y));
-  all.sort((x, y) => y - x);
-  const top = all.slice(0, Math.min(3, all.length));
-  return top.reduce((sum, value) => sum + value, 0) / top.length;
-}
-function personCentroidFromFaces(faces, fallback) {
-  if (!faces.length) return Array.isArray(fallback) ? fallback : null;
-  const dim = faces[0].embedding.length;
-  const sum = new Array(dim).fill(0);
-  for (const face of faces) for (let i = 0; i < dim; i += 1) sum[i] += face.embedding[i];
-  let norm = 0;
-  for (const value of sum) norm += value * value;
-  norm = Math.sqrt(norm) || 1;
-  return sum.map((value) => value / norm);
-}
-// 「疑似同一人」打分：与聚类同口径（质心分 or 代表脸 top3 均值取大），
-// 并额外返回真正贡献最高分的那一对脸，供界面直接展示，避免「分数和图对不上」。
-function suggestionScore(a, b) {
-  const repsA = a.reps.map((face) => face.embedding);
-  const repsB = b.reps.map((face) => face.embedding);
-  const centroid = cosine(a.centroid, b.centroid);
-  let best = { score: -2, faceA: null, faceB: null };
-  const cross = [];
-  for (const fa of a.reps) {
-    for (const fb of b.reps) {
-      const value = cosine(fa.embedding, fb.embedding);
-      cross.push(value);
-      if (value > best.score) best = { score: value, faceA: fa, faceB: fb };
-    }
-  }
-  const repScore = cross.length ? facePairScore(repsA, repsB) : -1;
-  return { score: Math.max(centroid, repScore), centroid, best };
 }
 function runPython(args, timeout = 120000) {
   return new Promise((resolve, reject) => {
@@ -1987,10 +1956,6 @@ function jobSnapshot(job) {
   };
 }
 
-function emptyFilterStats() {
-  return { detected: 0, accepted: 0, filtered: 0, filteredSmall: 0, filteredBlurry: 0, filteredNonHuman: 0, filteredIgnored: 0, embeddingErrors: 0 };
-}
-
 // 人脸检测只管“像不像脸”，雕像、蜡像、面具、画作里的脸同样会被检出来。
 // 这里再过一遍 CLIP 的真人判定，把非真人脸从候选里剔除；判定不可用时按“保留”处理。
 async function applyHumanGate(asset, result) {
@@ -2011,10 +1976,6 @@ async function applyHumanGate(asset, result) {
   return result;
 }
 
-function mergeFilterStats(target, source) {
-  for (const key of Object.keys(target)) target[key] += Number(source?.[key] || 0);
-  return target;
-}
 
 function personBelongsToSource(person, sourceId, assets) {
   if (person.sourceId === sourceId || (person.sourceIds || []).includes(sourceId)) return true;
@@ -3147,7 +3108,12 @@ function personFolderSummary(db, person) {
     const otherIds = new Set();
     for (const asset of bucket) for (const pid of owners.get(asset.id) || []) if (pid !== person.id && !ignoredPersonById.get(pid)) otherIds.add(pid);
     const otherNames = [...otherIds].map((pid) => (db.people || []).find((item) => item.id === pid)?.name || '待确认人物');
-    rows.push({ sourceId: group.sourceId, sourceLabel: source.label || source.path, folder: group.folder, displayName: group.folder === '.' ? '根目录' : group.folder, isRoot: group.folder === '.' || group.folder === '', hit: group.hit, total: bucket.length, others: otherNames.length, otherNames, canTransfer: group.folder !== '.' && group.folder !== '' });
+    const coverage = bucket.length ? group.hit / bucket.length : 0;
+    const rootLevel = group.folder === '.' || group.folder === '';
+    // 与「包含命中文件夹」展开同一口径：占比不到 80% 的目录不算这个人的目录，
+    // 既不整份计入，也不允许「整体整理」（否则会把整目录别人的素材搬走）。
+    const eligible = !rootLevel && coverage >= FOLDER_INCLUDE_MIN_COVERAGE && group.hit >= FOLDER_INCLUDE_MIN_HITS;
+    rows.push({ sourceId: group.sourceId, sourceLabel: source.label || source.path, folder: group.folder, displayName: group.folder === '.' ? '根目录' : group.folder, isRoot: rootLevel, hit: group.hit, total: bucket.length, coverage, eligible, others: otherNames.length, otherNames, canTransfer: eligible });
   }
   rows.sort((a, b) => b.total - a.total);
   return { personId: person.id, name: person.name || '待确认人物', faceCount: person.faceCount || 0, mediaCount: assets.length, folders: rows };

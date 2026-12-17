@@ -112,7 +112,8 @@ class FaceQualityFilterTests(unittest.TestCase):
 
         faces, stats = detect(frame, detector, recognizer)
 
-        self.assertEqual(detector.input_sizes[-1], (1600, 1000))
+        # 首帧按原图尺寸送检（不缩放）；末尾记录是 crop_face_score 二次送检的裁剪尺寸，故取首项。
+        self.assertEqual(detector.input_sizes[0], (1600, 1000))
         self.assertEqual(stats['detected'], 1)
         self.assertEqual(stats['accepted'], 1)
         self.assertEqual(faces[0]['quality']['width'], 48)
