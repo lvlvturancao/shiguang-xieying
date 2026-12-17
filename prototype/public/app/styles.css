@@ -651,6 +651,15 @@ select{font-size:12px;padding:6px 9px;border:1px solid var(--line);border-radius
     .card .thumb .badge.manual::before{background:#fff}
     .wthumb .badge.manual{position:absolute;left:6px;top:6px;background:var(--src);color:#fff;z-index:2}
     .wthumb .badge.manual::before{background:#fff}
+    /* 整份计入带进来的素材：不是识别命中，标成「疑似非本人」提醒复核 */
+    .card .thumb .badge.suspect{left:8px;right:auto;background:#a8601f;color:#fff}
+    .card .thumb .badge.suspect::before{background:#fff}
+    .card.suspect .thumb img{opacity:.72}
+    .card.suspect .thumb{border-color:#d8b489}
+    .bcell .thumb .badge.suspect,.wthumb .badge.suspect{position:absolute;left:6px;top:6px;background:#a8601f;color:#fff;z-index:3;font-size:10.5px;line-height:1;padding:3px 5px;border-radius:4px;font-weight:600}
+    .bcell.suspect .thumb img,.wcell.suspect .wthumb img{opacity:.72}
+    .bcell.suspect .thumb,.wcell.suspect .wthumb{border-color:#d8b489}
+    .chip.warn{background:#f6e5cd;color:#8a4a13;border:1px solid #e3c49c}
     .bmenu .mlabel{padding:5px 10px 4px;font-size:11px;color:var(--ink-2);letter-spacing:.2px}
     .bmenu .mcat{display:grid;grid-template-columns:1fr 1fr;gap:2px;padding:0 2px 2px}
     .bmenu .mcat button{padding:6px 8px;font-size:12px;white-space:nowrap}

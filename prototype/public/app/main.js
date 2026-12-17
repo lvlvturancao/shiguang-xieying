@@ -331,7 +331,7 @@
     $('crumbFolder').dataset.detail = personDetail ? '1' : '';
   }
   // 「包含命中文件夹」是文件源级选项：不同相册的存放习惯不同（有的按人物分文件夹，有的按日期）。
-  const FOLDER_OPT_TIP = '适用于按人物分好文件夹的相册（例如「爸爸」「妈妈」各一个文件夹）。开启后，识别到某人时，这张照片所在的文件夹会整份算进这个人物分组——文件夹里的其它照片、视频也会一起出现并计入张数，移动、复制、一键整理都按整份文件夹走。勾选/取消勾选立即生效，不需要重跑识别；文件夹里混着别人的照片时也会被算进来，所以只有按人物分文件夹存放时才适合开启。关闭后只按真正命中人脸的照片归类。';
+  const FOLDER_OPT_TIP = '适用于按人物分好文件夹的相册（例如「爸爸」「妈妈」各一个文件夹）。开启后，识别到某人时，这个人在该文件夹里命中占比 ≥80% 且至少 2 条时，文件夹才整份算进这个人物分组——文件夹里的其它照片、视频也会一起出现并计入张数，移动、复制、一键整理都按整份文件夹走；占比不够的目录（例如 37 个视频的混合目录只认出 1 条）只算真正命中的那几条，避免把整目录别人的素材并进来。勾选/取消勾选立即生效，不需要重跑识别。关闭后只按真正命中人脸的照片归类。';
   function renderSources() {
     const sources = (db.sources || []).filter(source => source.kind !== 'organized-category');
     $('sources').innerHTML = sources.length ? sources.map(source => {
@@ -568,7 +568,7 @@
     const key = `${folder.sourceId}|${folder.folder}`;
     const actions = folder.canTransfer
       ? `<div class="factions"><button class="btn" type="button" data-folder-transfer="${esc(key)}">整体整理</button><button class="btn" type="button" data-folder-photos="${esc(key)}">只看${personMediaWord()}</button></div>`
-      : `<div class="factions"><span class="pill miss">根目录仅支持按${personMediaWord()}</span></div>`;
+      : `<div class="factions">${folder.isRoot === false ? `<span class="pill miss">${folder.hit < 2 ? `仅命中 ${folder.hit} 条，需 ≥2 条` : `占比 ${pct}%，未达 80%`}</span>` : `<span class="pill miss">根目录仅支持按${personMediaWord()}</span>`}</div>`;
     return `<div class="frow">
       <div class="ficon">${folderIconSvg()}</div>
       <div class="fmain">
@@ -616,24 +616,27 @@
   }
   function personPhotoCell(asset) {
     const sel = personSel.has(`a:${asset.id}`), video = asset.type === 'video';
-    return `<article class="bcell${sel ? ' sel' : ''}" data-dpentry="${esc(asset.id)}" title="${esc(asset.fileName)}">
-      <div class="thumb"><span class="pick"><svg viewBox="0 0 12 12"><path d="M2 6.4 4.6 9 10 3.2"/></svg></span><img loading="lazy" src="${esc(mediaUrl('thumbnail', asset))}" alt="" onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'broken',textContent:'无预览'}))">${video ? '<span class="tag">▶ 视频</span>' : ''}</div>
+    const suspect = isSuspectAsset(asset);
+    return `<article class="bcell${sel ? ' sel' : ''}${suspect ? ' suspect' : ''}" data-dpentry="${esc(asset.id)}" title="${esc(asset.fileName)}${suspect ? '（疑似非本人：同目录整份计入）' : ''}">
+      <div class="thumb"><span class="pick"><svg viewBox="0 0 12 12"><path d="M2 6.4 4.6 9 10 3.2"/></svg></span><img loading="lazy" src="${esc(mediaUrl('thumbnail', asset))}" alt="" onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'broken',textContent:'无预览'}))">${video ? '<span class="tag">▶ 视频</span>' : ''}${suspect ? '<span class="badge suspect">疑似非本人</span>' : ''}</div>
       <div class="meta"><div class="n">${esc(asset.fileName)}</div><div class="d"><span>${esc(folderTailOf(asset.folder))}</span><span>${fmtSize(asset.size)}</span></div></div>
     </article>`;
   }
   function personPhotoWallCell(asset) {
     const sel = personSel.has(`a:${asset.id}`), video = asset.type === 'video';
+    const suspect = isSuspectAsset(asset);
     const ratio = video ? '16 / 9' : '3 / 4';
-    return `<div class="wcell${sel ? ' sel' : ''}" data-dpentry="${esc(asset.id)}" title="${esc(asset.fileName)}">
-      <div class="wthumb" style="aspect-ratio:${ratio}"><span class="pick"><svg viewBox="0 0 12 12"><path d="M2 6.4 4.6 9 10 3.2"/></svg></span><img loading="lazy" src="${esc(mediaUrl('thumbnail', asset))}" alt="" onload="window.wallFit(this)" onerror="window.wallBroken(this)">${video ? '<span class="tag">▶ 视频</span>' : ''}</div>
+    return `<div class="wcell${sel ? ' sel' : ''}${suspect ? ' suspect' : ''}" data-dpentry="${esc(asset.id)}" title="${esc(asset.fileName)}${suspect ? '（疑似非本人：同目录整份计入）' : ''}">
+      <div class="wthumb" style="aspect-ratio:${ratio}"><span class="pick"><svg viewBox="0 0 12 12"><path d="M2 6.4 4.6 9 10 3.2"/></svg></span><img loading="lazy" src="${esc(mediaUrl('thumbnail', asset))}" alt="" onload="window.wallFit(this)" onerror="window.wallBroken(this)">${video ? '<span class="tag">▶ 视频</span>' : ''}${suspect ? '<span class="badge suspect">疑似非本人</span>' : ''}</div>
       <div class="wname"><span>${esc(asset.fileName)}</span><span class="wsub">${esc(folderTailOf(asset.folder))}</span></div>
     </div>`;
   }
   function personPhotoRow(asset) {
     const sel = personSel.has(`a:${asset.id}`), video = asset.type === 'video';
-    return `<tr class="${sel ? 'sel' : ''}" data-dpentry="${esc(asset.id)}">
+    const suspect = isSuspectAsset(asset);
+    return `<tr class="${sel ? 'sel' : ''}${suspect ? ' suspect' : ''}" data-dpentry="${esc(asset.id)}">
       <td style="width:38px"><span class="cbox"></span></td>
-      <td>${video ? '▶ ' : ''}${esc(asset.fileName)}</td>
+      <td>${video ? '▶ ' : ''}${esc(asset.fileName)}${suspect ? ' <span class="chip warn">疑似非本人</span>' : ''}</td>
       <td style="width:26%">${esc(folderTailOf(asset.folder))}</td>
       <td class="num" style="width:92px">${fmtSize(asset.size)}</td>
       <td class="num" style="width:108px">${fmtDate(asset.modifiedAt)}</td>
@@ -671,9 +674,12 @@
       const key = `${folder.sourceId}|${folder.folder}`;
       const sel = personSel.has(`d:${key}`);
       const sole = folder.others ? `<span class="pill shared">另有 ${folder.others} 个人物</span>` : '<span class="pill sole">只有本人</span>';
+      const missReason = folder.hit < 2 ? `仅命中 ${folder.hit} 条，需 ≥2 条` : `占比 ${pct}%，未达 80%`;
       const actions = folder.canTransfer
         ? `<button class="btn" type="button" data-folder-transfer="${esc(key)}">整体整理</button><button class="btn" type="button" data-folder-photos="${esc(key)}">只看${personMediaWord()}</button>`
-        : '<span class="pill miss">根目录仅支持按${personMediaWord()}</span>';
+        : folder.isRoot
+          ? `<span class="pill miss">根目录仅支持按${personMediaWord()}</span>`
+          : `<span class="pill miss">${missReason}，不整份计入</span><button class="btn" type="button" data-folder-photos="${esc(key)}">只看${personMediaWord()}</button>`;
       return `<tr class="${sel ? 'sel' : ''}" data-dfentry="${esc(key)}">
         <td><span class="cbox"></span></td>
         <td><div class="fname">${folderIconSvg()}<span class="nm" title="${esc(folder.folder === '.' ? '文件源根目录' : folder.folder)}">${esc(folder.folder === '.' ? '文件源根目录' : folderTailOf(folder.folder))}</span>${sole}</div><div class="fsub">${esc(folder.sourceLabel || '')} · ${esc(folder.folder === '.' ? '文件源根目录' : folder.folder)}</div></td>
@@ -1163,6 +1169,13 @@
   function entryPick(opts) { return opts.pick === false ? '' : '<span class="pick"><svg viewBox="0 0 24 24"><path d="M5 13l4 4L19 7"/></svg></span>'; }
   function entryManual(entry, opts) { return opts.manual && smartManualOf(entry.asset.id) ? '<span class="badge manual">手动</span>' : ''; }
 
+  // 「包含命中文件夹」整份计入时带进来的素材：同目录但未识别到本人，界面上标出来方便复核。
+  function isSuspectAsset(asset) {
+    if (!asset) return false;
+    const person = typeof activePersonObj === 'function' ? activePersonObj() : null;
+    return Boolean(person && (person.folderExtras || []).includes(asset.id));
+  }
+
   function browseCellHtml(entry, index, opts = {}) {
     const selected = opts.pick === false ? false : browseSel.has(entry.id);
     const attrs = entryAttr(entry, opts);
@@ -1178,9 +1191,10 @@
     }
     const asset = entry.asset; const people = entry.people || [];
     const manual = entryManual(entry, opts);
-    const title = opts.manual ? ` title="${esc(asset.fileName)}${manual ? '（手动分类）' : ''}"` : ` title="${esc(asset.fileName)}"`;
-    return `<div class="bcell ${selected ? 'sel' : ''}" ${attrs} draggable="true"${title}>
-      <div class="thumb"><img loading="lazy" src="${esc(mediaUrl('thumbnail', asset))}" alt="${esc(asset.fileName)}" onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'broken',textContent:'缩略图不可用'}))">${asset.type === 'video' ? '<span class="tag">▶ 视频</span>' : ''}${manual}${pick}</div>
+    const suspect = isSuspectAsset(asset);
+    const title = opts.manual ? ` title="${esc(asset.fileName)}${manual ? '（手动分类）' : ''}"` : ` title="${esc(asset.fileName)}${suspect ? '（疑似非本人：同目录整份计入）' : ''}"`;
+    return `<div class="bcell ${selected ? 'sel' : ''}${suspect ? ' suspect' : ''}" ${attrs} draggable="true"${title}>
+      <div class="thumb"><img loading="lazy" src="${esc(mediaUrl('thumbnail', asset))}" alt="${esc(asset.fileName)}" onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'broken',textContent:'缩略图不可用'}))">${asset.type === 'video' ? '<span class="tag">▶ 视频</span>' : ''}${suspect ? '<span class="badge suspect">疑似非本人</span>' : ''}${manual}${pick}</div>
       <div class="meta"><div class="n">${esc(asset.fileName)}</div><div class="d"><span>${fmtSize(entry.size)}</span>${dimsText(asset) ? `<span${shortSide(asset) && shortSide(asset) < 720 ? ' style="color:var(--warn)"' : ''}>${dimsText(asset)}</span>` : ''}${people.length ? `<span>${esc(people[0])}</span>` : ''}<span>${fmtDate(entry.dateMs)}</span></div></div>
     </div>`;
   }
@@ -1192,7 +1206,7 @@
     const manual = entry.kind === 'folder' ? '' : entryManual(entry, opts);
     const name = entry.kind === 'folder'
       ? `<span class="fname">${folderIcon}${esc(entry.name)}</span>`
-      : `<span class="fname media"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 15l5-4 4 3 4-3 5 4"/></svg>${esc(entry.name)}</span>${manual}`;
+      : `<span class="fname media"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 15l5-4 4 3 4-3 5 4"/></svg>${esc(entry.name)}</span>${manual}${isSuspectAsset(entry.asset) ? '<span class="chip warn">疑似非本人</span>' : ''}`;
     const typeText = entry.kind === 'folder' ? '文件夹' : entry.asset.type === 'video' ? '视频' : '图片';
     const sizeText = entry.kind === 'folder' ? `${entry.count} 项` : fmtSize(entry.size);
     const peopleText = entry.kind === 'folder'
@@ -1234,9 +1248,10 @@
     }
     const asset = entry.asset; const people = entry.people || [];
     const manual = entryManual(entry, opts);
+    const suspect = isSuspectAsset(asset);
     const ratio = asset.type === 'video' ? '16 / 9' : '3 / 4';
-    return `<div class="wcell ${selected ? 'sel' : ''}" ${attrs} draggable="true" title="${esc(asset.fileName)}${manual ? '（手动分类）' : ''}">
-      <div class="wthumb" style="aspect-ratio:${ratio}"><img loading="lazy" src="${esc(mediaUrl('thumbnail', asset))}" alt="${esc(asset.fileName)}" onload="window.wallFit(this)" onerror="window.wallBroken(this)">${asset.type === 'video' ? '<span class="tag">▶ 视频</span>' : ''}${manual}${pick}</div>
+    return `<div class="wcell ${selected ? 'sel' : ''}${suspect ? ' suspect' : ''}" ${attrs} draggable="true" title="${esc(asset.fileName)}${manual ? '（手动分类）' : ''}${suspect ? '（疑似非本人：同目录整份计入）' : ''}">
+      <div class="wthumb" style="aspect-ratio:${ratio}"><img loading="lazy" src="${esc(mediaUrl('thumbnail', asset))}" alt="${esc(asset.fileName)}" onload="window.wallFit(this)" onerror="window.wallBroken(this)">${asset.type === 'video' ? '<span class="tag">▶ 视频</span>' : ''}${suspect ? '<span class="badge suspect">疑似非本人</span>' : ''}${manual}${pick}</div>
       <div class="wname"><span>${esc(asset.fileName)}</span><span class="wsub">${fmtSize(entry.size)}${dimsText(asset) ? ` · ${dimsText(asset)}` : ''}${people.length ? ` · ${esc(people[0])}` : ''}</span></div>
     </div>`;
   }
@@ -2523,7 +2538,7 @@
     const selectedVisible = assets.filter(asset => selectedOrganizationAssets.has(asset.id)).length;
     const lastUndoable = [...(db.organizationMoves || [])].reverse().find(operation => ['completed','partial'].includes(operation.status) && (operation.files || []).some(file => file.status === 'moved'));
     const toolbar = person ? `<div class="organization-toolbar"><span class="selection-count" id="organizationSelectionCount">${(person.assetIds || []).length} 个媒体</span><button id="organizeSelected" class="primary" type="button">导出到文件夹</button>${lastUndoable ? `<button class="secondary" type="button" data-undo-organization="${esc(lastUndoable.id)}">撤销上次整理</button>` : ''}<span class="sub">选择目标文件夹后，此人物全部媒体将直接移动过去。</span></div>` : '';
-    const cards = assets.map(asset => { const video = asset.type === 'video', thumb = mediaUrl('thumbnail', asset); return `<article class="card" data-id="${esc(asset.id)}" title="单击预览，双击打开"><div class="thumb">${person ? `<label class="asset-select" title="选择整理"><input type="checkbox" class="selectOrganizationAsset" data-asset="${esc(asset.id)}" ${selectedOrganizationAssets.has(asset.id) ? 'checked' : ''} aria-label="选择 ${esc(asset.fileName)}"></label>` : ''}<img loading="lazy" src="${esc(thumb)}" alt="${esc(asset.fileName)}" onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'broken',textContent:'缩略图不可用'}))">${video ? '<span class="badge">▶ 视频</span>' : ''}</div><div class="meta"><div class="name">${esc(asset.fileName)}</div><div class="sub">${video ? '视频' : '图片'} · ${esc(sourceById(asset.sourceId)?.label || '')} · ${esc(asset.folder || '根目录')}</div></div></article>`; });
+    const cards = assets.map(asset => { const video = asset.type === 'video', thumb = mediaUrl('thumbnail', asset); const suspect = person && (person.folderExtras || []).includes(asset.id); return `<article class="card${suspect ? ' suspect' : ''}" data-id="${esc(asset.id)}" title="${suspect ? '疑似非本人：同目录整份计入，未识别到这张脸' : '单击预览，双击打开'}"><div class="thumb">${person ? `<label class="asset-select" title="选择整理"><input type="checkbox" class="selectOrganizationAsset" data-asset="${esc(asset.id)}" ${selectedOrganizationAssets.has(asset.id) ? 'checked' : ''} aria-label="选择 ${esc(asset.fileName)}"></label>` : ''}<img loading="lazy" src="${esc(thumb)}" alt="${esc(asset.fileName)}" onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'broken',textContent:'缩略图不可用'}))">${video ? '<span class="badge">▶ 视频</span>' : ''}${suspect ? '<span class="badge suspect">疑似非本人</span>' : ''}</div><div class="meta"><div class="name">${esc(asset.fileName)}</div><div class="sub">${video ? '视频' : '图片'} · ${esc(sourceById(asset.sourceId)?.label || '')} · ${esc(asset.folder || '根目录')}</div></div></article>`; });
     const chunk = cards.slice(0, PAGE_SIZE).join('');
     $('content').innerHTML = toolbar + (chunk || '<div class="empty">暂无匹配媒体。请检查当前文件源、文件夹或类型筛选。</div>');
     setPage($('content'), cards, PAGE_SIZE);
@@ -2597,6 +2612,7 @@
     }
   }
   let lastViewKey = '';
+  let lastRenderedSource = undefined;
   const scrollMemo = new Map();
   function restoreScroll(top) {
     const content = $('content');
@@ -2657,6 +2673,12 @@
     applyDensityClass();
   }
   function render() {
+    // 切换文件源后，右侧预览不能残留上一个库选中的素材（图/视频/操作按钮一并还原空态）。
+    if (lastRenderedSource !== activeSource) {
+      lastRenderedSource = activeSource;
+      const sel = $('selected');
+      if (sel) sel.innerHTML = '单击查看真实预览，双击用 Windows 默认程序打开。';
+    }
     const visibleSourceCount = scopedAssets().length; const visiblePeopleCount = peopleInScope().filter(person => !personIgnored(person)).length;
     $('count').textContent = visibleSourceCount ? `(${visibleSourceCount})` : '';
     const smartTabTotal = smartCountValue();
@@ -4500,7 +4522,7 @@
         if (personSel.has(id)) personSel.delete(id); else personSel.add(id);
         personAnchor = id;
       } else {
-        personSel = new Set([id]);
+        personSel = appendSelection(personSel, id);
         personAnchor = id;
       }
       updatePersonSelection();
