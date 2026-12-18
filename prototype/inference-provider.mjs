@@ -21,7 +21,11 @@ const systemPython = path.join(process.env.LOCALAPPDATA || '', 'Programs', 'Pyth
 const qualityFilter = {
   minFaceSidePx: Number(process.env.FACE_MIN_SIDE_PX || 48),
   minFaceSideRatio: Number(process.env.FACE_MIN_SIDE_RATIO || 0.012),
-  minSharpness: Number(process.env.FACE_MIN_SHARPNESS || 12),
+  minSharpness: Number(process.env.FACE_MIN_SHARPNESS || 15),
+  gatePhoto: Number(process.env.FACE_CROP_GATE_SCORE || 0.90),
+  gatePhotoSmall: Number(process.env.FACE_CROP_GATE_SCORE_SMALL || 0.86),
+  gateVideo: Number(process.env.FACE_VIDEO_CROP_GATE || 0.92),
+  gateVideoSmall: Number(process.env.FACE_VIDEO_CROP_GATE_SMALL || 0.90),
 };
 // 照片检测置信度：必须进缓存键，否则调低阈值后仍然命中 0.9 时期的旧结果，改参数等于没改。
 const imageScoreThreshold = Number(process.env.FACE_IMAGE_SCORE_THRESHOLD || 0.8);
@@ -42,6 +46,20 @@ const pipelineVersion = 'video-conf-0.8-q2-16f';
 function pythonEnvironment() {
   const current = process.env.PYTHONPATH ? `${dependencyRoot}${path.delimiter}${process.env.PYTHONPATH}` : dependencyRoot;
   return { ...process.env, PYTHONPATH: current, FACE_MODELS_DIR: modelsRoot };
+}
+
+// ---- worker stderr 落盘：以前静默丢弃，视频解码/推理报错看不到，导致后端 0 脸无法定位 ----
+const workerLogDir = path.join(projectRoot, 'work', 'worker-logs');
+const WORKER_LOG_MAX_BYTES = 1024 * 1024;
+function appendWorkerLog(tag, proc, chunk) {
+  try {
+    fs.mkdirSync(workerLogDir, { recursive: true });
+    const file = path.join(workerLogDir, `${tag}-${proc.pid}.log`);
+    if (fs.existsSync(file) && fs.statSync(file).size > WORKER_LOG_MAX_BYTES) {
+      fs.writeFileSync(file, `[rotate ${new Date().toISOString()}]\n`, 'utf8');
+    }
+    fs.appendFileSync(file, `[${new Date().toISOString()}] ${chunk.toString('utf8')}`, 'utf8');
+  } catch { /* 日志失败不阻塞主流程 */ }
 }
 
 function resolvePython() {
@@ -219,8 +237,9 @@ export class LocalInferenceProvider {
         entry.resolve(msg.result);
       }
     });
-    worker.proc.stderr.on('data', () => { /* worker 诊断输出保留到默认 stderr，不阻塞 */ });
-    worker.proc.on('close', () => {
+    worker.proc.stderr.on('data', (chunk) => appendWorkerLog('face', worker.proc, chunk));
+    worker.proc.on('close', (code, signal) => {
+      appendWorkerLog('face', worker.proc, `worker exited code=${code} signal=${signal}\n`);
       const failed = [...worker.pending.entries()];
       worker.pending.clear();
       for (const [, entry] of failed) entry.resolve({ state: 'error', faces: [], error: '识别 worker 意外退出' });
@@ -285,7 +304,7 @@ export class LocalInferenceProvider {
         entry.resolve(msg.results && msg.results.length ? msg.results : null);
       }
     });
-    gate.proc.stderr.on('data', () => { /* 诊断信息不阻塞 */ });
+    gate.proc.stderr.on('data', (chunk) => appendWorkerLog('gate', gate.proc, chunk));
     gate.proc.on('close', () => {
       for (const [, entry] of gate.pending) entry.resolve(null);
       gate.pending.clear();

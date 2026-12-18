@@ -30,6 +30,9 @@ const DEFAULTS = {
   videoSupport: 0,
   // 二次合并时"对上"的代表脸所占比例下限，0 表示关闭
   mergeQuorum: 0,
+  // 代表脸角度多样化：新脸与现有代表脸的最高相似度低于此值，视为新角度，
+  // 满员时替换掉内部最冗余（与其他代表脸最聚集）的一张，避免代表脸全挤在同一角度。
+  repDiversity: 0.6,
 };
 
 export function cosine(a, b) {
@@ -117,6 +120,28 @@ function groupScore(group, face, options) {
   return repScore;
 }
 
+// 往代表脸集合里补一张脸：未满员直接加入；满员时只在新脸带来新角度时，
+// 替换掉内部最冗余（与其他代表脸平均相似度最高）的那张，保证代表脸覆盖不同角度。
+function addRep(group, embedding, options) {
+  if (group.reps.length < options.repLimit) { group.reps.push(embedding); return; }
+  const sims = group.reps.map((rep) => cosine(embedding, rep));
+  if (Math.max(...sims) >= options.repDiversity) return; // 现有代表脸已覆盖这个角度
+  let worstIdx = 0;
+  let worstScore = -1;
+  for (let i = 0; i < group.reps.length; i += 1) {
+    let inner = 0;
+    let count = 0;
+    for (let j = 0; j < group.reps.length; j += 1) {
+      if (i === j) continue;
+      inner += cosine(group.reps[i], group.reps[j]);
+      count += 1;
+    }
+    const avg = count ? inner / count : 0;
+    if (avg > worstScore) { worstScore = avg; worstIdx = i; }
+  }
+  group.reps[worstIdx] = embedding;
+}
+
 function absorb(target, incoming, repLimit) {
   target.faces.push(...incoming.faces);
   for (let i = 0; i < target.sum.length; i += 1) target.sum[i] += incoming.sum[i];
@@ -137,10 +162,13 @@ function pairScore(a, b, options) {  const centroidScore = cosine(groupCentroid(
   for (const repA of a.reps) for (const repB of b.reps) cross.push(cosine(repA, repB));
   // 两组合并还要求"多数代表脸都对得上"：只看 top-3 均值时，两个不同的人只要各有几张
   // 同角度的脸就能合并，合并出来的大组再继续吸人，最后滚成几百张脸的混合组。
+  // 其中一侧只有单张壳（≤1）时，代表脸样本太少，放宽多数比例，避免偏差角度的单人挂不回厚组。
   if (options.mergeQuorum > 0) {
     const floor = options.mergeThreshold - 0.08;
     const pass = cross.filter((value) => value >= floor).length / cross.length;
-    if (pass < options.mergeQuorum) return -1;
+    const small = Math.min(memberCount(a), memberCount(b));
+    const effQuorum = small <= 1 ? Math.min(options.mergeQuorum, 0.3) : options.mergeQuorum;
+    if (pass < effQuorum) return -1;
   }
   // 两个组要合并，必须"整个组的质心"和"代表脸交叉分"同时达标：取较小值，
   // 防止两坨不同的人仅凭一对相似脸就被合并。
@@ -210,7 +238,7 @@ export function clusterFaces(faces, options = {}) {
       best.faces.push(face);
       for (let i = 0; i < best.sum.length; i += 1) best.sum[i] += face.embedding[i];
       best.centroid = null;
-      if (best.reps.length < opt.repLimit) best.reps.push(face.embedding);
+      addRep(best, face.embedding, opt);
       if (face.folder != null) best.folders.add(face.folder);
       if (face.assetId) best.assetIds.add(face.assetId);
       best.firstIndex = Math.min(best.firstIndex, index);

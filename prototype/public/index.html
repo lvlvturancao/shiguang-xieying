@@ -81,6 +81,20 @@
   <div class="col-resizer" data-col="left" title="拖动调整左栏宽度，双击恢复默认"><button class="fold-knob" type="button" data-fold="left" title="收起左侧文件源（Ctrl+[）"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M14 6l-6 6 6 6"/></svg></button></div>
   <div class="col-resizer" data-col="right" title="拖动调整右栏宽度，双击恢复默认"><button class="fold-knob" type="button" data-fold="right" title="收起右侧预览（Ctrl+]）"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M10 6l6 6-6 6"/></svg></button></div>
 </div>
+  <div id="taskPanel" class="task-panel" data-open="true">
+    <button id="taskFab" class="task-fab" type="button" title="任务队列" aria-expanded="true">
+      <svg class="task-fab-spin" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-3-6.7"/></svg>
+      <span id="taskFabCount" class="task-fab-count"></span>
+    </button>
+    <div id="taskPanelBody" class="task-panel-body">
+      <div class="task-panel-head">
+        <span class="task-panel-title">任务队列</span>
+        <span id="taskPanelCount" class="task-panel-count"></span>
+        <button id="taskCollapse" class="task-collapse" type="button" title="收纳" aria-label="收纳任务队列">▾</button>
+      </div>
+      <div id="taskPanelList" class="task-panel-list"></div>
+    </div>
+  </div>
 <input id="folderPicker" type="file" webkitdirectory multiple hidden>
 <dialog id="transferDialog" class="transfer-dialog">
   <div class="transfer-inner">
@@ -137,6 +151,26 @@
       <button id="createCategoryFolder" type="button" class="secondary">只新建分类文件夹</button>
       <button id="previewOrganization" type="button" class="secondary">预览整理</button>
       <button id="confirmOrganization" type="button" class="primary" disabled>移动所选媒体</button>
+    </div>
+  </div>
+</dialog>
+<dialog id="organizeAllDialog" class="organize-dialog">
+  <div class="organize-dialog-inner">
+    <button class="dialog-close" type="button" data-close-organize-all aria-label="关闭">关闭</button>
+    <h2>一键整理 <button id="organizeAllHelpBtn" type="button" class="help-dot" title="整理规则说明" aria-label="整理规则说明">?</button></h2>
+    <div class="dialog-subtitle organize-all-help" id="organizeAllHelp">把各人物按人名归档到所选目录。「移动」会把文件从原目录搬走（可在人物媒体视图撤销）；「复制」会在目录里留一份副本，原文件保留。纯人脸命中的素材放在人物文件夹根目录；整份带入的同目录素材保留原子目录；同名已存在的文件自动跳过。</div>
+    <div class="organize-root">
+      <span id="organizeAllRoot">请先选择目标目录</span>
+      <button id="chooseOrganizeAllRoot" type="button" class="secondary">选择目录</button>
+    </div>
+    <div id="organizeAllPreview" class="organize-all-list"></div>
+    <div class="organize-all-mode">
+      <label><input type="radio" name="organizeAllMode" value="move" checked> 移动（原位置不保留，可撤销）</label>
+      <label><input type="radio" name="organizeAllMode" value="copy"> 复制（保留原文件，另存副本）</label>
+    </div>
+    <div class="dialog-actions">
+      <button type="button" class="secondary" data-close-organize-all>取消</button>
+      <button id="confirmOrganizeAll" type="button" class="primary" disabled>执行整理</button>
     </div>
   </div>
 </dialog>

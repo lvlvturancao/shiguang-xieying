@@ -126,3 +126,24 @@ test('全量重跑：历史遗留名字（无 nameSource/mergedIds）也算锚�
   assert.ok(anchor);
   assert.ok(anchor.assetIds.includes('c1') && anchor.assetIds.includes('a3'));
 });
+
+test('增量：撤销命名待重建组被新簇接上，按新簇重建并清掉标记', () => {
+  const old = person('p2', '待确认人物 2', [1, 0, 0], ['b1']);
+  old.pendingRebuild = true;
+  const groups = [grp([0.99, 0.01, 0], ['a2'])];
+  const { people } = composePeopleFromGroups(groups, { mode: 'incremental', previous: [old], sourceId: 's1' });
+  const rebuilt = people.find((p) => p.id === 'p2');
+  assert.ok(rebuilt, '重建壳应保留');
+  assert.ok(rebuilt.assetIds.includes('a2'), '新簇脸进入重建壳');
+  assert.ok(!rebuilt.assetIds.includes('b1'), '旧壳残留 b1 被丢弃');
+  assert.equal(rebuilt.pendingRebuild, undefined, '重建后待重建标记应清除');
+});
+
+test('增量：撤销命名待重建组没被新簇接上，旧壳直接丢弃', () => {
+  const old = person('p2', '待确认人物 2', [1, 0, 0], ['b1']);
+  old.pendingRebuild = true;
+  const groups = [grp([0, 1, 0], ['z1'])]; // 正交，接不上
+  const { people } = composePeopleFromGroups(groups, { mode: 'incremental', previous: [old], sourceId: 's1' });
+  assert.ok(!people.some((p) => p.id === 'p2'), '未接上的待重建旧壳应丢弃');
+  assert.ok(people.some((p) => p.assetIds.includes('z1')), '新簇仍新建');
+});

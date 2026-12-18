@@ -28,22 +28,22 @@ RAW_EXTENSIONS = IMAGE_EXTENSIONS - {'.jpg', '.jpeg', '.png', '.webp', '.gif', '
 # 的较大值，避免 4K 图像里的远处路人污染分组，同时不会用模糊阈值误删小脸。
 MIN_FACE_SIDE_PX = float(os.environ.get('FACE_MIN_SIDE_PX', '48'))
 MIN_FACE_SIDE_RATIO = float(os.environ.get('FACE_MIN_SIDE_RATIO', '0.012'))
-MIN_SHARPNESS = float(os.environ.get('FACE_MIN_SHARPNESS', '12'))
+MIN_SHARPNESS = float(os.environ.get('FACE_MIN_SHARPNESS', '15'))
 # 视频帧的人脸要单独一套门槛：短视频压缩重、运动模糊多，小脸和糊脸算出来的特征会把
 # 不同的人粘在一起（实测短视频源 61% 的分组里混了互相相似度 <0.35 的脸）。
 # 所以视频宁缺勿错：脸要更大、更清晰，检测分也回到照片的水平。
 VIDEO_MIN_FACE_SIDE_PX = float(os.environ.get('FACE_VIDEO_MIN_SIDE_PX', '96'))
 VIDEO_MIN_SHARPNESS = float(os.environ.get('FACE_VIDEO_MIN_SHARPNESS', '25'))
-VIDEO_CROP_GATE_SCORE = float(os.environ.get('FACE_VIDEO_CROP_GATE', '0.90'))
-VIDEO_CROP_GATE_SCORE_SMALL = float(os.environ.get('FACE_VIDEO_CROP_GATE_SMALL', '0.88'))
+VIDEO_CROP_GATE_SCORE = float(os.environ.get('FACE_VIDEO_CROP_GATE', '0.92'))
+VIDEO_CROP_GATE_SCORE_SMALL = float(os.environ.get('FACE_VIDEO_CROP_GATE_SMALL', '0.90'))
 # 上面的 Laplacian 方差是像素尺度的：大脸天然方差高、小脸天然低，而且干净、光滑的脸本身纹理少，
 # 用它判断"糊"会把清晰的自拍误杀（实测 199 张自拍里误杀 10 张全是很清楚的照片）。
 # 改成"退回检测器再看一眼"：把框外扩 45% 裁出来、缩到 320 边长，重新跑一次 YuNet，
 # 糊到不成形的脸、后脑勺、耳朵拿不到高分，这是实测区分度最好的一条。
 CROP_GATE_FACTOR = float(os.environ.get('FACE_CROP_GATE_FACTOR', '0.45'))
 CROP_GATE_SIDE = 320
-CROP_GATE_SCORE = float(os.environ.get('FACE_CROP_GATE_SCORE', '0.88'))
-CROP_GATE_SCORE_SMALL = float(os.environ.get('FACE_CROP_GATE_SCORE_SMALL', '0.84'))
+CROP_GATE_SCORE = float(os.environ.get('FACE_CROP_GATE_SCORE', '0.90'))
+CROP_GATE_SCORE_SMALL = float(os.environ.get('FACE_CROP_GATE_SCORE_SMALL', '0.86'))
 CROP_GATE_SMALL_SIDE = 64
 # 人脸检测在缩小后的图上执行（检测对这种分辨率不敏感），检测框再还原到原图坐标。
 # 视频帧存在运动模糊、侧脸和舞台强光，检测分数普遍低于静态照片，

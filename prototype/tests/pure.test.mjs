@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import {
   compareVersion, id, typeOf, isWithin, cosine,
   faceQualityWeight, facePairScore, personCentroidFromFaces, suggestionScore,
-  validateWindowsFileName, emptyFilterStats, mergeFilterStats,
+  validateWindowsFileName, emptyFilterStats, mergeFilterStats, collectFolderClosure,
 } from '../lib/pure.mjs';
 
 test('compareVersion：大于 / 等于 / 小于，兼容 v 前缀与预发布段', () => {
@@ -101,4 +101,63 @@ test('mergeFilterStats：原地累加 source，缺键按 0 处理', () => {
   assert.equal(target.accepted, 2);
   assert.equal(target.filtered, 1);
   assert.equal(mergeFilterStats(emptyFilterStats(), undefined).detected, 0);
+});
+
+const mkAsset = (id, folder) => ({ id, folder, type: 'image' });
+
+test('collectFolderClosure：父目录纯度达标时向上收拢到最上层达标目录', () => {
+  const assets = [
+    mkAsset('a1', '京香JULIA\\Jbody'), mkAsset('a2', '京香JULIA\\Jbody'), mkAsset('a3', '京香JULIA\\Jbody'), mkAsset('a4', '京香JULIA\\Jbody'),
+    mkAsset('b1', '京香JULIA\\Julia2'), mkAsset('b2', '京香JULIA\\Julia2'), mkAsset('b3', '京香JULIA\\Julia2'), mkAsset('b4', '京香JULIA\\Julia2'),
+  ];
+  const faceIds = new Set(assets.map((a) => a.id));
+  const hitIds = new Set(assets.map((a) => a.id));
+  const closure = collectFolderClosure(assets, faceIds, hitIds);
+  assert.equal(closure.dirs.length, 1);
+  assert.equal(closure.dirs[0].folder, '京香JULIA');
+  assert.equal(closure.dirs[0].hit, 8);
+  assert.equal(closure.dirs[0].faceTotal, 8);
+});
+
+test('collectFolderClosure：父目录混入他人纯度不足则不收父，只保留达标子目录', () => {
+  const assets = [
+    mkAsset('a1', '京香JULIA\\Jbody'), mkAsset('a2', '京香JULIA\\Jbody'), mkAsset('a3', '京香JULIA\\Jbody'),
+    mkAsset('b1', '京香JULIA\\Julia2'), mkAsset('b2', '京香JULIA\\Julia2'), mkAsset('b3', '京香JULIA\\Julia2'),
+    mkAsset('x1', '京香JULIA\\Julia2'), mkAsset('x2', '京香JULIA\\Julia2'),
+  ];
+  const faceIds = new Set(assets.map((a) => a.id));
+  const hitIds = new Set(['a1', 'a2', 'a3', 'b1', 'b2', 'b3']);
+  const closure = collectFolderClosure(assets, faceIds, hitIds);
+  const folders = closure.dirs.map((d) => d.folder);
+  // 父目录 6/8=75% 不达标；Julia2 3/5=60% 不达标；仅 Jbody 3/3 达标。
+  assert.ok(!folders.includes('京香JULIA'));
+  assert.ok(!folders.includes('京香JULIA\\Julia2'));
+  assert.deepEqual(folders, ['京香JULIA\\Jbody']);
+});
+
+test('collectFolderClosure：单文件目录命中即达标，根目录不收', () => {
+  const assets = [mkAsset('s1', '独目目录'), mkAsset('r1', '.')];
+  const faceIds = new Set(['s1', 'r1']);
+  const hitIds = new Set(['s1']);
+  const closure = collectFolderClosure(assets, faceIds, hitIds);
+  assert.deepEqual(closure.dirs.map((d) => d.folder), ['独目目录']);
+});
+
+test('collectFolderClosure：不同源同名目录不跨源混算占比', () => {
+  const assets = [
+    { id: 'a1', folder: 'DCIM\\Selfie', type: 'image', sourceId: 'S1' },
+    { id: 'a2', folder: 'DCIM\\Selfie', type: 'image', sourceId: 'S1' },
+    { id: 'a3', folder: 'DCIM\\Moment', type: 'image', sourceId: 'S1' },
+    { id: 'b1', folder: 'DCIM\\Selfie', type: 'image', sourceId: 'S2' },
+    { id: 'b2', folder: 'DCIM\\Selfie', type: 'image', sourceId: 'S2' },
+    { id: 'x1', folder: 'DCIM\\Selfie', type: 'image', sourceId: 'S2' },
+    { id: 'x2', folder: 'DCIM\\Selfie', type: 'image', sourceId: 'S2' },
+  ];
+  const faceIds = new Set(assets.map((a) => a.id));
+  const hitIds = new Set(['a1', 'a2', 'a3', 'b1', 'b2']);
+  const closure = collectFolderClosure(assets, faceIds, hitIds);
+  // S1 的 DCIM 3/3=100% 达标并收拢到父级 DCIM；S2 的 DCIM 2/4=50% 不达标。
+  assert.deepEqual(closure.dirs.map((d) => d.folder), ['DCIM']);
+  assert.equal(closure.dirs[0].hit, 3);
+  assert.equal(closure.dirs[0].faceTotal, 3);
 });

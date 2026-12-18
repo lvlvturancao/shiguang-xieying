@@ -16,7 +16,7 @@ import { composePeopleFromGroups } from './lib/compose-people.mjs';
 import {
   compareVersion, id, typeOf, isWithin, cosine,
   faceQualityWeight, personCentroidFromFaces, suggestionScore,
-  validateWindowsFileName, emptyFilterStats, mergeFilterStats,
+  validateWindowsFileName, emptyFilterStats, mergeFilterStats, collectFolderClosure,
 } from './lib/pure.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
@@ -25,7 +25,7 @@ const DATA = process.env.SGY_DATA_DIR ? path.resolve(process.env.SGY_DATA_DIR) :
 try { fsSync.mkdirSync(DATA, { recursive: true }); } catch { /* 目录不可写时后续读写自会报错 */ }
 const dataFile = path.join(DATA, 'index.json');
 const uiSettingsFile = path.join(DATA, 'ui-settings.json');
-const uiSettingKeys = ['detailTab', 'sortPerson', 'faceFilter', 'showIgnored', 'sortFolder', 'dirFolder', 'mediaType', 'transferScope', 'transferScopeTouched', 'transferMode', 'transferKeepName', 'transferTarget', 'browseView', 'browseSort', 'browseDir', 'detailView', 'detailSort', 'detailDir', 'detailFSort', 'detailFDir', 'browseDensity', 'detailDensity', 'peopleView', 'peopleType', 'peopleDensity', 'toolsOpen', 'browseSearchScope', 'listColWidths', 'layoutLeft', 'layoutRight', 'collapseLeft', 'collapseRight', 'theme', 'smartView', 'smartDensity', 'smartSort', 'smartDir', 'resFilter', 'updateCheck', 'updateCheckAt', 'videoVolume'];
+const uiSettingKeys = ['detailTab', 'sortPerson', 'faceFilter', 'showIgnored', 'sortFolder', 'dirFolder', 'mediaType', 'transferScope', 'transferScopeTouched', 'transferMode', 'transferKeepName', 'transferTarget', 'browseView', 'browseSort', 'browseDir', 'detailView', 'detailSort', 'detailDir', 'detailFSort', 'detailFDir', 'browseDensity', 'detailDensity', 'peopleView', 'peopleType', 'peopleDensity', 'toolsOpen', 'browseSearchScope', 'listColWidths', 'layoutLeft', 'layoutRight', 'collapseLeft', 'collapseRight', 'theme', 'smartView', 'smartDensity', 'smartSort', 'smartDir', 'resFilter', 'updateCheck', 'updateCheckAt', 'videoVolume', 'lastSource', 'lastView', 'lastFolder'];
 const port = Number(process.env.PORT || 4173);
 // 软件版本：发行版由 main.cjs 传 app.getVersion()；开发态回落到 desktop/package.json
 const APP_VERSION = (() => {
@@ -77,7 +77,7 @@ const liveRecognition = new Map();
 // 人脸识别（4 个常驻 worker）、智能分类（8 线程）、重复扫描、分辨率读取都是 CPU/磁盘密集型，
 // 同时跑不会缩短总时间，只会互相抢核，并让界面唯一的进度条在两个任务之间来回跳。
 // 这里统一串行：同一时刻只允许一个任务真正运行，后来的排队，等前一个结束自动开始。
-const HEAVY_JOB_LABELS = { recognize: '人脸识别', category: '智能分类', duplicate: '重复扫描', resolution: '读取分辨率' };
+const HEAVY_JOB_LABELS = { recognize: '人脸识别', category: '智能分类', duplicate: '重复扫描', resolution: '读取分辨率', recluster: '重新识别' };
 // running 任务长时间无进度（素材超时漏网时）判定僵死，自动结束并释放槽位，避免按钮永久“识别中”。
 const JOB_IDLE_TIMEOUT_MS = Number(process.env.SGY_JOB_IDLE_TIMEOUT_MS || 180000);
 let runningJobId = null;
@@ -360,30 +360,12 @@ const FOLDER_INCLUDE_MIN_COVERAGE = (() => {
   const raw = Number(process.env.SGY_FOLDER_COVERAGE || 0.8);
   return Number.isFinite(raw) ? Math.min(1, Math.max(0.5, raw)) : 0.8;
 })();
-// 只有一条命中就整份展开，等于拿一张脸赌整个目录，也一并要求至少 2 条命中。
+// 只有一条命中就整份展开，等于拿一张脸赌整个目录，也一并要求至少 2 条命中；
+// 例外：目录本身总共只有 1 个文件时，不存在混入别人素材的风险，命中即整份计入。
 const FOLDER_INCLUDE_MIN_HITS = (() => {
   const raw = Number(process.env.SGY_FOLDER_MIN_HITS || 2);
   return Number.isFinite(raw) ? Math.max(1, Math.round(raw)) : 2;
 })();
-function folderCoverageMap(person, scope) {
-  const map = new Map();
-  if (!person || !scope) return map;
-  const hits = new Map();
-  for (const assetId of person.assetIds || []) {
-    const folder = scope.folderIndex.get(assetId);
-    if (!folder) continue;
-    const key = `${person.sourceId}|${folder}`;
-    hits.set(key, (hits.get(key) || 0) + 1);
-  }
-  for (const [key, hit] of hits) {
-    const total = (scope.buckets.get(key) || []).length;
-    const coverage = total ? hit / total : 0;
-    // 文件源根目录不做整份展开/整体整理，避免一命中就吃掉整个库
-    const rootLevel = key.endsWith('|根目录');
-    map.set(key, { hit, total, coverage, eligible: !rootLevel && total > 0 && coverage >= FOLDER_INCLUDE_MIN_COVERAGE && hit >= FOLDER_INCLUDE_MIN_HITS });
-  }
-  return map;
-}
 function folderBuckets(assets) {
   const buckets = new Map();
   for (const asset of assets || []) {
@@ -398,7 +380,19 @@ function folderBuckets(assets) {
 function folderScope(db) {
   const flags = new Map();
   for (const source of db?.sources || []) flags.set(source.id, Boolean(source.includeFolderOnMatch ?? db?.settings?.includeFolderOnMatch));
-  return { buckets: folderBuckets(db?.assets), folderIndex: personFolderIndex(db?.assets), flags, fallback: Boolean(db?.settings?.includeFolderOnMatch) };
+  // 分母口径：只统计文件夹内“检出过人脸”的素材（任一分组命中过），风景/截图/无人脸素材不计入。
+  const faceIds = new Set();
+  for (const p of db?.people || []) for (const id of p.assetIds || []) faceIds.add(id);
+  for (const p of db?.ignoredPeople || []) for (const id of p.assetIds || []) faceIds.add(id);
+  const faceByFolder = new Map();
+  for (const asset of db?.assets || []) {
+    if (!faceIds.has(asset.id)) continue;
+    const folder = asset.folder && asset.folder !== '.' ? asset.folder : '根目录';
+    const key = `${asset.sourceId}|${folder}`;
+    if (!faceByFolder.has(key)) faceByFolder.set(key, new Set());
+    faceByFolder.get(key).add(asset.id);
+  }
+  return { buckets: folderBuckets(db?.assets), folderIndex: personFolderIndex(db?.assets), faceByFolder, flags, fallback: Boolean(db?.settings?.includeFolderOnMatch), assets: db?.assets || [], faceIds };
 }
 function folderInclusionEnabled(person, scope) {
   if (!scope) return false;
@@ -407,13 +401,10 @@ function folderInclusionEnabled(person, scope) {
 function scopedAssetIds(person, scope) {
   const detected = person?.assetIds || [];
   if (!detected.length || !folderInclusionEnabled(person, scope)) return detected;
+  const closure = collectFolderClosure(scope.assets, scope.faceIds, detected, { minCoverage: FOLDER_INCLUDE_MIN_COVERAGE, minHits: FOLDER_INCLUDE_MIN_HITS });
   const out = new Set(detected);
-  for (const [key, info] of folderCoverageMap(person, scope)) {
-    if (!info.eligible) continue;
-    const list = scope.buckets.get(key);
-    if (!list) continue;
-    for (const assetId of list) out.add(assetId);
-  }
+  const under = scope.assets.filter((asset) => closure.dirs.some((d) => folderWithin(asset.folder || '.', d.folder)));
+  for (const asset of under) out.add(asset.id);
   return out.size === detected.length ? detected : [...out];
 }
 function publicDb(db) {
@@ -899,12 +890,17 @@ async function inspectOrganizationRequest(db, value) {
     const folderExists = await fs.stat(folderPath).then((stat) => stat.isDirectory(), () => false);
     const folderKnown = Boolean(binding && path.resolve(binding.folderPath).toLowerCase() === folderPath.toLowerCase());
     const requiresFolderReuse = folderExists && !folderKnown && !reusedCategories.has(category.id) && !value.flat;
-    const targetPath = path.join(folderPath, asset.fileName);
+    // 纯人脸命中的素材拍平到人物文件夹根目录；整份计入文件夹带进来的素材（不在纯命中集里）保留原相对子目录。
+    const hitIds = new Set(category.assetIds || []);
+    const isFolderExtra = !hitIds.has(assetId);
+    const relFolder = isFolderExtra && asset.folder && asset.folder !== '.' ? asset.folder : '';
+    const destDir = relFolder ? path.resolve(folderPath, relFolder) : folderPath;
+    const targetPath = path.join(destDir, asset.fileName);
     const targetKey = targetPath.toLowerCase();
     const duplicateInPlan = reservedTargets.has(targetKey);
     reservedTargets.add(targetKey);
     const fileConflict = path.resolve(asset.path).toLowerCase() === targetKey || duplicateInPlan || await fs.access(targetPath).then(() => true, () => false);
-    items.push({ assetId: asset.id, fileName: asset.fileName, type: asset.type, sourceId: source.id, sourcePath: asset.path, sourceLabel: source.label || source.path, categories, selectedCategoryId: requiresCategoryChoice ? null : category.id, requiresCategoryChoice, folderPath, targetPath, folderExists, folderKnown, requiresFolderReuse, fileConflict: Boolean(fileConflict), duplicateInPlan: Boolean(duplicateInPlan) });
+    items.push({ assetId: asset.id, fileName: asset.fileName, type: asset.type, sourceId: source.id, sourcePath: asset.path, sourceLabel: source.label || source.path, categories, selectedCategoryId: requiresCategoryChoice ? null : category.id, requiresCategoryChoice, folderPath, destDir, relFolder, isFolderExtra, targetPath, folderExists, folderKnown, requiresFolderReuse, fileConflict: Boolean(fileConflict), duplicateInPlan: Boolean(duplicateInPlan) });
   }
   return { targetRoot, items };
 }
@@ -1982,6 +1978,7 @@ function jobSnapshot(job) {
     // 任务轮询每 700ms 一次，people 只给前端展示用的精简字段，避免每次轮询回传 4MB 以上的人脸数据。
     people: (job.people || []).map(slimPersonRecord),
     preview: job.preview || null,
+    result: job.result || null,
     error: job.error || null,
     kind: job.kind || null,
     incremental: Boolean(job.incremental),
@@ -2378,6 +2375,19 @@ async function loadRecognitionLedger(sourceId, signature) {
   }
   return map;
 }
+// 候选筛选用：读台账里曾经检出过人脸的素材 id（不校验模型指纹，只看 faces 是否非空）。
+async function loadLedgerFacedAssetIds(sourceId) {
+  const ids = new Set();
+  let text;
+  try { text = await fs.readFile(ledgerFileOf(sourceId), 'utf8'); } catch { return ids; }
+  for (const line of text.split('\n')) {
+    if (!line.trim()) continue;
+    let row;
+    try { row = JSON.parse(line); } catch { continue; }
+    if (row && row.id && Array.isArray(row.faces) && row.faces.length) ids.add(row.id);
+  }
+  return ids;
+}
 function createLedgerWriter(sourceId) {
   let chain = Promise.resolve();
   let buffer = [];
@@ -2426,13 +2436,13 @@ function clusterOptionsFor(faces) {
   if (!videoHeavy) {
     return {
       threshold: Number(process.env.FACE_CLUSTER_THRESHOLD || 0.52),
-      mergeThreshold: Number(process.env.FACE_CLUSTER_MERGE || 0.55),
+      mergeThreshold: Number(process.env.FACE_CLUSTER_MERGE || 0.52),
       folderBonus: Number(process.env.FACE_CLUSTER_FOLDER_BONUS || 0),
       collapseByAsset: true,
       collapseThreshold: Number(process.env.FACE_CLUSTER_COLLAPSE || 0.45),
       collapseTopFaces: 3,
-      mergeMinFaces: 2,
-      mergeQuorum: Number(process.env.FACE_CLUSTER_MERGE_QUORUM || 0.5),
+      mergeMinFaces: 1,
+      mergeQuorum: Number(process.env.FACE_CLUSTER_MERGE_QUORUM || 0.3),
       // 混在照片源里的视频单元同样需要厚组多单元认可，避免跨视频路人串成大组；图片单元不受此限。
       videoSupport: Number(process.env.FACE_CLUSTER_VIDEO_SUPPORT || 2),
     };
@@ -2446,7 +2456,7 @@ function clusterOptionsFor(faces) {
     collapseByAsset: true,
     collapseThreshold: Number(process.env.FACE_CLUSTER_COLLAPSE || 0.45),
     collapseTopFaces: 3,
-    mergeMinFaces: 2,
+    mergeMinFaces: 1,
     videoSupport: 2,
     mergeQuorum: 0.5,
   };
@@ -2544,10 +2554,10 @@ async function runRecognitionJob(job, candidates, includeFolders, options = {}) 
     try {
       groups = clusterFaces(usable, clusterOptionsFor(usable));
     } catch { return; }
-    const mode = options.mode === 'incremental' ? 'incremental' : 'full';
+    const composeMode = options.mode === 'full' ? 'full' : 'incremental';
     const previous = previewDb ? previewDb.people.filter((person) => personBelongsToSource(person, job.sourceId, previewDb.assets)) : [];
     let composed;
-    try { composed = composePeopleFromGroups(groups, { mode, previous, sourceId: job.sourceId, includeFolders }); } catch { return; }
+    try { composed = composePeopleFromGroups(groups, { mode: composeMode, previous, sourceId: job.sourceId, includeFolders }); } catch { return; }
     const ordered = [...composed.people].sort((a, b) => (b.faceCount || 0) - (a.faceCount || 0));
     const people = ordered.slice(0, PREVIEW_MAX_PEOPLE).map((person) => ({
       // 加 live: 前缀，避免和落库人物的 id 撞车（否则中途点开临时分组会误命中已有同号人物）
@@ -2568,7 +2578,7 @@ async function runRecognitionJob(job, candidates, includeFolders, options = {}) 
     liveRecognition.set(job.sourceId, {
       sourceId: job.sourceId,
       at: new Date().toISOString(),
-      mode,
+      mode: options.mode,
       processed: job.processed,
       total: job.total,
       faces: usable.length,
@@ -2585,7 +2595,8 @@ async function runRecognitionJob(job, candidates, includeFolders, options = {}) 
       job.current = asset.fileName;
       job.message = `正在识别 ${job.processed + 1} / ${job.total}：${asset.fileName}`;
       const prior = ledger.get(asset.id);
-      if (prior && prior.mt === asset.modifiedAt && Number(prior.sz) === Number(asset.size)) {
+      const forceReanalyze = options.forceReanalyze === true;
+      if (!forceReanalyze && prior && prior.mt === asset.modifiedAt && Number(prior.sz) === Number(asset.size)) {
         // 上次已经算过且文件没变：直接复用，不占推理 worker。
         facesByIndex.set(index, { faces: prior.faces || [], filterStats: prior.fs || emptyFilterStats() });
         job.processed += 1;
@@ -2630,6 +2641,17 @@ async function runRecognitionJob(job, candidates, includeFolders, options = {}) 
   }
   job.errors = errors.length;
 
+  // 被取消/中途中断的任务：不做聚类组装，也不用这部分残缺结果覆盖整源人物分组。
+  // 已逐张写入台账的人脸向量保留（下次增量可复用），但不回写 people、不更新已扫描台账与识别摘要。
+  if (job.cancelled) {
+    job.status = 'cancelled';
+    job.message = '识别已取消';
+    job.finishedAt = new Date().toISOString();
+    await ledgerWriter.flush();
+    jobs.set(job.id, job);
+    return;
+  }
+
   const db = await loadDb();
   if (!db.sources.some((source) => source.id === job.sourceId)) {
     job.status = 'cancelled'; job.message = '文件源已移除，识别结果未保存'; job.finishedAt = new Date().toISOString(); jobs.set(job.id, job); return;
@@ -2649,19 +2671,19 @@ async function runRecognitionJob(job, candidates, includeFolders, options = {}) 
 
   const clustered = clusterFaces(facesForGrouping, clusterOptionsFor(facesForGrouping));
 
-  const mode = options.mode === 'incremental' ? 'incremental' : 'full';
+  const composeMode = options.mode === 'full' ? 'full' : 'incremental';
   const previous = db.people.filter((person) => personBelongsToSource(person, job.sourceId, db.assets));
-  const composed = composePeopleFromGroups(clustered, { mode, previous, sourceId: job.sourceId, includeFolders });
+  const composed = composePeopleFromGroups(clustered, { mode: composeMode, previous, sourceId: job.sourceId, includeFolders });
   // 一个视频只留一个归属：同一个人被拆成两簇分别并进不同人物时，这里会收敛回命中最多的一组。
   const people = dedupeVideoOwners(composed.people, db.assets);
-  if (mode === 'full') {
+  if (composeMode === 'full') {
     retainPersonNames(people, previous);
     const autoNamed = autoNamePeople(people, db, job.sourceId);
     if (autoNamed.length) job.summary = { ...(job.summary || {}), autoNamed: autoNamed.length, autoNamedList: autoNamed.slice(0, 20).map((item) => item.name) };
   } else {
     // 已命名分组、已排除的误识别、用户整理过的顺序都不会被重排。
     const autoNamedNew = autoNamePeople(people, db, job.sourceId);
-    job.summary = { ...(job.summary || {}), mode, joined: composed.joined, created: composed.created, candidates: candidates.length, autoNamed: autoNamedNew.length, autoNamedList: autoNamedNew.slice(0, 20).map((item) => item.name) };
+    job.summary = { ...(job.summary || {}), mode: options.mode, joined: composed.joined, created: composed.created, candidates: candidates.length, autoNamed: autoNamedNew.length, autoNamedList: autoNamedNew.slice(0, 20).map((item) => item.name) };
   }
   db.people = [...db.people.filter((person) => !personBelongsToSource(person, job.sourceId, db.assets)), ...people];
 
@@ -2672,11 +2694,11 @@ async function runRecognitionJob(job, candidates, includeFolders, options = {}) 
   const alive = new Set(db.assets.filter((asset) => asset.sourceId === job.sourceId).map((asset) => asset.id));
   db.faceScans = {
     ...(db.faceScans || {}),
-    [job.sourceId]: { assetIds: [...scanned].filter((assetId) => alive.has(assetId)), updatedAt: new Date().toISOString(), mode, lastFaces: facesForGrouping.length },
+    [job.sourceId]: { assetIds: [...scanned].filter((assetId) => alive.has(assetId)), updatedAt: new Date().toISOString(), mode: options.mode, lastFaces: facesForGrouping.length },
   };
   job.people = people;
   job.errors = errors.length;
-  const incrementalNote = mode === 'incremental' ? `（增量：并入 ${job.summary?.joined ?? 0} 组，新建 ${job.summary?.created ?? 0} 组）` : '';
+  const incrementalNote = composeMode !== 'full' ? `（${options.mode === 'ungrouped' ? '未分组' : '增量'}：并入 ${job.summary?.joined ?? 0} 组，新建 ${job.summary?.created ?? 0} 组）` : '';
   job.message = job.cancelled ? '识别已取消' : `识别完成：保留 ${job.faces} 张人脸，过滤模糊 ${job.filterStats.filteredBlurry} 张、过小 ${job.filterStats.filteredSmall} 张、非真人 ${job.filterStats.filteredNonHuman || 0} 张、已忽略 ${job.filterStats.filteredIgnored} 张，形成 ${people.length} 组人物${incrementalNote}${job.reused ? `（复用上次结果 ${job.reused} 张）` : ''}`;
   job.status = job.cancelled ? 'cancelled' : 'completed';
   job.finishedAt = new Date().toISOString();
@@ -2689,6 +2711,199 @@ async function runRecognitionJob(job, candidates, includeFolders, options = {}) 
   jobs.set(job.id, job);
 }
 
+
+async function runReclusterJob(job, personIdsInput) {
+  if (job.cancelled) { job.status = 'cancelled'; job.finishedAt = new Date().toISOString(); jobs.set(job.id, job); return; }
+  const db = await loadDb();
+  const ids = Array.isArray(personIdsInput) ? personIdsInput.filter(Boolean) : [personIdsInput].filter(Boolean);
+  const picked = (db.people || []).filter((item) => ids.includes(item.id));
+  if (!picked.length) {
+    job.status = 'failed'; job.error = '人物不存在或已被忽略'; job.message = job.error;
+    job.finishedAt = new Date().toISOString(); jobs.set(job.id, job); return;
+  }
+  const sourceId = picked[0].sourceId;
+  const pickedIds = new Set(picked.map((p) => p.id));
+
+  const assetById = new Map((db.assets || []).map((asset) => [asset.id, asset]));
+  // 读本文件源台账（不按签名过滤，兼容旧库向量），按分组素材取人脸。
+  const ledgerSignature = inference.ledgerSignature();
+  const ledgerWriter = createLedgerWriter(sourceId);
+  const ledger = new Map();
+  try {
+    const text = await fs.readFile(ledgerFileOf(sourceId), 'utf8');
+    for (const line of text.split('\n')) {
+      if (!line.trim()) continue;
+      let row; try { row = JSON.parse(line); } catch { continue; }
+      if (row && row.id) ledger.set(row.id, row);
+    }
+  } catch { /* 无台账时降级为空 */ }
+
+  const ignored = ignoredPeopleForSource(db, sourceId);
+  const excludedKeys = excludedFaceKeySet(db);
+  const targetIds = new Set();
+  for (const p of picked) for (const assetId of (p.assetIds || [])) targetIds.add(assetId);
+  job.total = targetIds.size; job.processed = 0; job.errors = 0;
+  const pool = [];
+  let backfilled = 0;
+  let backfillErrors = 0;
+  for (const assetId of targetIds) {
+    if (job.cancelled) {
+      await ledgerWriter.flush();
+      job.status = 'cancelled'; job.finishedAt = new Date().toISOString(); jobs.set(job.id, job); return;
+    }
+    let row = ledger.get(assetId);
+    const asset = assetById.get(assetId);
+    if (!row) {
+      // 台账缺该素材的人脸向量：补跑本地检测，过人体二次校验后写回台账缓存，供本次重聚与后续复用。
+      if (!asset || asset.sourceId !== sourceId) { job.processed += 1; continue; }
+      try {
+        const result = await inference.analyzeAsset(asset.path, { maxVideoFrames: 16 });
+        await applyHumanGate(asset, result);
+        if (result.state !== 'ok') { backfillErrors += 1; job.errors += 1; job.processed += 1; continue; }
+        row = { id: asset.id, mt: asset.modifiedAt, sz: asset.size, sig: ledgerSignature, faces: tidyFaces(result), fs: result.filterStats };
+        ledger.set(assetId, row);
+        await ledgerWriter.push(row);
+        backfilled += 1;
+      } catch {
+        backfillErrors += 1; job.errors += 1; job.processed += 1; continue;
+      }
+    }
+    for (const face of row.faces || []) {
+      if (!Array.isArray(face.embedding)) continue;
+      const entry = {
+        embedding: face.embedding, assetId, assetType: asset?.type || 'image',
+        path: asset?.path || '', folder: asset?.folder || '', sourceId,
+        box: face.box, score: face.score, quality: face.quality, frameIndex: face.frameIndex,
+      };
+      if (excludedKeys.has(faceKey(entry))) continue;
+      if (ignoredFaceMatch(entry, ignored)) continue;
+      pool.push(entry);
+    }
+    job.processed += 1;
+    job.current = asset?.fileName || assetId;
+    job.message = `重新识别：${job.processed}/${job.total}，当前 ${job.current}`;
+    job.lastProgressAt = Date.now();
+    jobs.set(job.id, job);
+  }
+  await ledgerWriter.flush();
+
+  const failJob = (error) => {
+    job.status = 'failed'; job.error = error; job.message = error;
+    job.finishedAt = new Date().toISOString(); jobs.set(job.id, job);
+  };
+  if (!pool.length) return failJob('该分组素材未检测到可用人脸，请先确认素材清晰后再重新识别');
+
+  const groups = clusterFaces(pool, clusterOptionsFor(pool));
+  if (!groups.length) return failJob('未能重新分组');
+  groups.sort((a, b) => b.faces.length - a.faces.length);
+
+  const toHits = (group) => group.faces.map(({ embedding, ...face }) => face);
+  const toAssetIds = (group) => [...new Set(group.faces.map((face) => face.assetId))];
+  const toFolders = (group) => [...new Set(group.faces.map((face) => face.folder).filter(Boolean))];
+  const mergeCentroidVectors = (a, aCount, b, bCount) => {
+    if (!a) return b; if (!b) return a;
+    const wa = Math.max(0, Number(aCount) || 0), wb = Math.max(0, Number(bCount) || 0), total = wa + wb;
+    if (!total) return a;
+    const merged = a.map((v, i) => v * (wa / total) + (b[i] ?? 0) * (wb / total));
+    let norm = 0; for (const v of merged) norm += v * v; norm = Math.sqrt(norm) || 1;
+    return merged.map((v) => v / norm);
+  };
+
+  let maxIndex = 0;
+  for (const p of db.people || []) {
+    const match = /-person-(\d+)$/.exec(String(p.id || ''));
+    if (match) maxIndex = Math.max(maxIndex, Number(match[1]));
+  }
+  const others = (db.people || []).filter((p) => !pickedIds.has(p.id) && personBelongsToSource(p, sourceId, db.assets || []));
+  const mergeSim = Number(process.env.FACE_RECLUSTER_MERGE || 0.52);
+
+  // 先清空被选分组的旧归属，待按归入的簇重建；质心保留作本次匹配基准。
+  for (const p of picked) {
+    p.hits = []; p.assetIds = []; p.folders = []; p.faceCount = 0;
+    delete p.pendingRebuild;
+  }
+  const absorbed = new Set();
+  const newPeople = [];
+  let mergedInto = 0; let created = 0;
+
+  const absorbInto = (target, group) => {
+    const hits = toHits(group);
+    const before = target.faceCount || (target.hits || []).length;
+    target.hits = [...(target.hits || []), ...hits];
+    target.assetIds = [...new Set([...(target.assetIds || []), ...toAssetIds(group)])];
+    target.folders = [...new Set([...(target.folders || []), ...toFolders(group)])];
+    target.centroid = mergeCentroidVectors(target.centroid, before, group.centroid, group.faces.length);
+    target.faceCount = target.hits.length;
+    const rep = group.faces[0];
+    target.representativeAssetId = rep?.assetId;
+    target.representativePath = rep?.path;
+    target.representativeBox = rep?.box;
+    target.representativeFrameIndex = rep?.frameIndex;
+  };
+
+  for (const group of groups) {
+    // 优先并入最匹配的被选分组（跨组同人合到一组）。
+    let best = null; let bestScore = -1;
+    for (const p of picked) {
+      if (!Array.isArray(p.centroid)) continue;
+      const score = cosine(p.centroid, group.centroid);
+      if (score > bestScore) { bestScore = score; best = p; }
+    }
+    if (best && bestScore >= mergeSim) {
+      absorbInto(best, group);
+      absorbed.add(best.id);
+      mergedInto += 1;
+      continue;
+    }
+    // 未匹配到被选分组：并入其它已有相似分组，否则新建待确认人物。
+    best = null; bestScore = -1;
+    for (const ex of others) {
+      if (!Array.isArray(ex.centroid)) continue;
+      const score = cosine(ex.centroid, group.centroid);
+      if (score > bestScore) { bestScore = score; best = ex; }
+    }
+    if (best && bestScore >= mergeSim) {
+      absorbInto(best, group);
+      mergedInto += 1;
+    } else {
+      maxIndex += 1;
+      const hits = toHits(group);
+      const np = {
+        id: `${sourceId}-person-${maxIndex}`,
+        name: `待确认人物 ${maxIndex}`,
+        sourceId,
+        faceCount: hits.length,
+        assetIds: toAssetIds(group),
+        folders: toFolders(group),
+        hits,
+        centroid: group.centroid,
+        representativeAssetId: group.faces[0]?.assetId,
+        representativePath: group.faces[0]?.path,
+        representativeBox: group.faces[0]?.box,
+        representativeFrameIndex: group.faces[0]?.frameIndex,
+      };
+      newPeople.push(np);
+      others.push(np);
+      created += 1;
+    }
+  }
+
+  // 未被任何簇归入的被选分组视为空壳，移除避免残留。
+  const keptPicked = picked.filter((p) => absorbed.has(p.id));
+  let people = [...keptPicked, ...others, ...newPeople];
+  people = dedupeVideoOwners(people, db.assets || []);
+  db.people = people;
+  await saveDb(db);
+  job.people = db.people;
+  job.faces = pool.length;
+  const keptNames = keptPicked.map((p) => p.name || '待确认人物').join('、') || picked[0].name || '待确认人物';
+  job.result = { faces: pool.length, groups: groups.length, backfilled, backfillErrors, mergedInto, created, kept: keptNames };
+  job.status = 'completed';
+  job.finishedAt = new Date().toISOString();
+  job.message = `重新识别完成：${pool.length} 张脸分为 ${groups.length} 组`;
+  jobs.set(job.id, job);
+  apiLog(`  recluster: ${keptNames} 人脸 ${pool.length} 重聚 ${groups.length} 组，补推理 ${backfilled}（失败 ${backfillErrors}），并入已有 ${mergedInto}，新建 ${created}\n`);
+}
 
 function recountSourceCounts(db, source) {
   const assets = (db.assets || []).filter((asset) => asset.sourceId === source.id);
@@ -2859,39 +3074,32 @@ function folderWithin(folder, base) {
   return fl === bl || fl.startsWith(`${bl}\\`) || fl.startsWith(`${bl}/`);
 }
 
-function personFolderSummary(db, person) {
-  const assets = (db.assets || []).filter((asset) => (person.assetIds || []).includes(asset.id));
-  const groups = new Map();
-  for (const asset of assets) {
-    const key = `${asset.sourceId}|${asset.folder || '.'}`;
-    if (!groups.has(key)) groups.set(key, { sourceId: asset.sourceId, folder: asset.folder || '.', hit: 0 });
-    groups.get(key).hit += 1;
-  }
+function personFolderSummary(db, person, type) {
+  const typeFilter = type === 'image' || type === 'video' ? type : null;
+  const allAssets = db.assets || [];
   const owners = new Map();
-  for (const item of db.people || []) for (const assetId of item.assetIds || []) {
-    if (!owners.has(assetId)) owners.set(assetId, new Set());
-    owners.get(assetId).add(item.id);
-  }
+  const faceIds = new Set();
+  for (const item of db.people || []) for (const assetId of item.assetIds || []) { faceIds.add(assetId); if (!owners.has(assetId)) owners.set(assetId, new Set()); owners.get(assetId).add(item.id); }
+  for (const item of db.ignoredPeople || []) for (const assetId of item.assetIds || []) faceIds.add(assetId);
   const ignoredEntries = db.ignoredPeople || [];
   const ignoredPersonById = new Map();
   for (const item of db.people || []) ignoredPersonById.set(item.id, ignoredPersonMatch(item, ignoredEntries));
+  const closure = collectFolderClosure(allAssets, faceIds, person.assetIds || [], { minCoverage: FOLDER_INCLUDE_MIN_COVERAGE, minHits: FOLDER_INCLUDE_MIN_HITS });
   const rows = [];
-  for (const group of groups.values()) {
-    const source = (db.sources || []).find((item) => item.id === group.sourceId);
+  for (const dir of closure.dirs) {
+    const source = (db.sources || []).find((item) => item.id === person.sourceId);
     if (!source) continue;
-    const bucket = (db.assets || []).filter((asset) => asset.sourceId === group.sourceId && folderWithin(asset.folder || '.', group.folder));
+    const bucket = allAssets.filter((asset) => asset.sourceId === person.sourceId && folderWithin(asset.folder || '.', dir.folder) && (!typeFilter || asset.type === typeFilter));
     const otherIds = new Set();
     for (const asset of bucket) for (const pid of owners.get(asset.id) || []) if (pid !== person.id && !ignoredPersonById.get(pid)) otherIds.add(pid);
     const otherNames = [...otherIds].map((pid) => (db.people || []).find((item) => item.id === pid)?.name || '待确认人物');
-    const coverage = bucket.length ? group.hit / bucket.length : 0;
-    const rootLevel = group.folder === '.' || group.folder === '';
-    // 与「包含命中文件夹」展开同一口径：占比不到 80% 的目录不算这个人的目录，
-    // 既不整份计入，也不允许「整体整理」（否则会把整目录别人的素材搬走）。
-    const eligible = !rootLevel && coverage >= FOLDER_INCLUDE_MIN_COVERAGE && group.hit >= FOLDER_INCLUDE_MIN_HITS;
-    rows.push({ sourceId: group.sourceId, sourceLabel: source.label || source.path, folder: group.folder, displayName: group.folder === '.' ? '根目录' : group.folder, isRoot: rootLevel, hit: group.hit, total: bucket.length, coverage, eligible, others: otherNames.length, otherNames, canTransfer: eligible });
+    const faceTotal = bucket.filter((asset) => faceIds.has(asset.id)).length;
+    const coverage = faceTotal ? dir.hit / faceTotal : 0;
+    rows.push({ sourceId: person.sourceId, sourceLabel: source.label || source.path, folder: dir.folder, displayName: dir.folder, isRoot: false, hit: dir.hit, total: bucket.length, faceTotal, coverage, eligible: dir.eligible, others: otherNames.length, otherNames, canTransfer: dir.eligible });
   }
   rows.sort((a, b) => b.total - a.total);
-  return { personId: person.id, name: person.name || '待确认人物', faceCount: person.faceCount || 0, mediaCount: assets.length, folders: rows };
+  const hitAssets = allAssets.filter((asset) => (person.assetIds || []).includes(asset.id) && (!typeFilter || asset.type === typeFilter));
+  return { personId: person.id, name: person.name || '待确认人物', faceCount: person.faceCount || 0, mediaCount: hitAssets.length, folders: rows };
 }
 
 function ensureExportedFolderSource(db, folderPath, label, personId) {
@@ -2933,6 +3141,70 @@ async function uniqueTargetPath(dir, fileName) {
     candidate = path.join(dir, `${base} (${n})${ext}`);
   }
   throw new Error(`无法为 ${fileName} 生成可用的目标文件名`);
+}
+
+// 一键整理规划：把每个可整理人物的素材归到目标目录。纯命中素材拍平到人物文件夹根目录；
+// 整份计入文件夹带进来的素材保留原相对子目录。预览与执行共用这套路径规则，避免两边不一致。
+function planAllOrganization(db, targetRoot) {
+  const scope = folderScope(db);
+  const ignoredEntries = db.ignoredPeople || [];
+  const people = [];
+  for (const person of (db.people || [])) {
+    if (ignoredPersonMatch(person, ignoredEntries)) continue;
+    const hitIds = new Set(person.assetIds || []);
+    const assetIds = [...new Set(scopedAssetIds(person, scope).filter((id) => (db.assets || []).some((a) => a.id === id)))];
+    const folderPath = path.resolve(targetRoot, person.name || '待确认人物');
+    if (!assetIds.length) {
+      people.push({ personId: person.id, name: person.name, folderPath, hitCount: 0, extraCount: 0, total: 0, items: [], skippedReason: '没有可整理的媒体' });
+      continue;
+    }
+    const items = [];
+    for (const assetId of assetIds) {
+      const asset = (db.assets || []).find((a) => a.id === assetId);
+      if (!asset) continue;
+      const isExtra = !hitIds.has(assetId);
+      const relFolder = isExtra && asset.folder && asset.folder !== '.' ? asset.folder : '';
+      const destDir = relFolder ? path.resolve(folderPath, relFolder) : folderPath;
+      const targetPath = path.join(destDir, asset.fileName);
+      items.push({ assetId, asset, destDir, relFolder, isExtra, targetPath, alreadyThere: path.resolve(asset.path).toLowerCase() === targetPath.toLowerCase() });
+    }
+    people.push({ personId: person.id, name: person.name, folderPath, hitCount: hitIds.size, extraCount: items.filter((i) => i.isExtra).length, total: items.length, items, skippedReason: null });
+  }
+  return { targetRoot, people };
+}
+
+// 一键整理·复制模式：在归档目录按人物建文件夹复制副本，原文件保留；同名已存在则跳过。
+async function copyAllOrganization(db, targetRoot) {
+  const plan = planAllOrganization(db, targetRoot);
+  const results = { copied: [], skipped: [], failed: [] };
+  for (const group of plan.people) {
+    if (group.skippedReason || !group.items.length) {
+      results.skipped.push({ personId: group.personId, name: group.name, reason: group.skippedReason || '无可复制媒体' });
+      continue;
+    }
+    const destSource = ensureExportedFolderSource(db, group.folderPath, group.name, group.personId);
+    let copied = 0; let skipped = 0; let failed = 0; const errors = [];
+    for (const item of group.items) {
+      const { asset, targetPath } = item;
+      try {
+        if (item.alreadyThere || await fs.access(targetPath).then(() => true, () => false)) { skipped += 1; continue; }
+        await fs.mkdir(item.destDir, { recursive: true });
+        await copyFileSafely(asset.path, targetPath);
+        if (!(db.assets || []).some((a) => a.id === id(targetPath))) {
+          const stat = await fs.stat(targetPath).catch(() => null);
+          const rel = path.relative(group.folderPath, targetPath);
+          db.assets.push({ id: id(targetPath), path: targetPath, relativePath: rel, folder: path.dirname(rel) === '.' ? '.' : path.dirname(rel), fileName: path.basename(targetPath), type: asset.type, extension: path.extname(targetPath).toLowerCase(), size: stat?.size || asset.size || 0, modifiedAt: stat?.mtime?.toISOString?.() || new Date().toISOString(), sourceId: destSource.id });
+        }
+        copied += 1;
+      } catch (error) { failed += 1; errors.push(error.message); }
+    }
+    recountSourceCounts(db, destSource);
+    results.copied.push({ personId: group.personId, name: group.name, copied, skipped, failed });
+    if (failed) results.failed.push({ personId: group.personId, name: group.name, error: errors.join('；') });
+  }
+  rebuildFolders(db);
+  await saveDb(db);
+  return results;
 }
 
 async function listFolderFiles(dir, base = dir, out = []) {
@@ -3415,9 +3687,10 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'GET' && url.pathname === '/api/person/folders') {
       const personId = url.searchParams.get('personId') || '';
+      const type = url.searchParams.get('type') || 'all';
       const person = (db.people || []).find((item) => item.id === personId) || (db.ignoredPeople || []).find((item) => (item.personId || item.id) === personId);
       if (!person) return json(res, 404, { error: '人物记录不存在' });
-      return json(res, 200, personFolderSummary(db, person));
+      return json(res, 200, personFolderSummary(db, person, type));
     }
     if (req.method === 'POST' && url.pathname === '/api/files/transfer') {
       const value = await body(req);
@@ -3471,11 +3744,40 @@ const server = http.createServer(async (req, res) => {
       apiLog(`  move result: status=${status} moved=${(result.moved || []).length} failed=${(result.failed || []).length} err=${result.error || ''}\n`);
       return json(res, status, result.error ? result : { ...result, db: publicDb(db) });
     }
+    if (req.method === 'POST' && url.pathname === '/api/organize/all/preview') {
+      const value = await body(req);
+      if (typeof value.targetRoot !== 'string' || !value.targetRoot || !path.isAbsolute(value.targetRoot)) return json(res, 400, { error: '请选择有效的目标根目录' });
+      const targetRoot = path.resolve(value.targetRoot);
+      if (!(await fs.stat(targetRoot).then((stat) => stat.isDirectory(), () => false))) return json(res, 400, { error: '目标根目录不存在或不是文件夹' });
+      const plan = planAllOrganization(db, targetRoot);
+      const people = [];
+      const totals = { people: 0, assets: 0, hits: 0, extras: 0, conflicts: 0, skipped: 0 };
+      for (const group of plan.people) {
+        if (group.skippedReason) {
+          people.push({ personId: group.personId, name: group.name, folderPath: group.folderPath, hitCount: 0, extraCount: 0, total: 0, conflictCount: 0, skippedReason: group.skippedReason });
+          totals.skipped += 1;
+          continue;
+        }
+        let conflictCount = 0;
+        for (const item of group.items) {
+          if (!item.alreadyThere && await fs.access(item.targetPath).then(() => true, () => false)) conflictCount += 1;
+        }
+        people.push({ personId: group.personId, name: group.name, folderPath: group.folderPath, hitCount: group.hitCount, extraCount: group.extraCount, total: group.total, conflictCount, skippedReason: null });
+        totals.people += 1; totals.assets += group.total; totals.hits += group.hitCount; totals.extras += group.extraCount; totals.conflicts += conflictCount;
+      }
+      return json(res, 200, { targetRoot, people, totals });
+    }
     if (req.method === 'POST' && url.pathname === '/api/organize/all') {
       const value = await body(req);
       if (typeof value.targetRoot !== 'string' || !value.targetRoot || !path.isAbsolute(value.targetRoot)) return json(res, 400, { error: '请选择有效的目标根目录' });
       const targetRoot = path.resolve(value.targetRoot);
       if (!(await fs.stat(targetRoot).then((stat) => stat.isDirectory(), () => false))) return json(res, 400, { error: '目标根目录不存在或不是文件夹' });
+      const mode = value.mode === 'copy' ? 'copy' : 'move';
+      if (mode === 'copy') {
+        const results = await copyAllOrganization(db, targetRoot);
+        apiLog(`  organize/all copy: copied=${results.copied.length} skipped=${results.skipped.length} failed=${results.failed.length} target=${targetRoot}\n`);
+        return json(res, 200, { mode: 'copy', ...results, db: publicDb(db) });
+      }
       const ignoredEntries = db.ignoredPeople || [];
       const results = { moved: [], skipped: [], failed: [] };
       const scope = folderScope(db);
@@ -3492,8 +3794,8 @@ const server = http.createServer(async (req, res) => {
         } catch (error) { results.failed.push({ personId: person.id, name: person.name, error: error.message }); }
       }
       await saveDb(db);
-      apiLog(`  organize/all: moved=${results.moved.length} skipped=${results.skipped.length} failed=${results.failed.length} target=${targetRoot}\n`);
-      return json(res, 200, { ...results, db: publicDb(db) });
+      apiLog(`  organize/all move: moved=${results.moved.length} skipped=${results.skipped.length} failed=${results.failed.length} target=${targetRoot}\n`);
+      return json(res, 200, { mode: 'move', ...results, db: publicDb(db) });
     }
     if (req.method === 'POST' && url.pathname === '/api/organization/undo') {
       const value = await body(req); if (!value.operationId) return json(res, 400, { error: '缺少整理操作编号' });
@@ -3518,6 +3820,28 @@ const server = http.createServer(async (req, res) => {
       const person = db.people.find((item) => item.id === value.personId) || db.ignoredPeople.find((item) => item.personId === value.personId || item.id === value.personId);
       if (!person) return json(res, 404, { error: '人物不存在' });
       const oldName = person.name;
+      const inPeople = db.people.some((item) => item.id === person.id);
+      const untitled = /^待确认人物\s*\d*$/.test(name);
+      // 同一文件源内已有同名分组：把当前组并入已有组（保留已有组的 id/名字/锚点），不再生成第二个同名壳。
+      const owner = inPeople && !untitled
+        ? (db.people || [])
+            .filter((item) => item.id !== person.id && item.name === name && personBelongsToSource(item, person.sourceId, db.assets || []))
+            .sort((a, b) => (b.assetIds || []).length - (a.assetIds || []).length)[0]
+        : null;
+      if (owner) {
+        if (activeJobForSource(person.sourceId)) return json(res, 409, { error: '人脸识别正在进行，请完成后再合并人物' });
+        absorbPerson(owner, person);
+        db.people = (db.people || []).filter((item) => item.id !== person.id);
+        db.organizationFolders = (db.organizationFolders || []).filter((binding) => binding.personId !== person.id);
+        refreshRecognitionRunAfterAssetChange(db, person.sourceId);
+        if (db.recognitionRuns?.[person.sourceId]) {
+          db.recognitionRuns[person.sourceId] = { ...db.recognitionRuns[person.sourceId], peopleCount: (db.people || []).filter((item) => personBelongsToSource(item, person.sourceId, db.assets || [])).length, stale: true, staleReason: '人物已合并，建议重新执行人脸识别以应用过滤规则' };
+        }
+        await saveDb(db);
+        dbRevision += 1;
+        apiLog(`  person/rename: 同名并入 ${owner.name} <- ${oldName} (${person.id})\n`);
+        return json(res, 200, { ...publicDb(db), mergedInto: { id: owner.id, name: owner.name, assets: (owner.assetIds || []).length } });
+      }
       person.name = name;
       // 用户手动改名后，这组不再受「按文件夹自动命名」影响
       person.nameSource = 'manual';
@@ -3544,12 +3868,15 @@ const server = http.createServer(async (req, res) => {
       const oldMergedIds = Array.isArray(person.mergedIds) ? [...person.mergedIds] : [];
       const oldNameShare = person.nameShare;
       const oldNameFolder = person.nameFolder;
+      const oldPendingRebuild = person.pendingRebuild === true;
       const match = /-person-(\d+)$/.exec(String(person.id || ''));
       person.name = match ? `待确认人物 ${match[1]}` : '待确认人物';
       delete person.nameSource;
       person.mergedIds = [];
       delete person.nameShare;
       delete person.nameFolder;
+      // 撤销命名：标记为待重建，下次增量识别会把该组素材重新纳入聚类，而不是保留旧壳。
+      person.pendingRebuild = true;
       try {
         await saveDb(db);
         return json(res, 200, { ...publicDb(db), person });
@@ -3559,6 +3886,7 @@ const server = http.createServer(async (req, res) => {
         person.mergedIds = oldMergedIds;
         if (oldNameShare != null) person.nameShare = oldNameShare; else delete person.nameShare;
         if (oldNameFolder) person.nameFolder = oldNameFolder; else delete person.nameFolder;
+        if (oldPendingRebuild) person.pendingRebuild = true; else delete person.pendingRebuild;
         return json(res, 409, { error: `撤销命名失败：${error.message}` });
       }
     }
@@ -3634,6 +3962,30 @@ const server = http.createServer(async (req, res) => {
       const result = excludePersonAssets(db, person, targetIds);
       await saveDb(db);
       return json(res, 200, { ...publicDb(db), excluded: result.dropped, removedAssets: result.removedAssets.length, removedPerson: result.removedPerson, folder, person: result.person });
+    }
+    // 单组重新识别：只对该分组名下素材的人脸重新聚类，把混进来的别人拆出来；
+    // 最大簇回写原分组（保留命名/锚点），其余簇先与全库比对，同人并入已有组，否则新建待确认人物。
+    if (req.method === 'POST' && url.pathname === '/api/person/recluster') {
+      const value = await body(req);
+      const ids = Array.isArray(value.personIds) ? value.personIds.filter(Boolean) : (value.personId ? [value.personId] : []);
+      if (!ids.length) return json(res, 400, { error: '人物编号不能为空' });
+      const picked = (db.people || []).filter((item) => ids.includes(item.id));
+      if (!picked.length) return json(res, 404, { error: '人物不存在或已被忽略' });
+      const sourceId = picked[0].sourceId;
+      if (picked.some((p) => p.sourceId !== sourceId)) return json(res, 400, { error: '只能在同一文件源内批量重新识别' });
+      const source = (db.sources || []).find((item) => item.id === sourceId);
+      if (!source) return json(res, 404, { error: '人物所属文件源不存在' });
+      if (activeJobForSource(sourceId)) return json(res, 409, { error: '人脸识别正在进行，请完成后再操作' });
+
+      const total = picked.reduce((sum, p) => sum + (p.assetIds || []).length, 0);
+      const jobId = `${sourceId}-recluster-${crypto.randomUUID().slice(0, 8)}`;
+      const job = {
+        id: jobId, sourceId, kind: 'recluster', label: '重新识别',
+        total, processed: 0, errors: 0, current: '',
+        message: '重新识别已排队', status: 'queued', personIds: ids, personName: picked.map((p) => p.name || '待确认人物').join('、'),
+      };
+      const queued = enqueueJob(job, () => runReclusterJob(job, ids));
+      return json(res, 202, { jobId, personIds: ids, status: job.status, total: job.total, ...queued });
     }
     if (req.method === 'POST' && url.pathname === '/api/person/ignore-low') {
       const value = await body(req);
@@ -3782,6 +4134,52 @@ const server = http.createServer(async (req, res) => {
       dbRevision += 1;
       apiLog(`  people/merge: source=${sourceId} target=${targetPersonId} merged=${toMerge.map((p) => p.id).join(',') || 'none'}\n`);
       return json(res, 200, { ...publicDb(db), merged: true, mergedPerson: merged });
+    }
+    // 存量同名分组一次性归并：仅同一文件源内、按名字相同，并入素材最多的既有组；不跨源、不做人脸相似度校验。
+    if (req.method === 'POST' && url.pathname === '/api/people/merge-duplicates') {
+      const busy = (db.sources || []).some((source) => activeJobForSource(source.id));
+      if (busy) return json(res, 409, { error: '人脸识别正在进行，请完成后再合并重复分组' });
+      const groups = new Map();
+      for (const person of db.people || []) {
+        const name = String(person.name || '').trim();
+        if (!name || /^待确认人物\s*\d+$/.test(name)) continue;
+        const key = `${person.sourceId || ''}||${name}`;
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(person);
+      }
+      const absorbedIds = new Set();
+      const report = [];
+      const touchedSources = new Set();
+      for (const arr of groups.values()) {
+        if (arr.length < 2) continue;
+        arr.sort((a, b) => (b.assetIds || []).length - (a.assetIds || []).length);
+        const target = arr[0];
+        const absorbed = arr.slice(1);
+        for (const other of absorbed) {
+          absorbPerson(target, other);
+          absorbedIds.add(other.id);
+          touchedSources.add(target.sourceId);
+        }
+        report.push({
+          name: target.name, sourceId: target.sourceId, target: target.id,
+          targetAssets: (target.assetIds || []).length,
+          absorbed: absorbed.map((other) => ({ id: other.id, assets: (other.assetIds || []).length })),
+        });
+      }
+      if (absorbedIds.size) {
+        db.people = (db.people || []).filter((person) => !absorbedIds.has(person.id));
+        db.organizationFolders = (db.organizationFolders || []).filter((binding) => !absorbedIds.has(binding.personId));
+        for (const sourceId of touchedSources) {
+          refreshRecognitionRunAfterAssetChange(db, sourceId);
+          if (db.recognitionRuns?.[sourceId]) {
+            db.recognitionRuns[sourceId] = { ...db.recognitionRuns[sourceId], peopleCount: (db.people || []).filter((person) => personBelongsToSource(person, sourceId, db.assets || [])).length, stale: true, staleReason: '人物已合并，建议重新执行人脸识别以应用过滤规则' };
+          }
+        }
+        await saveDb(db);
+        dbRevision += 1;
+      }
+      apiLog(`  people/merge-duplicates: 归并 ${absorbedIds.size} 个分组到 ${report.length} 个同名组\n`);
+      return json(res, 200, { ...publicDb(db), duplicateMerge: { groups: report.length, absorbed: absorbedIds.size, report } });
     }
     if (req.method === 'POST' && (url.pathname === '/api/person/unignore' || url.pathname === '/api/person/restore')) {
       const value = await body(req);
@@ -4436,20 +4834,36 @@ const server = http.createServer(async (req, res) => {
       if (selectedSource?.kind === 'organized-category') return json(res, 409, { error: '人物整理目录用于分类浏览；请在原始文件源运行识别，避免重复生成分类结果' });
       const activeJob = [...jobs.values()].find((job) => job.sourceId === sourceId && ['queued', 'running'].includes(job.status));
       if (activeJob) return json(res, 202, { jobId: activeJob.id, sourceId, total: activeJob.total, status: activeJob.status, reused: true });
-      const mode = value.mode === 'full' ? 'full' : 'incremental';
+      const mode = value.mode === 'full' ? 'full' : value.mode === 'ungrouped' ? 'ungrouped' : 'incremental';
       // 增量：只补没扫过的文件。没有台账时用现有人物的素材反推一份，旧库升级后不必重跑全量。
       let ledgerBase = db.faceScans?.[sourceId]?.assetIds;
       if (!Array.isArray(ledgerBase)) ledgerBase = (db.people || []).filter((person) => person.sourceId === sourceId).flatMap((person) => person.assetIds || []);
       const scanned = new Set(ledgerBase);
-      if (mode === 'incremental') candidates = candidates.filter((asset) => !scanned.has(asset.id));
-      if (!candidates.length) return json(res, 200, { upToDate: true, mode, sourceId, total: 0, message: '没有新的文件需要识别，人物分组已是最新' });
+      // 撤销命名的待重建分组：其素材也一并重新纳入聚类，不被增量台账跳过。
+      const rebuildIds = new Set();
+      for (const p of db.people || []) if (p.sourceId === sourceId && p.pendingRebuild) for (const id of p.assetIds || []) rebuildIds.add(id);
+      if (mode === 'incremental') {
+        candidates = candidates.filter((asset) => !scanned.has(asset.id) || rebuildIds.has(asset.id));
+      } else if (mode === 'ungrouped') {
+        // 未分组：只重跑「台账检出过脸、但既没进任何人物组、也没被忽略/排除」的素材。
+        const groupedIds = new Set();
+        for (const p of db.people || []) if (p.sourceId === sourceId) for (const id of p.assetIds || []) groupedIds.add(id);
+        for (const p of db.ignoredPeople || []) if (!p.sourceId || p.sourceId === sourceId) for (const id of p.assetIds || []) groupedIds.add(id);
+        for (const ex of db.excludedFaces || []) if (ex.assetId) groupedIds.add(ex.assetId);
+        const facedIds = await loadLedgerFacedAssetIds(sourceId);
+        candidates = candidates.filter((asset) => !groupedIds.has(asset.id) && facedIds.has(asset.id));
+      }
+      if (!candidates.length) {
+        const message = mode === 'ungrouped' ? '没有检出过脸但尚未分组的素材，人物分组已是最新' : '没有新的文件需要识别，人物分组已是最新';
+        return json(res, 200, { upToDate: true, mode, sourceId, total: 0, message });
+      }
       const jobId = id(`${sourceId}|${Date.now()}|${Math.random()}`);
       const job = { id: jobId, sourceId, kind: 'recognize', mode, total: candidates.length, processed: 0, faces: 0, errors: 0, filterStats: emptyFilterStats(), current: '', message: '识别任务已排队', status: 'queued', startedAt: new Date().toISOString(), people: [] };
       const includeFoldersForSource = value.includeFolderOnMatch ?? selectedSource?.includeFolderOnMatch ?? db.settings.includeFolderOnMatch;
       liveRecognition.delete(sourceId);
       const queued = enqueueJob(job, async () => {
         try {
-          await runRecognitionJob(job, candidates, includeFoldersForSource, { mode, ledgerBase });
+          await runRecognitionJob(job, candidates, includeFoldersForSource, { mode, ledgerBase, forceReanalyze: mode === 'ungrouped' });
         } catch (error) {
           // 失败也要把摘要写进库，界面上才能看到“上次识别失败”而不是空白。
           try {

@@ -48,7 +48,7 @@ export function composePeopleFromGroups(groups, { mode, previous = [], sourceId,
     if (best && bestScore >= joinThreshold) {
       const gained = group.faces.map(({ embedding, ...face }) => face);
       const anchor = isAnchorPerson(best);
-      const rebuild = mode === 'full' && !anchor;
+      const rebuild = best.pendingRebuild === true || (mode === 'full' && !anchor);
       if (rebuild && !best._rebuilt) {
         // 非锚点旧壳首次被新簇接上：以本次新聚类重建，丢弃历史残留 hits；
         // 旧质心基于残留脸不可信，一并用新簇质心替换，避免把残留脸的向量摊进新质心。
@@ -60,6 +60,7 @@ export function composePeopleFromGroups(groups, { mode, previous = [], sourceId,
         best.representativePath = group.faces[0]?.path;
         best.representativeBox = group.faces[0]?.box;
         best.representativeFrameIndex = group.faces[0]?.frameIndex;
+        delete best.pendingRebuild;
         best._rebuilt = true;
       } else {
         best.hits = [...(best.hits || []), ...gained];
@@ -90,7 +91,9 @@ export function composePeopleFromGroups(groups, { mode, previous = [], sourceId,
       });
     }
   }
-  const result = mode === 'full' ? kept.filter((person) => person._matched || isAnchorPerson(person)) : kept;
+  let result = mode === 'full' ? kept.filter((person) => person._matched || isAnchorPerson(person)) : kept;
+  // 增量下，撤销命名后待重建、且本轮新聚类没接上的旧壳直接丢弃，不再保留残留分组。
+  result = result.filter((person) => !(person.pendingRebuild === true && !person._matched));
   for (const person of result) { delete person._matched; delete person._rebuilt; }
   return { people: result, joined, created };
 }
