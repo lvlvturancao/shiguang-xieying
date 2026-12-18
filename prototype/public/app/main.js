@@ -714,10 +714,10 @@
         <td><div class="fname">${folderIconSvg()}<span class="nm" title="${esc(folder.folder === '.' ? '文件源根目录' : folder.folder)}">${esc(folder.folder === '.' ? '文件源根目录' : folderTailOf(folder.folder))}</span>${sole}</div><div class="fsub">${esc(folder.sourceLabel || '')} · ${esc(folder.folder === '.' ? '文件源根目录' : folder.folder)}</div></td>
         <td class="num" style="width:86px">${folder.total}</td>
         <td style="width:170px"><div class="covline"><span class="cov${pct < 30 ? ' low' : ''}"><i style="width:${Math.max(3, Math.min(100, pct))}%"></i></span><b>${pct}%</b></div><div class="fsub">识别到本人 ${folder.hit}${folder.total > folder.hit ? ` · 未识别 ${folder.total - folder.hit}` : ''}</div></td>
-        <td style="width:196px"><div class="factions">${actions}</div></td>
+        <td style="width:240px"><div class="factions">${actions}</div></td>
       </tr>`;
     }).join('');
-    return `<table class="btable ftable"><thead><tr><th style="width:38px"></th>${th('name', '文件夹')}${th('count', '项数', '86px')}${th('rate', '识别率', '170px')}<th style="width:196px">操作</th></tr></thead><tbody>${rows}</tbody></table>`;
+    return `<table class="btable ftable"><thead><tr><th style="width:38px"></th>${th('name', '文件夹')}${th('count', '项数', '86px')}${th('rate', '识别率', '170px')}<th style="width:240px">操作</th></tr></thead><tbody>${rows}</tbody></table>`;
   }
   function detailSelectedItems() {
     const person = activePersonObj();
