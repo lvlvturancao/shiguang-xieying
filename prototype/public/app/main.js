@@ -702,11 +702,13 @@
       const sel = personSel.has(`d:${key}`);
       const sole = folder.others ? `<span class="pill shared">另有 ${folder.others} 个人物</span>` : '<span class="pill sole">只有本人</span>';
       const missReason = folder.hit < 2 ? `仅命中 ${folder.hit} 条，需 ≥2 条` : `占比 ${pct}%，未达 80%`;
+      const viewBtn = `<button class="btn" type="button" data-folder-photos="${esc(key)}">只看${personMediaWord()}</button>`;
+      const excludeBtn = `<button class="btn" type="button" data-folder-exclude="${esc(key)}">排除此文件夹</button>`;
       const actions = folder.canTransfer
-        ? `<button class="btn" type="button" data-folder-transfer="${esc(key)}">整体整理</button><button class="btn" type="button" data-folder-photos="${esc(key)}">只看${personMediaWord()}</button>`
+        ? `<button class="btn" type="button" data-folder-transfer="${esc(key)}">整体整理</button>${viewBtn}${excludeBtn}`
         : folder.isRoot
-          ? `<span class="pill miss">根目录仅支持按${personMediaWord()}</span>`
-          : `<span class="pill miss">${missReason}，不整份计入</span><button class="btn" type="button" data-folder-photos="${esc(key)}">只看${personMediaWord()}</button>`;
+          ? `<span class="pill miss">根目录仅支持按${personMediaWord()}</span>${viewBtn}${excludeBtn}`
+          : `<span class="pill miss">${missReason}，不整份计入</span>${viewBtn}${excludeBtn}`;
       return `<tr class="${sel ? 'sel' : ''}" data-dfentry="${esc(key)}">
         <td><span class="cbox"></span></td>
         <td><div class="fname">${folderIconSvg()}<span class="nm" title="${esc(folder.folder === '.' ? '文件源根目录' : folder.folder)}">${esc(folder.folder === '.' ? '文件源根目录' : folderTailOf(folder.folder))}</span>${sole}</div><div class="fsub">${esc(folder.sourceLabel || '')} · ${esc(folder.folder === '.' ? '文件源根目录' : folder.folder)}</div></td>
@@ -3893,7 +3895,32 @@
       const stillThere = (db.people || []).some((item) => item.id === personId);
       if (!stillThere) { activePerson = null; personDetail = false; setView('people'); }
       render();
-      toast(result.removedPerson ? `「${name}」的${personMediaWord()}都是误识别，该分组已移除` : `已从「${name}」排除 ${personMediaUnit(result.removedAssets)}`);
+      toast(result.removedPerson ? `「${name}」的${personMediaWord()}都是误识别，该分组已排除` : `已从「${name}」排除 ${personMediaUnit(result.removedAssets)}`);
+    } catch (error) {
+      toast(`排除失败：${error.message}`);
+      setStatus(`排除失败：${error.message}`, 'error');
+    }
+  }
+  async function excludePersonFolder(key) {
+    if (syncBusyBlock()) return;
+    const cut = String(key || '').indexOf('|');
+    if (cut < 0) return;
+    const sourceId = key.slice(0, cut);
+    const folder = key.slice(cut + 1) || '.';
+    const person = activePersonObj();
+    if (!person) return;
+    const name = person.name || '该人物';
+    const folderLabel = folder === '.' ? '文件源根目录' : folderTailOf(folder);
+    if (!confirm(`将把「${name}」在「${folderLabel}」下的命中素材从分组中排除？\n\n文件不会被删除，只是不再算作这个人物；重新识别也不会再聚回来。`)) return;
+    try {
+      const result = await postJson('/api/person/folders/exclude', { personId: person.id, folder, sourceId });
+      db = { ...db, ...result };
+      personSel.clear(); personAnchor = null;
+      const stillThere = (db.people || []).some((item) => item.id === person.id);
+      if (!stillThere) { activePerson = null; activeFolder = null; personDetail = false; setView('people'); }
+      await loadPersonFolders();
+      render();
+      toast(result.removedPerson ? `「${name}」的素材都是误识别，该分组已排除` : `已将「${folderLabel}」从「${name}」排除`);
     } catch (error) {
       toast(`排除失败：${error.message}`);
       setStatus(`排除失败：${error.message}`, 'error');
@@ -4818,6 +4845,7 @@
     const transferLaunch = event.target.closest('[data-transfer]'); if (transferLaunch) { openTransfer(transferLaunch.dataset.transfer); return; }
     const folderTransfer = event.target.closest('[data-folder-transfer]'); if (folderTransfer) { openTransfer('folders', [folderTransfer.dataset.folderTransfer]); return; }
     const folderPhotos = event.target.closest('[data-folder-photos]'); if (folderPhotos) { openPersonFolderFilter(folderPhotos.dataset.folderPhotos); return; }
+    const folderExclude = event.target.closest('[data-folder-exclude]'); if (folderExclude) { await excludePersonFolder(folderExclude.dataset.folderExclude); return; }
     const scopeOpt = event.target.closest('[data-scope]'); if (scopeOpt) { if (!scopeOpt.disabled) setTransferScope(scopeOpt.dataset.scope); return; }
     const modeOpt = event.target.closest('[data-mode]'); if (modeOpt) { setTransferMode(modeOpt.dataset.mode); return; }
     const folderPick = event.target.closest('[data-folder-key]'); if (folderPick) { event.preventDefault(); toggleTransferFolder(folderPick.dataset.folderKey); return; }

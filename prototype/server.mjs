@@ -2051,6 +2051,45 @@ function excludedFaceKeySet(db) {
   return new Set((db.excludedFaces || []).map((item) => item?.faceKey).filter(Boolean));
 }
 
+// 把指定素材从该人物分组中排除（按素材 / 按文件夹最终都走这里）。
+// 被移出的人脸位置记入 excludedFaces；整组都被排除时撤掉空分组。
+function excludePersonAssets(db, person, targetIds) {
+  const target = new Set([...targetIds].map(String));
+  const dropped = (person.hits || []).filter((hit) => target.has(String(hit.assetId)));
+  if (!dropped.length) return { dropped: 0, removedAssets: [], removedPerson: false, person };
+  const hits = (person.hits || []).filter((hit) => !target.has(String(hit.assetId)));
+  const assetIds = (person.assetIds || []).filter((assetId) => !target.has(String(assetId)));
+  const now = new Date().toISOString();
+  const known = excludedFaceKeySet(db);
+  const added = [];
+  for (const hit of dropped) {
+    const key = faceKey(hit);
+    if (known.has(key)) continue;
+    known.add(key);
+    added.push({ sourceId: person.sourceId, personId: person.id, assetId: hit.assetId, frameIndex: hit.frameIndex ?? 0, box: hit.box || [], faceKey: key, excludedAt: now });
+  }
+  db.excludedFaces = [...(db.excludedFaces || []), ...added];
+  const removedAssets = [...new Set(dropped.map((hit) => String(hit.assetId)))];
+  if (!hits.length && !assetIds.length) {
+    db.people = (db.people || []).filter((item) => item.id !== person.id);
+    return { dropped: dropped.length, removedAssets, removedPerson: true, person };
+  }
+  const first = hits[0];
+  const lostRepresentative = target.has(String(person.representativeAssetId));
+  person.hits = hits;
+  person.assetIds = assetIds;
+  person.faceCount = hits.length;
+  person.folders = [...new Set(hits.map((hit) => hit.folder).filter(Boolean))];
+  if (lostRepresentative) {
+    person.representativeAssetId = first?.assetId;
+    person.representativePath = first?.path;
+    person.representativeBox = first?.box;
+    person.representativeFrameIndex = first?.frameIndex;
+  }
+  db.people = (db.people || []).map((item) => (item.id === person.id ? person : item));
+  return { dropped: dropped.length, removedAssets, removedPerson: false, person };
+}
+
 // ---- 按文件夹名自动命名人物 ----
 // 规则：一个人物的素材如果集中在某个目录下，就用这个目录名当分组名。
 // 从最贴近素材的一级目录往上找，占比达标就继续往上，直到不达标为止，取最上层达标的目录。
@@ -3737,7 +3776,7 @@ const server = http.createServer(async (req, res) => {
       await saveDb(db);
       return json(res, 200, { ...publicDb(db), ignored: true, ignoredPerson });
     }
-    // 按素材排除误识别：只把指定照片/视频帧从该人物移出，人物和其余照片保持不变；
+    // 按素材排除误识别：只把指定照片/视频帧从该人物分组中排除，人物和其余照片保持不变；
     // 被移出的人脸位置记入 excludedFaces，重新识别时不会再聚回这个人物。
     if (req.method === 'POST' && url.pathname === '/api/person/assets/exclude') {
       const value = await body(req);
@@ -3749,42 +3788,29 @@ const server = http.createServer(async (req, res) => {
       const targetIds = new Set((Array.isArray(value.assetIds) ? value.assetIds : []).map(String).filter(Boolean));
       if (!targetIds.size) return json(res, 400, { error: '要排除的照片不能为空' });
       if (activeJobForSource(source.id)) return json(res, 409, { error: '人物识别正在进行，请完成后再排除照片' });
-      const dropped = (person.hits || []).filter((hit) => targetIds.has(String(hit.assetId)));
-      if (!dropped.length) return json(res, 409, { error: '这些照片已经不在该人物下' });
-      const hits = (person.hits || []).filter((hit) => !targetIds.has(String(hit.assetId)));
-      const assetIds = (person.assetIds || []).filter((assetId) => !targetIds.has(String(assetId)));
-      const now = new Date().toISOString();
-      const known = excludedFaceKeySet(db);
-      const added = [];
-      for (const hit of dropped) {
-        const key = faceKey(hit);
-        if (known.has(key)) continue;
-        known.add(key);
-        added.push({ sourceId: person.sourceId, personId: person.id, assetId: hit.assetId, frameIndex: hit.frameIndex ?? 0, box: hit.box || [], faceKey: key, excludedAt: now });
-      }
-      db.excludedFaces = [...(db.excludedFaces || []), ...added];
-      const removedAssets = [...new Set(dropped.map((hit) => String(hit.assetId)))];
-      if (!hits.length && !assetIds.length) {
-        // 整组都是误识别：直接撤掉这个候选人物，避免留下空分组。
-        db.people = (db.people || []).filter((item) => item.id !== person.id);
-        await saveDb(db);
-        return json(res, 200, { ...publicDb(db), excluded: dropped.length, removedAssets: removedAssets.length, removedPerson: true });
-      }
-      const first = hits[0];
-      const lostRepresentative = targetIds.has(String(person.representativeAssetId));
-      person.hits = hits;
-      person.assetIds = assetIds;
-      person.faceCount = hits.length;
-      person.folders = [...new Set(hits.map((hit) => hit.folder).filter(Boolean))];
-      if (lostRepresentative) {
-        person.representativeAssetId = first?.assetId;
-        person.representativePath = first?.path;
-        person.representativeBox = first?.box;
-        person.representativeFrameIndex = first?.frameIndex;
-      }
-      db.people = (db.people || []).map((item) => (item.id === person.id ? person : item));
+      const result = excludePersonAssets(db, person, targetIds);
+      if (!result.removedAssets.length) return json(res, 409, { error: '这些照片已经不在该人物下' });
       await saveDb(db);
-      return json(res, 200, { ...publicDb(db), excluded: dropped.length, removedAssets: removedAssets.length, person });
+      return json(res, 200, { ...publicDb(db), excluded: result.dropped, removedAssets: result.removedAssets.length, removedPerson: result.removedPerson, person: result.person });
+    }
+    // 按文件夹排除：把该人物在指定文件夹（含其子目录）下命中的素材整体从分组中排除。
+    if (req.method === 'POST' && url.pathname === '/api/person/folders/exclude') {
+      const value = await body(req);
+      if (!value.personId) return json(res, 400, { error: '人物编号不能为空' });
+      const person = (db.people || []).find((item) => item.id === value.personId);
+      if (!person) return json(res, 404, { error: '人物不存在或已经被忽略' });
+      const source = (db.sources || []).find((item) => item.id === person.sourceId);
+      if (!source) return json(res, 404, { error: '人物所属文件源不存在' });
+      if (activeJobForSource(source.id)) return json(res, 409, { error: '人物识别正在进行，请完成后再排除文件夹' });
+      const folder = String(value.folder ?? '').replace(/[\\/]+$/, '') || '.';
+      if (!folder) return json(res, 400, { error: '要排除的文件夹不能为空' });
+      const targetIds = new Set(
+        (person.hits || []).filter((hit) => folderWithin(hit.folder || '.', folder)).map((hit) => String(hit.assetId))
+      );
+      if (!targetIds.size) return json(res, 409, { error: '该文件夹已经不在该人物分组下' });
+      const result = excludePersonAssets(db, person, targetIds);
+      await saveDb(db);
+      return json(res, 200, { ...publicDb(db), excluded: result.dropped, removedAssets: result.removedAssets.length, removedPerson: result.removedPerson, folder, person: result.person });
     }
     if (req.method === 'POST' && url.pathname === '/api/person/ignore-low') {
       const value = await body(req);
