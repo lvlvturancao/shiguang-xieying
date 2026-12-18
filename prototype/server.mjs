@@ -88,6 +88,20 @@ function jobLabel(job) {
   return HEAVY_JOB_LABELS[job.kind] || job.label || '任务';
 }
 
+const TERMINAL_JOB_STATUSES = new Set(['completed', 'cancelled', 'failed']);
+
+// 取出当前占槽的活跃任务；若槽位残留指向已结束/已消失的任务，自动回收槽位。
+// 避免某次异常路径漏清 runningJobId，导致新任务永久卡在 queued 不启动。
+function activeRunningJob() {
+  if (!runningJobId) return null;
+  const job = jobs.get(runningJobId);
+  if (!job || TERMINAL_JOB_STATUSES.has(job.status)) {
+    runningJobId = null;
+    return null;
+  }
+  return job;
+}
+
 function queuedJobs() {
   return [...jobs.values()]
     .filter((job) => job.status === 'queued' && typeof job.start === 'function' && !job.cancelled)
@@ -100,7 +114,8 @@ function queuePosition(job) {
 }
 
 function launchJob(job) {
-  if (runningJobId && runningJobId !== job.id) return;
+  const occupant = activeRunningJob();
+  if (occupant && occupant.id !== job.id) return;
   runningJobId = job.id;
   job.status = 'running';
   job.queuedAt = job.queuedAt || null;
@@ -130,7 +145,7 @@ function launchJob(job) {
 }
 
 function pumpJobs() {
-  if (runningJobId) return;
+  if (activeRunningJob()) return;
   // 排队期间被取消的，直接标掉，不占队位。
   for (const job of [...jobs.values()]) {
     if (job.status === 'queued' && job.cancelled && typeof job.start === 'function') {
@@ -166,7 +181,7 @@ function enqueueJob(job, start) {
   job.start = start;
   job.seq = ++jobSeq;
   if (!job.startedAt) job.startedAt = new Date().toISOString();
-  const active = runningJobId ? jobs.get(runningJobId) : null;
+  const active = activeRunningJob();
   if (active && active.id !== job.id) {
     job.status = 'queued';
     job.queuedAt = new Date().toISOString();
@@ -189,7 +204,7 @@ function cancelQueuedJob(job) {
 }
 
 function queueSnapshot() {
-  const active = runningJobId ? jobs.get(runningJobId) : null;
+  const active = activeRunningJob();
   return {
     running: active ? { id: active.id, kind: active.kind || null, label: jobLabel(active), sourceId: active.sourceId || null } : null,
     queued: queuedJobs().map((job) => ({ id: job.id, kind: job.kind || null, label: jobLabel(job), sourceId: job.sourceId || null, message: job.message })),
