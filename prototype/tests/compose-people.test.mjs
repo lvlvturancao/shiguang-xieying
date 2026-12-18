@@ -37,6 +37,26 @@ test('全量重跑：相似新簇并入人工锚点，保留其命名与归属',
   assert.ok(anchor.assetIds.includes('a1') && anchor.assetIds.includes('a2'));
 });
 
+test('全量重跑：非锚点旧壳接上后以新簇重建，历史残留 hits 不保留', () => {
+  const previous = [person('p2', '待确认人物 2', [1, 0, 0], ['b1'])]; // 自动分组，旧壳残留 b1
+  const groups = [grp([0.99, 0.01, 0], ['a2'])];
+  const { people } = composePeopleFromGroups(groups, { mode: 'full', previous, sourceId: 's1' });
+  assert.equal(people.length, 1);
+  const rebuilt = people.find((p) => p.id === 'p2');
+  assert.ok(rebuilt);
+  assert.ok(rebuilt.assetIds.includes('a2'), '新簇脸应进入重建壳');
+  assert.ok(!rebuilt.assetIds.includes('b1'), '旧壳残留 b1 应被丢弃');
+});
+
+test('全量重跑：非锚点旧壳被两个新簇接上时，两簇合并且无旧残留', () => {
+  const previous = [person('p2', '待确认人物 2', [1, 0, 0], ['b1'])];
+  const groups = [grp([0.99, 0.01, 0], ['a2']), grp([0.98, 0, 0.02], ['a3'])];
+  const { people } = composePeopleFromGroups(groups, { mode: 'full', previous, sourceId: 's1' });
+  const rebuilt = people.find((p) => p.id === 'p2');
+  assert.ok(rebuilt.assetIds.includes('a2') && rebuilt.assetIds.includes('a3'));
+  assert.ok(!rebuilt.assetIds.includes('b1'));
+});
+
 test('全量重跑：本次没接上的人工锚点仍保留，不被自动聚类拆散', () => {
   const previous = [person('p1', '张三', [1, 0, 0], ['a1'], ['old-1'])];
   const groups = [grp([0, 1, 0], ['z1'])]; // 与锚点正交，接不上

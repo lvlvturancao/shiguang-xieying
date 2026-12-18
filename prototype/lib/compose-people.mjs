@@ -46,11 +46,27 @@ export function composePeopleFromGroups(groups, { mode, previous = [], sourceId,
     }
     if (best && bestScore >= joinThreshold) {
       const gained = group.faces.map(({ embedding, ...face }) => face);
-      best.hits = [...(best.hits || []), ...gained];
-      best.assetIds = [...new Set([...(best.assetIds || []), ...group.faces.map((face) => face.assetId)])];
-      if (includeFolders) best.folders = [...new Set([...(best.folders || []), ...group.faces.map((face) => face.folder)])];
+      const anchor = isAnchorPerson(best);
+      const rebuild = mode === 'full' && !anchor;
+      if (rebuild && !best._rebuilt) {
+        // 非锚点旧壳首次被新簇接上：以本次新聚类重建，丢弃历史残留 hits；
+        // 旧质心基于残留脸不可信，一并用新簇质心替换，避免把残留脸的向量摊进新质心。
+        best.hits = [...gained];
+        best.assetIds = [...new Set(group.faces.map((face) => face.assetId))];
+        if (includeFolders) best.folders = [...new Set(group.faces.map((face) => face.folder))];
+        best.centroid = group.centroid;
+        best.representativeAssetId = group.faces[0]?.assetId;
+        best.representativePath = group.faces[0]?.path;
+        best.representativeBox = group.faces[0]?.box;
+        best.representativeFrameIndex = group.faces[0]?.frameIndex;
+        best._rebuilt = true;
+      } else {
+        best.hits = [...(best.hits || []), ...gained];
+        best.assetIds = [...new Set([...(best.assetIds || []), ...group.faces.map((face) => face.assetId)])];
+        if (includeFolders) best.folders = [...new Set([...(best.folders || []), ...group.faces.map((face) => face.folder)])];
+        best.centroid = mergeCentroid(best.centroid, best.faceCount - gained.length, centroid, gained.length);
+      }
       best.faceCount = best.hits.length;
-      best.centroid = mergeCentroid(best.centroid, best.faceCount - gained.length, centroid, gained.length);
       best._matched = true;
       joined += 1;
     } else {
@@ -74,6 +90,6 @@ export function composePeopleFromGroups(groups, { mode, previous = [], sourceId,
     }
   }
   const result = mode === 'full' ? kept.filter((person) => person._matched || isAnchorPerson(person)) : kept;
-  for (const person of result) delete person._matched;
+  for (const person of result) { delete person._matched; delete person._rebuilt; }
   return { people: result, joined, created };
 }
