@@ -74,10 +74,10 @@ const jobs = new Map();
 const liveRecognition = new Map();
 
 // ---- 重任务串行队列 ----
-// 人物识别（4 个常驻 worker）、智能分类（8 线程）、重复扫描、分辨率读取都是 CPU/磁盘密集型，
+// 人脸识别（4 个常驻 worker）、智能分类（8 线程）、重复扫描、分辨率读取都是 CPU/磁盘密集型，
 // 同时跑不会缩短总时间，只会互相抢核，并让界面唯一的进度条在两个任务之间来回跳。
 // 这里统一串行：同一时刻只允许一个任务真正运行，后来的排队，等前一个结束自动开始。
-const HEAVY_JOB_LABELS = { recognize: '人物识别', category: '智能分类', duplicate: '重复扫描', resolution: '读取分辨率', 'video-supplement': '视频补全' };
+const HEAVY_JOB_LABELS = { recognize: '人脸识别', category: '智能分类', duplicate: '重复扫描', resolution: '读取分辨率', 'video-supplement': '视频补全' };
 // running 任务长时间无进度（素材超时漏网时）判定僵死，自动结束并释放槽位，避免按钮永久“识别中”。
 const JOB_IDLE_TIMEOUT_MS = Number(process.env.SGY_JOB_IDLE_TIMEOUT_MS || 180000);
 let runningJobId = null;
@@ -502,7 +502,7 @@ async function scanSourceIntoDb(db, basePath) {
     id: sourceId,
     path: base,
     label: existing?.label || path.basename(base),
-    // 新加的文件源默认不把命中文件夹算进人物：先把人物分准，需要时在人物识别视图里单个源打开。
+    // 新加的文件源默认不把命中文件夹算进人物：先把人物分准，需要时在人脸识别视图里单个源打开。
     includeFolderOnMatch: existing ? Boolean(existing.includeFolderOnMatch) : false,
     scannedAt: new Date().toISOString(),
     counts: { images: found.images, videos: found.videos, raw: found.raw, unsupported: found.unsupported, errors: found.errors },
@@ -983,7 +983,7 @@ function refreshRecognitionRunAfterAssetChange(db, sourceId) {
     peopleCount: sourcePeople.length,
     // 文件发生变化后，历史模型结果仍可浏览，但提示用户下次识别会得到最新结果。
     stale: true,
-    staleReason: '索引文件发生变化，建议重新执行人物识别',
+    staleReason: '索引文件发生变化，建议重新执行人脸识别',
   };
 }
 
@@ -1394,7 +1394,7 @@ setTimeout(() => { prunePreviewCache().catch(() => {}); }, 60 * 1000).unref();
 setInterval(() => { scheduleCategoriesPrune(); }, 10 * 60 * 1000).unref();
 
 // ---------- 智能分类（图片场景类别，CLIP 零样本） ----------
-// 与人物识别相互独立：人物识别回答“这是谁”，智能分类回答“这是什么类型”，同一条素材可同时属于一个人物和一个类别。
+// 与人脸识别相互独立：人脸识别回答“这是谁”，智能分类回答“这是什么类型”，同一条素材可同时属于一个人物和一个类别。
 const categoryKeys = ['landscape', 'plant', 'food', 'animal', 'digital', 'person', 'selfie', 'group', 'anime', 'art', 'architecture', 'scan', 'receipt', 'card', 'qrcode', 'other'];
 const categoryLabels = { landscape: '风景', plant: '植物', food: '美食', animal: '动物', digital: '数码', person: '人物', selfie: '自拍', group: '合影', anime: '二次元', art: '人文', architecture: '建筑', scan: '文字', receipt: '票据', card: '卡证', qrcode: '二维码', other: '其他' };
 const categoriesDir = path.join(DATA, 'categories');
@@ -3755,7 +3755,7 @@ const server = http.createServer(async (req, res) => {
       const isNamed = person.name && !/^待确认人物\s*\d+$/.test(String(person.name));
       const isAnchor = isNamed || (Array.isArray(person.mergedIds) && person.mergedIds.length > 0);
       if (!isAnchor) return json(res, 400, { error: '这不是已命名或合并的分组，无需撤销' });
-      if (activeJobForSource(person.sourceId)) return json(res, 409, { error: '人物识别正在进行，请完成后再操作' });
+      if (activeJobForSource(person.sourceId)) return json(res, 409, { error: '人脸识别正在进行，请完成后再操作' });
       const oldName = person.name;
       const oldNameSource = person.nameSource;
       const oldMergedIds = Array.isArray(person.mergedIds) ? [...person.mergedIds] : [];
@@ -3786,7 +3786,7 @@ const server = http.createServer(async (req, res) => {
       if (!person) return json(res, 404, { error: '人物不存在或已经被忽略' });
       const source = (db.sources || []).find((item) => item.id === person.sourceId);
       if (!source) return json(res, 404, { error: '人物所属文件源不存在' });
-      if (activeJobForSource(source.id)) return json(res, 409, { error: '人物识别正在进行，请完成后再忽略人物' });
+      if (activeJobForSource(source.id)) return json(res, 409, { error: '人脸识别正在进行，请完成后再忽略人物' });
       const ignoredPerson = {
         id: `ignored-${source.id}-${person.id}`,
         personId: person.id,
@@ -3811,7 +3811,7 @@ const server = http.createServer(async (req, res) => {
       db.people = (db.people || []).filter((item) => item.id !== person.id);
       refreshRecognitionRunAfterAssetChange(db, source.id);
       if (db.recognitionRuns?.[source.id]) {
-        db.recognitionRuns[source.id] = { ...db.recognitionRuns[source.id], peopleCount: (db.people || []).filter((item) => personBelongsToSource(item, source.id, db.assets || [])).length, stale: true, staleReason: '人物候选已忽略，建议重新执行人物识别以应用过滤规则' };
+        db.recognitionRuns[source.id] = { ...db.recognitionRuns[source.id], peopleCount: (db.people || []).filter((item) => personBelongsToSource(item, source.id, db.assets || [])).length, stale: true, staleReason: '人物候选已忽略，建议重新执行人脸识别以应用过滤规则' };
       }
       await saveDb(db);
       return json(res, 200, { ...publicDb(db), ignored: true, ignoredPerson });
@@ -3827,7 +3827,7 @@ const server = http.createServer(async (req, res) => {
       if (!source) return json(res, 404, { error: '人物所属文件源不存在' });
       const targetIds = new Set((Array.isArray(value.assetIds) ? value.assetIds : []).map(String).filter(Boolean));
       if (!targetIds.size) return json(res, 400, { error: '要排除的照片不能为空' });
-      if (activeJobForSource(source.id)) return json(res, 409, { error: '人物识别正在进行，请完成后再排除照片' });
+      if (activeJobForSource(source.id)) return json(res, 409, { error: '人脸识别正在进行，请完成后再排除照片' });
       const result = excludePersonAssets(db, person, targetIds);
       if (!result.removedAssets.length) return json(res, 409, { error: '这些照片已经不在该人物下' });
       await saveDb(db);
@@ -3841,7 +3841,7 @@ const server = http.createServer(async (req, res) => {
       if (!person) return json(res, 404, { error: '人物不存在或已经被忽略' });
       const source = (db.sources || []).find((item) => item.id === person.sourceId);
       if (!source) return json(res, 404, { error: '人物所属文件源不存在' });
-      if (activeJobForSource(source.id)) return json(res, 409, { error: '人物识别正在进行，请完成后再排除文件夹' });
+      if (activeJobForSource(source.id)) return json(res, 409, { error: '人脸识别正在进行，请完成后再排除文件夹' });
       const folder = String(value.folder ?? '').replace(/[\\/]+$/, '') || '.';
       if (!folder) return json(res, 400, { error: '要排除的文件夹不能为空' });
       const targetIds = new Set(
@@ -3959,7 +3959,7 @@ const server = http.createServer(async (req, res) => {
       if (!target) return json(res, 404, { error: '目标人物不存在' });
       const toMerge = people.filter((item) => mergeIds.includes(item.id) && item.id !== targetPersonId);
       if (toMerge.length === 0) return json(res, 400, { error: '没有可合并的人物' });
-      if (activeJobForSource(sourceId)) return json(res, 409, { error: '人物识别正在进行，请完成后再合并人物' });
+      if (activeJobForSource(sourceId)) return json(res, 409, { error: '人脸识别正在进行，请完成后再合并人物' });
       const all = [target, ...toMerge];
       const assetIds = [...new Set(all.flatMap((p) => p.assetIds || []))];
       const folders = [...new Set(all.flatMap((p) => p.folders || p.hits?.map((hit) => hit.folder).filter(Boolean) || []))];
@@ -3991,7 +3991,7 @@ const server = http.createServer(async (req, res) => {
       db.organizationFolders = (db.organizationFolders || []).filter((binding) => binding.personId === targetPersonId || !mergeIds.includes(binding.personId));
       refreshRecognitionRunAfterAssetChange(db, sourceId);
       if (db.recognitionRuns?.[sourceId]) {
-        db.recognitionRuns[sourceId] = { ...db.recognitionRuns[sourceId], peopleCount: (db.people || []).filter((item) => personBelongsToSource(item, sourceId, db.assets || [])).length, stale: true, staleReason: '人物已手动合并，建议重新执行人物识别以应用过滤规则' };
+        db.recognitionRuns[sourceId] = { ...db.recognitionRuns[sourceId], peopleCount: (db.people || []).filter((item) => personBelongsToSource(item, sourceId, db.assets || [])).length, stale: true, staleReason: '人物已手动合并，建议重新执行人脸识别以应用过滤规则' };
       }
       // 落盘放后台节流写：合并在内存改完即可返回。全库 42MB 序列化与网络盘写盘不阻塞本次交互，
       // 进程退出前 beforeExit 会兜底同步写一次；这里先把 revision 顶掉，让索引缓存失效，下次拉取拿到合并后结果。
@@ -4050,7 +4050,7 @@ const server = http.createServer(async (req, res) => {
       const resolved = await resolveIndexedAsset(db, value);
       if (resolved.error) return json(res, resolved.status, { error: resolved.error });
       const { asset, source } = resolved;
-      if (activeJobForSource(source.id)) return json(res, 409, { error: '人物识别正在进行，请完成后再重命名文件' });
+      if (activeJobForSource(source.id)) return json(res, 409, { error: '人脸识别正在进行，请完成后再重命名文件' });
       const nameError = validateWindowsFileName(value.newName ?? value.name);
       if (nameError) return json(res, 400, { error: nameError });
       const newName = String(value.newName ?? value.name).trim();
@@ -4131,7 +4131,7 @@ const server = http.createServer(async (req, res) => {
       if (target.root) return json(res, 400, { error: '不能重命名文件源根目录' });
       const nameError = validateWindowsFileName(value.newName);
       if (nameError) return json(res, 400, { error: nameError });
-      if (activeJobForSource(target.source.id)) return json(res, 409, { error: '人物识别正在进行，请完成后再重命名文件夹' });
+      if (activeJobForSource(target.source.id)) return json(res, 409, { error: '人脸识别正在进行，请完成后再重命名文件夹' });
       const nextAbs = path.join(path.dirname(target.abs), String(value.newName || '').trim());
       if (nextAbs.toLowerCase() === target.abs.toLowerCase()) return json(res, 200, { ...publicDb(db), renamed: false, path: target.abs, relativePath: target.relative });
       if (!isWithin(nextAbs, target.source.path)) return json(res, 400, { error: '新名称不在文件源目录内' });

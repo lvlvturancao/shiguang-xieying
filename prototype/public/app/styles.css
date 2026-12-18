@@ -173,7 +173,7 @@
     .tabs button{padding:7px 22px;border-radius:7px;background:transparent;color:var(--ink2);font-size:13px;font-weight:500}
     .tabs button:hover{color:var(--ink);background:var(--hover)}
     .tabs button.active{background:var(--src);color:var(--on-accent);font-weight:600;box-shadow:0 1px 3px rgba(var(--src-rgb),.35)}
-    /* 分类视图：人物识别 / 智能分类与浏览并列成三个标签，不再收进下拉 */
+    /* 分类视图：人脸识别 / 智能分类与浏览并列成三个标签，不再收进下拉 */
     .tabs button span{color:inherit;opacity:.72;font-weight:400}
     /* 智能分类 */
     .smart-empty{max-width:560px;margin:56px auto;padding:0 24px;text-align:center;color:var(--ink-2)}

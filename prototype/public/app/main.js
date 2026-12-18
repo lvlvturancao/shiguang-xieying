@@ -208,14 +208,14 @@
   };
   const resFilterActive = () => RES_LIMITS[resFilter] > 0 || Boolean(RES_MIN[resFilter]);
   const resFilterText = () => (RES_MIN[resFilter] ? `≥${RES_MIN[resFilter] === 2160 ? '4K' : RES_MIN[resFilter] + 'p'}` : `${RES_LIMITS[resFilter]}p 以下`);
-  // 智能分类：与人物识别并列的独立视图，只按图片内容归类，不做人物区分。
+  // 智能分类：与人脸识别并列的独立视图，只按图片内容归类，不做人物区分。
   const CATEGORY_KEYS = ['landscape', 'plant', 'food', 'animal', 'digital', 'person', 'selfie', 'group', 'anime', 'art', 'architecture', 'scan', 'receipt', 'card', 'qrcode', 'other'];
   const CATEGORY_LABELS = { landscape: '风景', plant: '植物', food: '美食', animal: '动物', digital: '数码', person: '人物', selfie: '自拍', group: '合影', anime: '二次元', art: '人文', architecture: '建筑', scan: '文字', receipt: '票据', card: '卡证', qrcode: '二维码', other: '其他' };
   let smartData = null, smartCategory = null, smartLoading = false, smartJobId = null, smartProgress = null;
   // 顶栏「智能分类」后的张数：分类结果整包只在进入该选项卡时拉，这里单独缓存一份轻量总数，
   // 让没切过去的选项卡也能显示张数（{ sourceId, total }）。
   let smartCountCache = null;
-  // 人物识别是否正在跑：按钮在人物识别视图栏里，随 renderContext 重建，靠这个标记维持「识别中」状态
+  // 人脸识别是否正在跑：按钮在人脸识别视图栏里，随 renderContext 重建，靠这个标记维持「识别中」状态
   let personBusy = false, personBusySource = null;
   // 识别进行中的阶段性预览（每批人脸先聚一次，只用于提前看效果，完成后由正式结果替换）
   let recogLive = null; // 识别进行中的实时人物分组快照（来自 /api/recognition/live）
@@ -445,10 +445,9 @@
     return named || (Array.isArray(person.mergedIds) && person.mergedIds.length > 0);
   }
   function personActionsHtml(row) {
-    const person = row.person, ignored = row.ignored;
+    const person = row.person;
     if (person.partial) return '<div class="person-actions"><span class="person-live-hint">识别中，完成后可命名 / 忽略 / 导出</span></div>';
-    const anchorBtn = personIsAnchor(person) ? `<button class="unanchorPerson" data-person="${esc(person.id)}" title="撤销命名/合并，下次全量识别将按自动聚类重建该组">撤销命名</button>` : '';
-    return `<div class="person-actions"><button class="renamePerson" data-person="${esc(person.id)}">重命名</button>${anchorBtn}<button class="${ignored ? 'restorePerson' : 'ignorePerson'}" data-person="${esc(person.id)}">${ignored ? '恢复识别' : '忽略识别'}</button><button class="exportPerson" data-person="${esc(person.id)}">导出到文件夹</button></div>`;
+    return '';
   }
   // 识别进行中：后端每聚一次就把「人物分组」快照发过来，这里直接把它当人物列表渲染，随进度逐步追加/合并。
   // 只要人物视图开着就自己续期拉取，不依赖本窗口发起的任务（刷新页面、后台已在跑的任务也能接上）。
@@ -524,7 +523,6 @@
       <td><div class="pfname">${src ? `<img class="pavatar" loading="lazy" src="${esc(src)}" alt="" onerror="this.style.visibility='hidden'">` : '<span class="pavatar ph"></span>'}<span class="pname">${esc(person.name || '待确认人物')}${ignored ? '（已忽略）' : ''}</span>${person.nameSource === 'folder' ? '<span class="namehint" title="名字来自照片所在文件夹，改名会覆盖它">文件夹</span>' : ''}${liveBadgeHtml(person)}</div></td>
       <td>${mediaCount}</td>
       <td class="pfolder" title="${esc(folderNames.join('、'))}">${folderCell}</td>
-      <td>${personActionsHtml(row)}</td>
     </tr>`;
   }
   function personWallHtml(row) {
@@ -562,7 +560,7 @@
     }
     if (peopleView === 'list') {
       setContentClass('');
-      content.innerHTML = suggest + `<table class="btable ptable"><thead><tr><th style="width:38px"></th><th>人物</th><th style="width:72px">媒体</th><th>文件夹</th><th style="width:230px">操作</th></tr></thead><tbody>${rows.slice(0, PAGE_SIZE).map(personRowHtml).join('')}</tbody></table>`;
+      content.innerHTML = suggest + `<table class="btable ptable"><thead><tr><th style="width:38px"></th><th>人物</th><th style="width:72px">媒体</th><th>文件夹</th></tr></thead><tbody>${rows.slice(0, PAGE_SIZE).map(personRowHtml).join('')}</tbody></table>`;
       setPage(content.querySelector('tbody'), rows.slice(PAGE_SIZE).map(personRowHtml), 0);
     } else if (peopleView === 'wall') {
       setContentClass('');
@@ -1973,10 +1971,10 @@
     const runningJob = currentJob && (!currentJobSource || currentJobSource === activeSource);
     const running = !!(runningJob || (personBusy && (!personBusySource || personBusySource === activeSource)));
     const cls = variant === 'primary' ? 'btn primary' : 'btn';
-    if (running) return `<button class="${cls}" type="button" disabled>识别中…</button><button class="btn" type="button" data-act="recog-cancel" title="取消当前人物识别任务">取消</button>`;
+    if (running) return `<button class="${cls}" type="button" disabled>识别中…</button><button class="btn" type="button" data-act="recog-cancel" title="取消当前人脸识别任务">取消</button>`;
     const total = sourceAssets().filter(asset => asset.type === 'image').length;
     return `<div class="splitbtn">
-        <button class="${cls}" type="button" data-act="recog-run" data-mode="incremental" title="只识别新增的照片，新面孔自动并入已有分组">人物识别</button>
+        <button class="${cls}" type="button" data-act="recog-run" data-mode="incremental" title="只识别新增的照片，新面孔自动并入已有分组">人脸识别</button>
         <button class="${cls} splitcaret" type="button" data-act="recog-menu" aria-haspopup="true" aria-expanded="false" title="选择增量或全量识别">▾</button>
         <div class="splitmenu" hidden>
           <button type="button" data-act="recog-run" data-mode="incremental"><b>增量识别</b><small>只处理没识别过的文件，按相似度并入现有人物，不重排已命名分组</small></button>
@@ -2462,7 +2460,7 @@
       content.innerHTML = `<div class="smart-empty">
         <h3>智能分类</h3>
         <p>把当前文件源的图片按内容归类：风景、植物、美食、动物、数码、自拍、票据、卡证、二维码等。</p>
-        <p class="sub">与人物识别互不影响：人物识别回答“这是谁”，智能分类回答“这是什么”。自拍只算一个类别，不区分具体是谁。</p>
+        <p class="sub">与人脸识别互不影响：人脸识别回答“这是谁”，智能分类回答“这是什么”。自拍只算一个类别，不区分具体是谁。</p>
         <p class="sub">当前文件源共 ${(data?.imageTotal ?? 0).toLocaleString()} 张图片，分类在本机运行，耗时取决于图片数量与磁盘读取速度。</p>
         <button class="btn primary" type="button" data-act="smart-run">开始智能分类</button>
       </div>`;
@@ -2486,7 +2484,7 @@
         ${when && !running ? `<span>· ${esc(when)}</span>` : ''}
         ${!running && data?.errors ? `<span>· 跳过 ${data.errors} 张无法解码的图片</span>` : ''}
         ${stale ? `<span class="cat-stale">· 分类器已升级，建议重新分类<button class="btn" type="button" data-act="smart-run">重新分类</button></span>` : ''}
-        ${running ? `<span class="bar"><i style="width:${smartProgress && smartProgress.total ? Math.round((smartProgress.processed || 0) / smartProgress.total * 100) : 0}%"></i></span><span id="smartStatusCount">${smartProgress?.processed || 0}/${smartProgress?.total || 0}</span><button class="btn" type="button" data-act="smart-cancel">取消</button>` : '<span style="color:var(--ink-3)">· 与本机人物识别独立运行</span>'}
+        ${running ? `<span class="bar"><i style="width:${smartProgress && smartProgress.total ? Math.round((smartProgress.processed || 0) / smartProgress.total * 100) : 0}%"></i></span><span id="smartStatusCount">${smartProgress?.processed || 0}/${smartProgress?.total || 0}</span><button class="btn" type="button" data-act="smart-cancel">取消</button>` : '<span style="color:var(--ink-3)">· 与本机人脸识别独立运行</span>'}
       </div>
       <div class="cat-grid">${cards || '<div class="empty">还没有分类结果。</div>'}</div>
     </div>`;
@@ -2659,7 +2657,7 @@
       const allPeople = personRecords().filter(personInSource);
       const ignoredCount = allPeople.filter(personIgnored).length;
       const filteredVisible = personFaceFilter ? allPeople.filter(person => !personIgnored(person) && personMediaCount(person) < personFaceFilter).length : 0;
-      // 「识别命中后把所在文件夹整份算进该人物」是人物识别的选项，放在这个视图的视图栏里，跟随当前文件源保存。
+      // 「识别命中后把所在文件夹整份算进该人物」是人脸识别的选项，放在这个视图的视图栏里，跟随当前文件源保存。
       const srcObj = activeSourceObj();
       const includeFolder = Boolean(srcObj?.includeFolderOnMatch ?? db.settings?.includeFolderOnMatch);
       const folderOptHtml = srcObj && srcObj.kind !== 'organized-category'
@@ -2684,7 +2682,7 @@
           <div class="cb-group" style="margin-left:auto">${smartRunHtml('plain')}<span class="badge file">仅图片</span></div>`;        return;
       }
       const hasResult = !!(smartData && smartData.items && Object.keys(smartData.items).length);
-      bar.innerHTML = `<div class="cb-group"><span class="cb-label">智能分类</span><span style="font-size:12px;color:var(--ink-2)">按图片内容归类，与人物识别互不影响</span></div>
+      bar.innerHTML = `<div class="cb-group"><span class="cb-label">智能分类</span><span style="font-size:12px;color:var(--ink-2)">按图片内容归类，与人脸识别互不影响</span></div>
         <div class="cb-group" style="margin-left:auto"><button class="btn calib-cta" type="button" data-act="calib-open" title="用你手动改过的分类训练本库专属的分类偏好，训练结果对各文件源全局生效"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" style="width:15px;height:15px"><path d="M4 19V5"/><path d="M4 19h16"/><path d="M7.5 15.5l3.6-4.4 3 2.6 4.4-6"/></svg><span>本库校准${smartData?.calibration?.ready ? `（${Number(smartData.calibration.samples || 0)}）` : ''}</span></button>${smartRunHtml('primary')}<span class="badge file">仅图片</span></div>`;
       return;
     } else {
@@ -2911,7 +2909,7 @@
         const total = Number(job.total || job.totalCount || 0), done = Number(job.completed || job.processed || 0);
         if (visible) {
           syncRecogLive(job);
-          paintJobProgress(jobId, total ? done / total * 100 : (job.progress ?? 0), job.status === 'queued' ? (job.message || '排队中，等待前面的任务结束') : (job.message || `人物识别中：${done}${total ? ` / ${total}` : ''}，当前文件 ${job.current || ''}`), jobSource);
+          paintJobProgress(jobId, total ? done / total * 100 : (job.progress ?? 0), job.status === 'queued' ? (job.message || '排队中，等待前面的任务结束') : (job.message || `人脸识别中：${done}${total ? ` / ${total}` : ''}，当前文件 ${job.current || ''}`), jobSource);
         } else if (progressOwner === jobId) {
           setProgress(0);
         }
@@ -2940,7 +2938,7 @@
         }
         if (job.status === 'failed' || job.state === 'failed' || job.error) {
           releaseJobProgress(jobId); clearRecogLive(); updateRecognizeButton(false); currentJob = null;
-          throw new Error(job.error || job.message || '人物识别失败');
+          throw new Error(job.error || job.message || '人脸识别失败');
         }
         await new Promise(resolve => setTimeout(resolve, 700));
       }
@@ -2964,8 +2962,8 @@
     finally { const again = $('supplementVideos'); if (again) again.disabled = false; }
   }
   async function recognize(mode) {
-    if (currentJob) { setStatus('人物识别正在进行中，请等待当前任务完成。'); return; }
-    if (activeSourceObj()?.kind === 'organized-category') { setStatus('人物整理目录仅用于浏览；请切回原始文件源再运行人物识别。', 'error'); return; }
+    if (currentJob) { setStatus('人脸识别正在进行中，请等待当前任务完成。'); return; }
+    if (activeSourceObj()?.kind === 'organized-category') { setStatus('人物整理目录仅用于浏览；请切回原始文件源再运行人脸识别。', 'error'); return; }
     const assets = sourceAssets(); if (!assets.length) { setStatus('请先添加并扫描文件夹', 'error'); return; }
     const want = mode === 'full' ? 'full' : 'incremental';
     closeSmartRunMenu();
@@ -2974,7 +2972,7 @@
       const result = await readJson(await fetch('/api/recognize', {method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify({sourceId: browseSourceId(), type: type === 'all' ? null : type, mode: want})}));
       if (result.upToDate) { updateRecognizeButton(false); setStatus(result.message || '没有新的文件需要识别，人物分组已是最新'); toast('没有新的文件需要识别', 2400); return; }
       if (result.fallback) setStatus('首次增量需要先建立识别台账，本次自动按全量执行…');
-      notifyQueued(result, '人物识别');
+      notifyQueued(result, '人脸识别');
       if (result.jobId) await pollJob(result.jobId);
       else { db.people = result.people || []; if (result.recognitionRun) { db.recognitionRuns = {...(db.recognitionRuns || {}), [activeSource]: result.recognitionRun}; } setProgress(100); setStatus(`识别完成：检测到 ${result.faces ?? result.faceCount ?? 0} 张人脸，形成 ${db.people.length} 个候选分组（不是最终人数）`); setView('people'); }
     }
@@ -2983,7 +2981,7 @@
   // 按文件夹名给现有分组补命名：不重跑识别，只读现成的人脸命中记录。
   async function applyFolderNames(button) {
     if (!activeSource) { toast('请先选择文件源', 1600); return; }
-    if (currentJob || personBusy) { setStatus('人物识别正在进行中，等任务结束后再自动命名'); return; }
+    if (currentJob || personBusy) { setStatus('人脸识别正在进行中，等任务结束后再自动命名'); return; }
     if (button) button.disabled = true;
     try {
       const result = await postJson('/api/people/auto-name', { sourceId: activeSource });
@@ -3293,6 +3291,20 @@
       render();
     } catch (error) { setStatus(`撤销命名失败：${error.message}`, 'error'); }
   }
+  async function toggleIgnorePerson(personId) {
+    const person = personRecords().find(item => item.id === personId); if (!person) return;
+    const currentlyIgnored = personIgnored(person);
+    if (!currentlyIgnored && !window.confirm(`确认忽略“${person.name || '待确认人物'}”？该人物将从候选列表隐藏，重新识别时仍会保持忽略。`)) return;
+    try {
+      const endpoint = currentlyIgnored ? '/api/person/restore' : '/api/person/ignore';
+      const result = await readJson(await fetch(endpoint, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ personId: person.id }) }));
+      if (Array.isArray(result.people) && Array.isArray(result.sources)) db = { ...db, ...result };
+      else { db.people = (db.people || []).map(item => item.id === person.id ? (result.person || { ...item, ignored: !currentlyIgnored }) : item); db.ignoredPeople = result.ignoredPeople || db.ignoredPeople || []; }
+      activePerson = null; activeFolder = null;
+      setStatus(currentlyIgnored ? `已恢复“${person.name || '待确认人物'}”的识别` : `已忽略“${person.name || '待确认人物'}”，以后识别会自动排除`);
+      render();
+    } catch (error) { setStatus(`${currentlyIgnored ? '恢复' : '忽略'}人物失败：${error.message}`, 'error'); }
+  }
   const isUntitledPerson = person => { const n = String(person?.name || '').trim(); return !n || n.startsWith('待确认人物'); };
   const suggestionKey = (a, b) => [a, b].map(String).sort().join('|');
   function suggestionSkipped() {
@@ -3527,12 +3539,12 @@
     } catch (error) { setStatus(`重命名失败：${error.message}`, 'error'); } finally { if (button) button.disabled = false; }
   }
   async function deleteAsset(asset) {
-    const confirmed = await confirmAsk({ title: '确认删除', desc: `将把“${asset.fileName}”移入 Windows 回收站，并从当前索引和人物识别记录中移除。`, confirmText: '删除' });
+    const confirmed = await confirmAsk({ title: '确认删除', desc: `将把“${asset.fileName}”移入 Windows 回收站，并从当前索引和人脸识别记录中移除。`, confirmText: '删除' });
     if (!confirmed) return;
     const button = $('deleteAsset'); if (button) button.disabled = true;
     try {
       await requestFileOperation('/api/file/delete', {path: asset.path, mode: 'recycle'});
-      $('selected').innerHTML = '<div class="hint">文件已移入回收站，并已从当前索引和人物识别记录中移除。</div>';
+      $('selected').innerHTML = '<div class="hint">文件已移入回收站，并已从当前索引和人脸识别记录中移除。</div>';
       setStatus(`已将“${asset.fileName}”移入回收站`);
     } catch (error) { setStatus(`删除失败：${error.message}`, 'error'); if (button) button.disabled = false; }
   }
@@ -3749,7 +3761,7 @@
     const summary = [folders.length ? `${folders.length} 个文件夹` : '', files.length ? `${files.length} 个文件` : ''].filter(Boolean).join('、');
     const caveat = network
       ? '这个位置是网络盘，没有 Windows 回收站，删除后无法恢复。'
-      : '会移入 Windows 回收站，并从当前索引和人物识别记录中移除。';
+      : '会移入 Windows 回收站，并从当前索引和人脸识别记录中移除。';
     const permanent = network;
     const runningRecog = !!(currentJob || personBusy);
     const confirmed = await confirmAsk({
@@ -3898,6 +3910,33 @@
     menu.dataset.asset = assetId || '';
     placeMenu(menu, x, y);
   }
+  // 人物列表卡片右键菜单：重命名 / 撤销命名 / 忽略恢复 / 导出到文件夹。
+  function showPersonGroupMenu(x, y, personId) {
+    const menu = menuBox();
+    const person = personRecords().find(item => item.id === personId);
+    if (!person) return;
+    if (person.partial) {
+      menu.innerHTML = '<div class="mnote">识别中，完成后才能命名 / 忽略 / 导出</div>';
+      menu.dataset.entry = ''; menu.dataset.tree = ''; menu.dataset.person = person.id; menu.dataset.asset = '';
+      placeMenu(menu, x, y);
+      return;
+    }
+    const ignored = personIgnored(person);
+    const anchor = personIsAnchor(person);
+    menu.innerHTML = [
+      '<button type="button" data-gmenu="rename">重命名</button>',
+      anchor ? '<button type="button" data-gmenu="unanchor">撤销命名</button>' : '',
+      '<div class="sep"></div>',
+      `<button type="button" class="${ignored ? '' : 'danger'}" data-gmenu="toggleIgnore">${ignored ? '恢复识别' : '忽略识别'}</button>`,
+      '<div class="sep"></div>',
+      '<button type="button" data-gmenu="export">导出到文件夹</button>',
+    ].join('');
+    menu.dataset.entry = '';
+    menu.dataset.tree = '';
+    menu.dataset.person = person.id;
+    menu.dataset.asset = '';
+    placeMenu(menu, x, y);
+  }
   async function excludePersonAssets(personId, assetIds) {
     if (syncBusyBlock()) return;
     const ids = [...new Set(assetIds.filter(Boolean))];
@@ -4003,6 +4042,18 @@
   document.addEventListener('click', async event => {
     const menu = $('browseMenu');
     if (!menu || !menu.classList.contains('show')) return;
+    const gbtn = event.target.closest('[data-gmenu]');
+    if (gbtn && menu.contains(gbtn) && !gbtn.disabled) {
+      event.preventDefault(); event.stopPropagation();
+      const gpid = menu.dataset.person;
+      const gaction = gbtn.dataset.gmenu;
+      hideBrowseMenu();
+      if (gaction === 'rename') await renamePersonById(gpid);
+      else if (gaction === 'unanchor') await unanchorPersonById(gpid);
+      else if (gaction === 'toggleIgnore') await toggleIgnorePerson(gpid);
+      else if (gaction === 'export') await openPersonDetail(gpid).then(() => openTransfer('photos'));
+      return;
+    }
     const button = event.target.closest('[data-pmenu]');
     if (!button || !menu.contains(button) || button.disabled) return;
     event.preventDefault(); event.stopPropagation();
@@ -4017,6 +4068,13 @@
     else if (action === 'selall') { for (const node of document.querySelectorAll('#content [data-dpentry]')) personSel.add(`a:${node.dataset.dpentry}`); updatePersonSelection(); }
   });
   document.addEventListener('contextmenu', event => {
+    if (view === 'people' && !personDetail) {
+      const el = event.target.closest('[data-person]');
+      if (!el || event.target.closest('input, textarea, select, dialog')) return;
+      event.preventDefault();
+      showPersonGroupMenu(event.clientX, event.clientY, el.dataset.person);
+      return;
+    }
     if (view === 'people' && personDetail) {
       const el = event.target.closest('[data-dpentry]');
       if (!el || event.target.closest('input, textarea, select, dialog')) return;
@@ -4691,7 +4749,7 @@
     const browseSortTh = event.target.closest('[data-bsort]'); if (browseSortTh) { if (event.target.closest('.rz')) return; const key = browseSortTh.dataset.bsort; if (browseSort === key) browseDir = browseDir === 'asc' ? 'desc' : 'asc'; else { browseSort = key; browseDir = ['date', 'size', 'count', 'people'].includes(key) ? 'desc' : 'asc'; } saveSettings({ browseSort, browseDir }); render(); return; }
     const browseDirBtn = event.target.closest('#browseDirBtn'); if (browseDirBtn) { browseDir = browseDir === 'asc' ? 'desc' : 'asc'; saveSettings({ browseDir }); render(); return; }
     const treeTwist = event.target.closest('[data-tw]'); if (treeTwist) { event.stopPropagation(); const rel = treeTwist.closest('.tnode')?.dataset.treePath; if (rel) { if (browseOpen.has(rel)) browseOpen.delete(rel); else browseOpen.add(rel); renderBrowseTree(buildDirIndex()); } return; }
-    const treeNode = event.target.closest('.tnode'); if (treeNode) { if (treeNode.classList.contains('ghost')) { setStatus(`「${treeNode.dataset.treePath || ''}」在磁盘上是空的（还没有被索引的媒体），可以把文件或文件夹拖到这里`); return; } // 在人物识别/智能分类里点左树目录：跳到浏览视图的对应目录，而不是只改个路径留在原视图。
+    const treeNode = event.target.closest('.tnode'); if (treeNode) { if (treeNode.classList.contains('ghost')) { setStatus(`「${treeNode.dataset.treePath || ''}」在磁盘上是空的（还没有被索引的媒体），可以把文件或文件夹拖到这里`); return; } // 在人脸识别/智能分类里点左树目录：跳到浏览视图的对应目录，而不是只改个路径留在原视图。
       if (view !== 'browse') { activeFolder = null; personDetail = false; activePerson = null; setView('browse', { render: false }); }
       enterBrowseDir(treeNode.dataset.treePath); return; }
     const crumbBtn = event.target.closest('[data-crumb-path]'); if (crumbBtn) { enterBrowseDir(crumbBtn.dataset.crumbPath); return; }
@@ -4772,7 +4830,7 @@
     const bdTarget = event.target.closest('[data-bd-target]'); if (bdTarget) { if (browseDialogState) { browseDialogState.target = bdTarget.dataset.bdTarget; renderBrowseDialog(); } return; }
     if (event.target.closest('.dirpick [data-blocked]')) { setStatus('不能把文件夹放进它自己里面', 'error'); return; }
     const typeButton = event.target.closest('[data-type]'); if (typeButton) { type = typeButton.dataset.type; saveSettings({ mediaType: pickOne(type, ['all', 'image', 'video'], 'all') }); document.querySelectorAll('[data-type]').forEach(x => x.classList.toggle('active', x === typeButton)); return render(); }
-    const cancelRecogCta = event.target.closest('[data-act="recog-cancel"]'); if (cancelRecogCta) { event.stopPropagation(); setStatus('正在取消人物识别…'); cancelRecognition(); return; }
+    const cancelRecogCta = event.target.closest('[data-act="recog-cancel"]'); if (cancelRecogCta) { event.stopPropagation(); setStatus('正在取消人脸识别…'); cancelRecognition(); return; }
     const autoNameCta = event.target.closest('[data-act="person-auto-name"]'); if (autoNameCta) { event.stopPropagation(); applyFolderNames(autoNameCta); return; }
     const dupeCta = event.target.closest('#dupeBox');
     if (dupeCta) {
@@ -4787,7 +4845,7 @@
     if (recogRunBtn) {
       event.stopPropagation();
       closeSmartRunMenu();
-      if (currentJob) { setStatus('人物识别正在进行中，请等待当前任务完成。'); return; }
+      if (currentJob) { setStatus('人脸识别正在进行中，请等待当前任务完成。'); return; }
       if (!activeSource) { toast('请先选择文件源', 1600); return; }
       recognize(recogRunBtn.dataset.mode);
       return;
@@ -4805,7 +4863,7 @@
     const browseOpenBtn = event.target.closest('[data-browse-open]'); if (browseOpenBtn) { const picked = browseSelectedEntries(); if (picked.length === 1) openBrowseEntry(picked[0]); return; }
     const browseRenameBtn = event.target.closest('[data-browse-rename]'); if (browseRenameBtn) { const picked = browseSelectedEntries(); if (picked.length === 1) renameBrowseEntry(picked[0]); return; }
     const browseDeleteBtn = event.target.closest('[data-browse-delete]'); if (browseDeleteBtn) { deleteBrowseEntries(browseSelectedEntries()); return; }
-    const recognizeCta = event.target.closest('#recogBox'); if (recognizeCta) { event.stopPropagation(); if (currentJob) { setStatus('人物识别正在进行中，请等待当前任务完成。'); return; } if (view !== 'people') setView('people'); recognize('incremental'); return; }
+    const recognizeCta = event.target.closest('#recogBox'); if (recognizeCta) { event.stopPropagation(); if (currentJob) { setStatus('人脸识别正在进行中，请等待当前任务完成。'); return; } if (view !== 'people') setView('people'); recognize('incremental'); return; }
     const supplementVideosBtn = event.target.closest('#supplementVideos'); if (supplementVideosBtn) { event.stopPropagation(); if (currentJob) setStatus('已有识别任务进行中'); else supplementVideos(); return; }
     const sourceRescan = event.target.closest('.sourceRescan'); if (sourceRescan) { event.stopPropagation(); const s = sourceById(sourceRescan.dataset.source); if (s) { activeSource = s.id; resetNavHistory(); render(); scan(s.path); } return; }
     const remove = event.target.closest('.removeSource'); if (remove) { event.stopPropagation(); const source = sourceById(remove.dataset.source); const managed = source?.kind === 'organized-category'; if (await confirmAsk({ title: managed ? '移除整理目录' : '移除文件源', desc: managed ? '只从浏览列表移除这个人物整理目录，不会删除实际文件；人物记录仍保留与真实目录的改名联动。' : '只移除这个文件源的索引和分类结果，不会删除原文件。', confirmText: '移除' }) === false) return; const removedId = remove.dataset.source; try {
@@ -4855,7 +4913,6 @@
     }
     const mergeBtn = event.target.closest('#mergePeopleBtn'); if (mergeBtn) { event.stopPropagation(); await mergeSelectedPeople(); return; }
     const organizeAllButton = event.target.closest('#organizeAll'); if (organizeAllButton) { event.stopPropagation(); await organizeAllPeople(); return; }
-    const exportPerson = event.target.closest('.exportPerson'); if (exportPerson) { event.stopPropagation(); const pid = exportPerson.dataset.person; if (pid) openPersonDetail(pid).then(() => openTransfer('photos')); return; }
     const organizeSelectedButton = event.target.closest('#organizeSelected'); if (organizeSelectedButton) { event.stopPropagation(); if (activePerson) openTransfer('photos'); return; }
     const backPeople = event.target.closest('[data-action="back-people"]'); if (backPeople) { if (gPos > 0) goBack(); else { personDetail = false; activePerson = null; activeFolder = null; setView('people'); } return; }
     const detailTab = event.target.closest('[data-ptab]'); if (detailTab) { personDetailTab = detailTab.dataset.ptab === 'folders' ? 'folders' : 'photos'; personSel.clear(); personAnchor = null; saveSettings({ detailTab: personDetailTab }); render(); return; }
@@ -4868,21 +4925,6 @@
     const folderPick = event.target.closest('[data-folder-key]'); if (folderPick) { event.preventDefault(); toggleTransferFolder(folderPick.dataset.folderKey); return; }
     const renameInDetail = event.target.closest('[data-person-rename]'); if (renameInDetail) { await renamePersonById(renameInDetail.dataset.personRename); return; }
     const undoButton = event.target.closest('[data-undo-organization]'); if (undoButton) { event.stopPropagation(); await undoOrganization(undoButton.dataset.undoOrganization); return; }
-    const ignore = event.target.closest('.ignorePerson, .restorePerson'); if (ignore) {
-      event.stopPropagation(); const person = personRecords().find(item => item.id === ignore.dataset.person); if (!person) return;
-      const nextIgnored = ignore.classList.contains('ignorePerson'); const action = nextIgnored ? '忽略' : '恢复';
-      if (nextIgnored && !window.confirm(`确认忽略“${person.name || '待确认人物'}”？该人物将从候选列表隐藏，重新识别时仍会保持忽略。`)) return;
-      try { const endpoint = nextIgnored ? '/api/person/ignore' : '/api/person/restore'; const result = await readJson(await fetch(endpoint, {method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify({personId: person.id})})); if (Array.isArray(result.people) && Array.isArray(result.sources)) db = {...db, ...result}; else { db.people = (db.people || []).map(item => item.id === person.id ? (result.person || {...item, ignored: nextIgnored}) : item); db.ignoredPeople = result.ignoredPeople || db.ignoredPeople || []; } activePerson = null; activeFolder = null; setStatus(nextIgnored ? `已忽略“${person.name || '待确认人物'}”，以后识别会自动排除` : `已恢复“${person.name || '待确认人物'}”的识别`); render(); } catch (error) { setStatus(`${action}人物失败：${error.message}`, 'error'); }
-      return;
-    }
-    const rename = event.target.closest('.renamePerson'); if (rename) {
-      event.stopPropagation(); await renamePersonById(rename.dataset.person);
-      return;
-    }
-    const unanchor = event.target.closest('.unanchorPerson'); if (unanchor) {
-      event.stopPropagation(); await unanchorPersonById(unanchor.dataset.person);
-      return;
-    }
     const suggestMerge = event.target.closest('[data-suggest-merge]'); if (suggestMerge) { event.stopPropagation(); const [aId, bId] = suggestMerge.dataset.suggestMerge.split('|'); await mergePersonPair(aId, bId); return; }
     const suggestOpen = event.target.closest('[data-suggest-open]'); if (suggestOpen) { event.stopPropagation(); await openSuggestPair(suggestOpen.dataset.suggestOpen); return; }
     const suggestPick = event.target.closest('[data-sg-pick]');

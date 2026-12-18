@@ -5,7 +5,7 @@
 CLIP 用于智能分类，权重体积较大且来源随版本变化，请自行把
 clip-vision-quantized.onnx、clip-text-quantized.onnx、clip-tokenizer.json、
 clip-preprocessor.json 放进 models/；缺失时只有“智能分类”不可用，
-扫描、浏览、人物识别不受影响。
+扫描、浏览、人脸识别不受影响。
 
 body-person.onnx 是分类器的“无脸人像”兜底，缺失时分类照常跑，
 只是背影、侧脸、身体特写这些没脸可检的写真更容易掉进「其他」。
