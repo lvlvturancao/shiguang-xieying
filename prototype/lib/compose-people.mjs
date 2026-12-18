@@ -18,7 +18,8 @@ function mergeCentroid(a, aCount, b, bCount) {
   return unitVector(merged) || a;
 }
 
-// 人工干预过的分组：用户命名过或手动合并过。全量重跑也保留为锚点，不被自动聚类拆散。
+// 已命名或手动合并过的分组都算锚点：手动改名、自动命名、历史命名都保留，全量重跑不被自动聚类拆散；
+// 分类不合理时可在前端撤销命名，标记清空后下次全量重跑按新簇重建。
 function isAnchorPerson(person) {
   return Boolean(person) && ((person.name && !/^待确认人物\s*\d+$/.test(person.name)) || (Array.isArray(person.mergedIds) && person.mergedIds.length > 0));
 }

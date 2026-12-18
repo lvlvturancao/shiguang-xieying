@@ -2290,7 +2290,15 @@ function retainPersonNames(people, previous) {
       if (score > bestScore) { best = old; bestScore = score; }
     }
     // 用同一张图的具体人脸区域匹配，避免多人合影中的名称互相覆盖。
-    if (best) { person.name = best.name; used.add(best); }
+    if (best) {
+      person.name = best.name;
+      // 人工改名/合并标记一并回带，否则重建后会被重置成 none，导致人工锚点在下次重跑被当成普通组拆散。
+      if (best.nameSource) person.nameSource = best.nameSource; else delete person.nameSource;
+      person.mergedIds = Array.isArray(best.mergedIds) && best.mergedIds.length ? [...best.mergedIds] : [];
+      if (best.nameShare != null) person.nameShare = best.nameShare; else delete person.nameShare;
+      if (best.nameFolder) person.nameFolder = best.nameFolder; else delete person.nameFolder;
+      used.add(best);
+    }
   }
 }
 
@@ -3737,6 +3745,38 @@ const server = http.createServer(async (req, res) => {
       } catch (error) {
         person.name = oldName;
         return json(res, 409, { error: `人物重命名失败：${error.message}` });
+      }
+    }
+    if (req.method === 'POST' && url.pathname === '/api/person/unanchor') {
+      const value = await body(req);
+      if (!value.personId) return json(res, 400, { error: '人物编号不能为空' });
+      const person = (db.people || []).find((item) => item.id === value.personId);
+      if (!person) return json(res, 404, { error: '人物不存在或已被忽略' });
+      const isNamed = person.name && !/^待确认人物\s*\d+$/.test(String(person.name));
+      const isAnchor = isNamed || (Array.isArray(person.mergedIds) && person.mergedIds.length > 0);
+      if (!isAnchor) return json(res, 400, { error: '这不是已命名或合并的分组，无需撤销' });
+      if (activeJobForSource(person.sourceId)) return json(res, 409, { error: '人物识别正在进行，请完成后再操作' });
+      const oldName = person.name;
+      const oldNameSource = person.nameSource;
+      const oldMergedIds = Array.isArray(person.mergedIds) ? [...person.mergedIds] : [];
+      const oldNameShare = person.nameShare;
+      const oldNameFolder = person.nameFolder;
+      const match = /-person-(\d+)$/.exec(String(person.id || ''));
+      person.name = match ? `待确认人物 ${match[1]}` : '待确认人物';
+      delete person.nameSource;
+      person.mergedIds = [];
+      delete person.nameShare;
+      delete person.nameFolder;
+      try {
+        await saveDb(db);
+        return json(res, 200, { ...publicDb(db), person });
+      } catch (error) {
+        person.name = oldName;
+        if (oldNameSource) person.nameSource = oldNameSource; else delete person.nameSource;
+        person.mergedIds = oldMergedIds;
+        if (oldNameShare != null) person.nameShare = oldNameShare; else delete person.nameShare;
+        if (oldNameFolder) person.nameFolder = oldNameFolder; else delete person.nameFolder;
+        return json(res, 409, { error: `撤销命名失败：${error.message}` });
       }
     }
     if (req.method === 'POST' && (url.pathname === '/api/person/ignore' || url.pathname === '/api/person/exclude')) {

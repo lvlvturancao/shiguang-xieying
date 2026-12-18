@@ -440,10 +440,15 @@
       return { person, ignored, mediaCount, folderNames, folderText, src: personFaceUrl(person) };
     });
   }
+  function personIsAnchor(person) {
+    const named = person.name && !/^待确认人物\s*\d+$/.test(String(person.name));
+    return named || (Array.isArray(person.mergedIds) && person.mergedIds.length > 0);
+  }
   function personActionsHtml(row) {
     const person = row.person, ignored = row.ignored;
     if (person.partial) return '<div class="person-actions"><span class="person-live-hint">识别中，完成后可命名 / 忽略 / 导出</span></div>';
-    return `<div class="person-actions"><button class="renamePerson" data-person="${esc(person.id)}">重命名</button><button class="${ignored ? 'restorePerson' : 'ignorePerson'}" data-person="${esc(person.id)}">${ignored ? '恢复识别' : '忽略识别'}</button><button class="exportPerson" data-person="${esc(person.id)}">导出到文件夹</button></div>`;
+    const anchorBtn = personIsAnchor(person) ? `<button class="unanchorPerson" data-person="${esc(person.id)}" title="撤销命名/合并，下次全量识别将按自动聚类重建该组">撤销命名</button>` : '';
+    return `<div class="person-actions"><button class="renamePerson" data-person="${esc(person.id)}">重命名</button>${anchorBtn}<button class="${ignored ? 'restorePerson' : 'ignorePerson'}" data-person="${esc(person.id)}">${ignored ? '恢复识别' : '忽略识别'}</button><button class="exportPerson" data-person="${esc(person.id)}">导出到文件夹</button></div>`;
   }
   // 识别进行中：后端每聚一次就把「人物分组」快照发过来，这里直接把它当人物列表渲染，随进度逐步追加/合并。
   // 只要人物视图开着就自己续期拉取，不依赖本窗口发起的任务（刷新页面、后台已在跑的任务也能接上）。
@@ -3276,6 +3281,18 @@
       render();
     } catch (error) { setStatus(`重命名失败：${error.message}`, 'error'); }
   }
+  async function unanchorPersonById(personId) {
+    const person = personRecords().find(item => item.id === personId); if (!person) return;
+    if (!window.confirm(`将撤销“${person.name || '待确认人物'}”的命名/合并，名称还原为待确认；下次全量识别时该组按自动聚类重建，当前分组暂不改动。继续？`)) return;
+    try {
+      const updated = await readJson(await fetch('/api/person/unanchor', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ personId: person.id }) }));
+      if (Array.isArray(updated.sources)) db = { ...db, ...updated };
+      else db.people = (db.people || []).map(item => item.id === person.id ? (updated.person || item) : item);
+      activePerson = null; activeFolder = null;
+      setStatus('已撤销命名，下次全量识别将按自动聚类重建该组');
+      render();
+    } catch (error) { setStatus(`撤销命名失败：${error.message}`, 'error'); }
+  }
   const isUntitledPerson = person => { const n = String(person?.name || '').trim(); return !n || n.startsWith('待确认人物'); };
   const suggestionKey = (a, b) => [a, b].map(String).sort().join('|');
   function suggestionSkipped() {
@@ -4860,6 +4877,10 @@
     }
     const rename = event.target.closest('.renamePerson'); if (rename) {
       event.stopPropagation(); await renamePersonById(rename.dataset.person);
+      return;
+    }
+    const unanchor = event.target.closest('.unanchorPerson'); if (unanchor) {
+      event.stopPropagation(); await unanchorPersonById(unanchor.dataset.person);
       return;
     }
     const suggestMerge = event.target.closest('[data-suggest-merge]'); if (suggestMerge) { event.stopPropagation(); const [aId, bId] = suggestMerge.dataset.suggestMerge.split('|'); await mergePersonPair(aId, bId); return; }

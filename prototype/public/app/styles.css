@@ -611,7 +611,7 @@ select{font-size:12px;padding:6px 9px;border:1px solid var(--line);border-radius
     .ptable .pavatar{width:26px;height:26px;border-radius:6px;object-fit:cover;background:var(--panel-3);flex:none;display:block}
     .ptable .pavatar.ph{border:1px dashed var(--line-2)}
     .ptable .pname{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}
-    .ptable td .person-actions{margin-top:0;gap:4px;flex-wrap:nowrap}
+    .ptable td .person-actions{margin-top:0;gap:4px;flex-wrap:wrap}
     .ptable td .person-actions button{padding:3px 7px;font-size:11.5px}
     .ptable tr.ignored{opacity:.62}
     .ptable tr.merging{background:var(--src-bg)}

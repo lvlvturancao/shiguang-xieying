@@ -86,3 +86,43 @@ test('无前序分组时，全量与增量都正常新建簇', () => {
   assert.equal(full.people.length, 2);
   assert.equal(inc.people.length, 2);
 });
+
+test('全量重跑：manual 改名锚点即使无合并记录也保留旧脸', () => {
+  const previous = [{
+    id: 'p1', name: '张三', nameSource: 'manual', sourceId: 's1',
+    centroid: [1, 0, 0], assetIds: ['a1'], folders: ['f'],
+    hits: [{ assetId: 'a1', box: [0, 0, 1, 1], frameIndex: 0 }],
+    faceCount: 1, mergedIds: [],
+  }];
+  const groups = [grp([0.99, 0.01, 0], ['a2'])];
+  const { people } = composePeopleFromGroups(groups, { mode: 'full', previous, sourceId: 's1' });
+  const anchor = people.find((p) => p.id === 'p1');
+  assert.ok(anchor, 'manual 锚点应保留');
+  assert.ok(anchor.assetIds.includes('a1') && anchor.assetIds.includes('a2'));
+});
+
+test('全量重跑：folder 自动命名组也算锚点，旧脸保留不被重建', () => {
+  const previous = [{
+    id: 'p2', name: '波多野', nameSource: 'folder', sourceId: 's1',
+    centroid: [1, 0, 0], assetIds: ['b1'], folders: ['f'],
+    hits: [{ assetId: 'b1', box: [0, 0, 1, 1], frameIndex: 0 }],
+    faceCount: 1, mergedIds: [],
+  }];
+  const groups = [grp([0.99, 0.01, 0], ['a2'])];
+  const { people } = composePeopleFromGroups(groups, { mode: 'full', previous, sourceId: 's1' });
+  const anchor = people.find((p) => p.id === 'p2');
+  assert.ok(anchor);
+  assert.ok(anchor.assetIds.includes('b1') && anchor.assetIds.includes('a2'));
+});
+
+test('全量重跑：历史遗留名字（无 nameSource/mergedIds）也算锚点，旧脸保留', () => {
+  const previous = [{
+    id: 'p3', name: '旧名', sourceId: 's1', centroid: [1, 0, 0], assetIds: ['c1'], folders: ['f'],
+    hits: [{ assetId: 'c1', box: [0, 0, 1, 1], frameIndex: 0 }], faceCount: 1, mergedIds: [],
+  }];
+  const groups = [grp([0.99, 0.01, 0], ['a3'])];
+  const { people } = composePeopleFromGroups(groups, { mode: 'full', previous, sourceId: 's1' });
+  const anchor = people.find((p) => p.id === 'p3');
+  assert.ok(anchor);
+  assert.ok(anchor.assetIds.includes('c1') && anchor.assetIds.includes('a3'));
+});
