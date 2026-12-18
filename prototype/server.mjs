@@ -77,7 +77,7 @@ const liveRecognition = new Map();
 // 人脸识别（4 个常驻 worker）、智能分类（8 线程）、重复扫描、分辨率读取都是 CPU/磁盘密集型，
 // 同时跑不会缩短总时间，只会互相抢核，并让界面唯一的进度条在两个任务之间来回跳。
 // 这里统一串行：同一时刻只允许一个任务真正运行，后来的排队，等前一个结束自动开始。
-const HEAVY_JOB_LABELS = { recognize: '人脸识别', category: '智能分类', duplicate: '重复扫描', resolution: '读取分辨率', 'video-supplement': '视频补全' };
+const HEAVY_JOB_LABELS = { recognize: '人脸识别', category: '智能分类', duplicate: '重复扫描', resolution: '读取分辨率' };
 // running 任务长时间无进度（素材超时漏网时）判定僵死，自动结束并释放槽位，避免按钮永久“识别中”。
 const JOB_IDLE_TIMEOUT_MS = Number(process.env.SGY_JOB_IDLE_TIMEOUT_MS || 180000);
 let runningJobId = null;
@@ -2318,7 +2318,7 @@ function retainPersonNames(people, previous) {
 }
 
 function recognitionSummary(job, db = null) {
-  // peopleCount 必须是「这个文件源」的人物数：补全视频之类只处理部分素材的任务，
+  // peopleCount 必须是「这个文件源」的人物数：只处理部分素材的任务，
   // 直接拿 job.people.length 会把全库人物数当成这个源的，界面上就会出现几千个候选分组。
   const scoped = db && job.sourceId ? (db.people || []).filter((person) => personBelongsToSource(person, job.sourceId, db.assets)).length : null;
   return { faces: job.faces, total: job.total, processed: job.processed, filterStats: { ...job.filterStats }, peopleCount: scoped ?? job.people?.length ?? 0, finishedAt: job.finishedAt, status: job.status };
@@ -2689,238 +2689,6 @@ async function runRecognitionJob(job, candidates, includeFolders, options = {}) 
   jobs.set(job.id, job);
 }
 
-function mergeVideoFacesIntoPerson(person, faces, matchScore, sourceId) {
-  person.hits = [...(person.hits || [])];
-  const assetIds = new Set(person.assetIds || []);
-  const folders = new Set(person.folders || []);
-  for (const face of faces) {
-    const { embedding, ...hit } = face;
-    person.hits.push({ ...hit, matchScore: Number(matchScore.toFixed(4)), fromVideo: true });
-    assetIds.add(face.assetId);
-    if (face.folder != null) folders.add(face.folder);
-  }
-  person.assetIds = [...assetIds];
-  person.folders = [...folders];
-  person.faceCount = Number(person.faceCount || 0) + faces.length;
-  person.videoFaceCount = Number(person.videoFaceCount || 0) + faces.length;
-  person.sourceIds = [...new Set([...(person.sourceIds || []), sourceId])];
-}
-
-function createPersonFromVideoGroup(db, sourceId, group, index) {
-  const faces = group.faces.map(({ embedding, ...rest }) => ({ ...rest, fromVideo: true }));
-  const person = {
-    id: `${sourceId}-person-${index}`,
-    name: `待确认人物 ${index}`,
-    sourceId,
-    faceCount: faces.length,
-    assetIds: [...new Set(faces.map((face) => face.assetId))],
-    folders: [...new Set(faces.map((face) => face.folder).filter((folder) => folder != null))],
-    hits: faces,
-    centroid: group.centroid,
-    representativeAssetId: faces[0]?.assetId,
-    representativePath: faces[0]?.path,
-    representativeBox: faces[0]?.box,
-    representativeFrameIndex: faces[0]?.frameIndex,
-    sourceIds: [sourceId],
-    fromVideo: true,
-    videoFaceCount: faces.length,
-  };
-  db.people.push(person);
-  return person;
-}
-
-// 视频人物补全：只识别视频，把视频人脸增量并入现有人物分组。
-// 关键点：不重算图片人脸、不重建分组，已重命名的分组名与聚类结果保持不变。
-async function supplementVideoFaces(job, sourceId, options = {}) {
-  const maxFrames = Math.max(1, Math.min(60, Number(options.maxVideoFrames) || 16));
-  // 视频帧清晰度有限，单张脸的分数波动大，并入现有人物要求更高的相似度，宁可新建待确认组也不误并。
-  const joinThreshold = Number(options.joinThreshold || process.env.FACE_VIDEO_JOIN_THRESHOLD || 0.55);
-  const ignoreThreshold = Number(options.ignoreThreshold || 0.5);
-  const db = await loadDb();
-  const source = (db.sources || []).find((item) => item.id === sourceId);
-  if (!source) throw new Error('文件源不存在');
-  const recognized = new Set();
-  for (const person of db.people || []) {
-    if (!personBelongsToSource(person, sourceId, db.assets)) continue;
-    for (const assetId of person.assetIds || []) recognized.add(assetId);
-  }
-  // 处理过但没有可用人脸的视频（远景、背身）也要记下，否则每次点补全都会重跑一遍。
-  const doneVideoIds = new Set((db.videoSupplementRuns?.[sourceId]?.processedIds) || []);
-  const candidates = (db.assets || []).filter((asset) => asset.sourceId === sourceId && asset.type === 'video' && !recognized.has(asset.id) && !doneVideoIds.has(asset.id));
-  job.total = candidates.length;
-  job.message = candidates.length ? `准备补全 ${candidates.length} 个视频的人物` : '这些视频都已经有人物结果了';
-  if (!candidates.length) {
-    job.people = db.people; job.status = 'completed'; job.finishedAt = new Date().toISOString();
-    jobs.set(job.id, job); return;
-  }
-
-  const collected = [];
-  const errors = [];
-  let cursor = 0;
-  const limit = Math.max(1, Math.min(4, inference.workerCount || 4));
-  const processOne = async () => {
-    while (true) {
-      if (job.cancelled) return;
-      const index = cursor++;
-      if (index >= candidates.length) return;
-      const asset = candidates[index];
-      job.current = asset.fileName;
-      job.message = `视频补全 ${job.processed + 1} / ${job.total}：${asset.fileName}`;
-      const result = await inference.analyzeAsset(asset.path, { maxVideoFrames: maxFrames });
-      await applyHumanGate(asset, result);
-      job.processed += 1;
-      if (result.state === 'ok') {
-        for (const face of result.faces || []) if (Array.isArray(face.embedding)) collected.push({ assetId: asset.id, assetType: 'video', path: asset.path, sourceId, folder: asset.folder, ...face });
-        mergeFilterStats(job.filterStats, result.filterStats);
-      } else {
-        errors.push({ assetId: asset.id, path: asset.path, error: result.error || result.state });
-      }
-      job.faces = collected.length;
-      job.errors = errors.length;
-      if (job.processed % 5 === 0 || job.processed === job.total) jobs.set(job.id, job);
-    }
-  };
-  await Promise.all(Array.from({ length: limit }, processOne));
-
-  // 先在视频人脸内部聚类，避免同一个人的多帧各自成组。
-  // 视频帧清晰度普遍低于照片，原口径 0.5/0.5 会把不同的人糊成一组（短视频源实测 61% 的分组混人），
-  // 现在：每个视频先合成"单元"（同一视频内聚类 + 取最清晰 3 张算质心），
-  // 同一视频的不同单元永不合并（同框即不同人），跨视频合并要求 0.55/0.60 且两边都 ≥2 张真实人脸。
-  const videoGroups = clusterFaces(collected, {
-    threshold: Number(process.env.FACE_VIDEO_CLUSTER_THRESHOLD || 0.55),
-    mergeThreshold: Number(process.env.FACE_VIDEO_CLUSTER_MERGE || 0.6),
-    folderBonus: 0,
-    collapseByAsset: true,
-    collapseThreshold: Number(process.env.FACE_VIDEO_COLLAPSE || 0.45),
-    collapseTopFaces: 3,
-    mergeMinFaces: 2,
-    videoSupport: 2,
-    mergeQuorum: 0.5,
-  });
-
-  // 现有人物分组的比对向量：优先用分组的质心（不依赖图片缓存是否命中），
-  // 缓存可用时再补几张该组最清晰的真实人脸，让匹配更稳。
-  const personReps = [];
-  for (const person of db.people || []) {
-    if (!personBelongsToSource(person, sourceId, db.assets)) continue;
-    const reps = [];
-    if (Array.isArray(person.centroid)) reps.push(person.centroid);
-    const sampled = [];
-    for (const assetId of person.assetIds || []) {
-      if (sampled.length >= 5) break;
-      const asset = (db.assets || []).find((item) => item.id === assetId);
-      if (!asset || asset.type !== 'image') continue;
-      const cached = inference.cachedAsset(asset.path, { maxVideoFrames: maxFrames });
-      const faces = (cached?.faces || []).filter((face) => Array.isArray(face.embedding));
-      if (!faces.length) continue;
-      faces.sort((a, b) => (Number(b.quality?.minSide) || 0) - (Number(a.quality?.minSide) || 0));
-      sampled.push(faces[0].embedding);
-    }
-    reps.push(...sampled);
-    if (reps.length) personReps.push({ person, reps });
-  }
-  const ignoredReps = (db.ignoredPeople || [])
-    .filter((item) => item.sourceId === sourceId && Array.isArray(item.centroid))
-    .map((item) => item.centroid);
-
-  const topMean = (values, k = 3) => {
-    if (!values.length) return -1;
-    const sorted = [...values].sort((a, b) => b - a).slice(0, k);
-    return sorted.reduce((sum, value) => sum + value, 0) / sorted.length;
-  };
-  const scoreAgainst = (faces, reps) => {
-    const picked = [...faces].sort((a, b) => (Number(b.quality?.minSide) || 0) - (Number(a.quality?.minSide) || 0)).slice(0, 3);
-    const scores = [];
-    for (const face of picked) for (const rep of reps) scores.push(cosine(face.embedding, rep));
-    return topMean(scores, 3);
-  };
-
-  const joined = [];
-  const created = [];
-  // 本次补全新建的分组：同一个人会在不同视频里被拆成多个小簇，
-  // 先跟它们比一次再决定是否新建，避免同一人物反复生成。
-  const createdGroups = [];
-  const localJoinThreshold = Number(process.env.FACE_VIDEO_LOCAL_JOIN || 0.45);
-  let skipped = 0;
-  // 一个视频只能归一个人物：同一视频里被拆出来的两个单元如果分别并进不同人物，
-  // 视频就会同时挂在两组下（实测 36% 的视频挂在 ≥2 组）。这里记录本次已归属的
-  // 视频→人物，第二个不同人物必须同时满足"两边质心相似度 <0.30"且"本簇分数 ≥0.65"才放行。
-  const videoOwner = new Map();
-  const remember = (assetIds, person, centroid) => {
-    for (const assetId of assetIds) if (assetId) videoOwner.set(assetId, { person, centroid });
-  };
-  const conflictOf = (group, person) => {
-    let worst = null;
-    for (const assetId of new Set(group.faces.map((face) => face.assetId).filter(Boolean))) {
-      const prev = videoOwner.get(assetId);
-      if (!prev || prev.person === person) continue;
-      const sim = prev.centroid ? cosine(prev.centroid, group.centroid) : 1;
-      if (!worst || sim > worst.sim) worst = { assetId, sim };
-    }
-    return worst;
-  };
-  // 编号要同时避开人物分组与已忽略记录：被忽略过的编号已占用，重复使用会让新分组误显示为“已忽略”。
-  const usedIndexes = [
-    ...(db.people || []).filter((person) => (person.sourceIds || [person.sourceId]).includes(sourceId)),
-    ...(db.ignoredPeople || []).filter((person) => (person.sourceIds || [person.sourceId]).includes(sourceId)),
-  ].map((person) => Number((String(person.id || person.personId).match(/person-(\d+)$/) || [])[1] || 0));
-  let nextIndex = Math.max(0, ...usedIndexes) + 1;
-  // 大簇先处理：同一个人如果被拆成一大一小两簇，先建大簇，小簇才能在后面的比对里并进来。
-  videoGroups.sort((a, b) => (b.faces?.length || 0) - (a.faces?.length || 0));
-  for (const group of videoGroups) {
-    let best = null;
-    for (const entry of personReps) {
-      const score = scoreAgainst(group.faces, entry.reps);
-      if (!best || score > best.score) best = { person: entry.person, score };
-    }
-    const ignoredScore = ignoredReps.length ? Math.max(...ignoredReps.map((rep) => scoreAgainst(group.faces, [rep]))) : -1;
-    if (best && best.score >= joinThreshold) {
-      if (ignoredScore >= best.score) { skipped += 1; continue; }
-      const conflict = conflictOf(group, best.person);
-      if (conflict && (conflict.sim >= 0.3 || best.score < 0.65)) { skipped += 1; continue; }
-      mergeVideoFacesIntoPerson(best.person, group.faces, best.score, sourceId);
-      remember(group.faces.map((face) => face.assetId), best.person, group.centroid);
-      joined.push({ personId: best.person.id, personName: best.person.name, score: Number(best.score.toFixed(3)), faces: group.faces.length });
-      continue;
-    }
-    if (ignoredScore >= ignoreThreshold) { skipped += 1; continue; }
-    let local = null;
-    for (const entry of createdGroups) {
-      const score = scoreAgainst(group.faces, [entry.centroid]);
-      if (!local || score > local.score) local = { person: entry.person, score };
-    }
-    if (local && local.score >= localJoinThreshold) {
-      const conflict = conflictOf(group, local.person);
-      if (conflict && (conflict.sim >= 0.3 || local.score < 0.65)) { skipped += 1; continue; }
-      mergeVideoFacesIntoPerson(local.person, group.faces, local.score, sourceId);
-      remember(group.faces.map((face) => face.assetId), local.person, group.centroid);
-      joined.push({ personId: local.person.id, personName: local.person.name, score: Number(local.score.toFixed(3)), faces: group.faces.length });
-      continue;
-    }
-    const strongest = Math.max(...group.faces.map((face) => Number(face.quality?.minSide) || 0));
-    // 单帧小脸多半是误检，不新建分组，避免把候选列表铺满噪声；
-    // 只有反复出现（≥2 帧）或单张但足够大的正脸，才值得新建一组。
-    if (group.faces.length < 2 ? strongest < 200 : strongest < 96) { skipped += 1; continue; }
-    const person = createPersonFromVideoGroup(db, sourceId, group, nextIndex);
-    nextIndex += 1;
-    remember(group.faces.map((face) => face.assetId), person, group.centroid);
-    created.push(person.id);
-    createdGroups.push({ person, centroid: person.centroid });
-  }
-
-  job.people = db.people;
-  job.message = job.cancelled ? '视频补全已取消，已完成的视频结果已保存' : `视频补全完成：新增 ${created.length} 组，${joined.length} 组并入现有人物`;
-  job.status = job.cancelled ? 'cancelled' : 'completed';
-  job.finishedAt = new Date().toISOString();
-  job.summary = { videos: candidates.length, videoFaces: collected.length, videoGroups: videoGroups.length, joined: joined.length, created: created.length, skipped, errors: errors.length, joinedDetail: joined, createdIds: created };
-  db.recognitionRuns = { ...(db.recognitionRuns || {}), [sourceId]: recognitionSummary(job, db) };
-  db.videoSupplementRuns = {
-    ...(db.videoSupplementRuns || {}),
-    [sourceId]: { processedIds: [...new Set([...doneVideoIds, ...candidates.map((asset) => asset.id)])], finishedAt: job.finishedAt },
-  };
-  await saveDb(db);
-  jobs.set(job.id, job);
-}
 
 function recountSourceCounts(db, source) {
   const assets = (db.assets || []).filter((asset) => asset.sourceId === source.id);
@@ -4692,19 +4460,6 @@ const server = http.createServer(async (req, res) => {
         }
       });
       return json(res, 202, { jobId, sourceId, total: candidates.length, status: job.status, mode, ...queued });
-    }
-    if (req.method === 'POST' && url.pathname === '/api/recognize/videos') {
-      const value = await body(req);
-      const sourceId = selectedSourceId(db, value.sourceId);
-      if (!sourceId) return json(res, 400, { error: '请先扫描一个文件夹' });
-      const selectedSource = db.sources.find((source) => source.id === sourceId);
-      if (selectedSource?.kind === 'organized-category') return json(res, 409, { error: '人物整理目录用于分类浏览；请切回原始文件源再做视频补全' });
-      const activeJob = [...jobs.values()].find((job) => job.sourceId === sourceId && ['queued', 'running'].includes(job.status));
-      if (activeJob) return json(res, 202, { jobId: activeJob.id, sourceId, status: activeJob.status, reused: true });
-      const jobId = id(`${sourceId}|video|${Date.now()}|${Math.random()}`);
-      const job = { id: jobId, sourceId, kind: 'video-supplement', total: 0, processed: 0, faces: 0, errors: 0, filterStats: emptyFilterStats(), current: '', message: '视频补全已排队', status: 'queued', startedAt: new Date().toISOString(), people: [] };
-      const queued = enqueueJob(job, () => supplementVideoFaces(job, sourceId, value));
-      return json(res, 202, { jobId, sourceId, status: job.status, ...queued });
     }
     if (req.method === 'POST' && url.pathname === '/api/recognize/cancel') {
       const value = await body(req); const sourceId = selectedSourceId(db, value.sourceId);

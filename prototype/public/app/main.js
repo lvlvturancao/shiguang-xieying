@@ -2670,7 +2670,7 @@
         <div class="cb-group"><span class="cb-label">排序</span><select id="personSort"><option value="media-desc" ${personSort === 'media-desc' ? 'selected' : ''}>按媒体数 多→少</option><option value="media-asc" ${personSort === 'media-asc' ? 'selected' : ''}>按媒体数 少→多</option></select></div>` : ''}
         <div class="cb-group cb-group--type"><span class="cb-label">类型</span><div class="seg seg-type">${['all', 'image', 'video'].map(t => `<button type="button" data-ptype="${t}" class="${peopleType === t ? 'active' : ''}" title="${t === 'all' ? '显示全部图片和视频' : `只看${t === 'image' ? '图片' : '视频'}，人物与素材都按这个类型筛选`}">${t === 'all' ? '全部' : t === 'image' ? '图片' : '视频'}</button>`).join('')}</div></div>
         <div class="cb-group"><span class="cb-label">过滤路人</span><input id="personFaceFilterNum" type="number" min="0" max="50" step="1" value="${personFaceFilter}" title="同一个人至少要出现在这么多张图里才展示；0 表示显示全部候选，可输入 0~50 的任意整数" style="width:62px;padding:6px 8px;border:1px solid var(--line);border-radius:8px;background:var(--panel);font-size:12.5px;outline:none"><div class="seg">${[0, 2, 3, 5].map(v => `<button type="button" data-face-filter="${v}" class="${personFaceFilter === v ? 'active' : ''}" title="${v === 0 ? '显示全部候选，不按张数过滤' : `隐藏只出现在 ${v - 1} 张以内的候选`}">${v === 0 ? '全部' : v}</button>`).join('')}</div></div>
-        <div class="cb-group">${personFaceFilter ? `<button class="btn" id="ignoreFilteredPeople" type="button">忽略过滤掉的 ${filteredVisible} 个候选</button>` : ''}<button class="btn primary" id="organizeAll" type="button">一键整理</button><button class="btn" id="supplementVideos" type="button" title="只识别视频里的人物，并增量并入现有分组，不会重排或改名已有分组">补全视频人物</button><span class="badge person">人物级</span></div>${ignoredCount ? `<div class="cb-group"><button class="btn toggleIgnored" type="button">${showIgnoredPeople ? '隐藏已忽略' : '显示已忽略'}（${ignoredCount}）</button></div>` : ''}
+        <div class="cb-group">${personFaceFilter ? `<button class="btn" id="ignoreFilteredPeople" type="button">忽略过滤掉的 ${filteredVisible} 个候选</button>` : ''}<button class="btn primary" id="organizeAll" type="button">一键整理</button><span class="badge person">人物级</span></div>${ignoredCount ? `<div class="cb-group"><button class="btn toggleIgnored" type="button">${showIgnoredPeople ? '隐藏已忽略' : '显示已忽略'}（${ignoredCount}）</button></div>` : ''}
         <div class="cb-group" style="margin-left:auto">${folderOptHtml}${personRunHtml('primary')}</div>`;
     } else if (view === 'smart') {
       const running = !!(smartProgress && ['queued', 'running'].includes(smartProgress.status));
@@ -2832,7 +2832,7 @@
     if (!activeSource) return;
     try {
       const payload = await readJson(await fetch(`/api/jobs?sourceId=${encodeURIComponent(activeSource)}`));
-      const active = (payload.jobs || []).find(job => ['queued', 'running'].includes(job.status || job.state) && /^(recognize|video-supplement)$/.test(String(job.kind || '')));
+      const active = (payload.jobs || []).find(job => ['queued', 'running'].includes(job.status || job.state) && job.kind === 'recognize');
       if (active && !currentJob) { const jobId = active.jobId || active.id; if (jobId) { updateRecognizeButton(true); await pollJob(jobId); updateRecognizeButton(false); } }
     } catch (error) { if (!/404|请求失败（404）/.test(error.message)) setStatus(`恢复识别任务失败：${error.message}`, 'error'); }
   }
@@ -2921,12 +2921,6 @@
           updateRecognizeButton(false); currentJob = null;
           if (!visible) { render(); return; }
           setProgress(100);
-          if (job.kind === 'video-supplement') {
-            const summary = job.summary || {};
-            setStatus(`视频补全完成：处理 ${summary.videos ?? total} 个视频，新增 ${summary.created ?? 0} 组，${summary.joined ?? 0} 组并入现有人物`);
-            toast(`视频补全完成：新增 ${summary.created ?? 0} 组，并入 ${summary.joined ?? 0} 组`);
-            setView('people'); render(); return;
-          }
           const filtered = job.filterStats || {};
           setStatus(`识别完成：保留 ${job.faces ?? job.faceCount ?? 0} 张人脸，过滤模糊 ${filtered.filteredBlurry ?? 0} 张、过小 ${filtered.filteredSmall ?? 0} 张，形成 ${(job.people || sourcePeople).length} 个候选分组（不是最终人数）`);
           setView('people'); return;
@@ -2947,19 +2941,6 @@
       releaseJobProgress(jobId); clearRecogLive(); updateRecognizeButton(false); currentJob = null;
       throw error;
     }
-  }
-  async function supplementVideos() {
-    if (currentJob) { setStatus('已有识别任务进行中，请稍后再试'); return; }
-    if (activeSourceObj()?.kind === 'organized-category') { setStatus('人物整理目录用于分类浏览；请切回原始文件源再做视频补全', 'error'); return; }
-    const button = $('supplementVideos'); if (button) button.disabled = true;
-    setProgress(0); setStatus('正在统计还没有识别过人物的视频…');
-    try {
-      const result = await readJson(await fetch('/api/recognize/videos', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sourceId: browseSourceId() }) }));
-      if (!result.jobId) { setStatus('视频补全没有启动'); return; }
-      notifyQueued(result, '视频补全');
-      await pollJob(result.jobId);
-    } catch (error) { setStatus(`视频补全失败：${error.message}`, 'error'); }
-    finally { const again = $('supplementVideos'); if (again) again.disabled = false; }
   }
   async function recognize(mode) {
     if (currentJob) { setStatus('人脸识别正在进行中，请等待当前任务完成。'); return; }
@@ -4864,7 +4845,6 @@
     const browseRenameBtn = event.target.closest('[data-browse-rename]'); if (browseRenameBtn) { const picked = browseSelectedEntries(); if (picked.length === 1) renameBrowseEntry(picked[0]); return; }
     const browseDeleteBtn = event.target.closest('[data-browse-delete]'); if (browseDeleteBtn) { deleteBrowseEntries(browseSelectedEntries()); return; }
     const recognizeCta = event.target.closest('#recogBox'); if (recognizeCta) { event.stopPropagation(); if (currentJob) { setStatus('人脸识别正在进行中，请等待当前任务完成。'); return; } if (view !== 'people') setView('people'); recognize('incremental'); return; }
-    const supplementVideosBtn = event.target.closest('#supplementVideos'); if (supplementVideosBtn) { event.stopPropagation(); if (currentJob) setStatus('已有识别任务进行中'); else supplementVideos(); return; }
     const sourceRescan = event.target.closest('.sourceRescan'); if (sourceRescan) { event.stopPropagation(); const s = sourceById(sourceRescan.dataset.source); if (s) { activeSource = s.id; resetNavHistory(); render(); scan(s.path); } return; }
     const remove = event.target.closest('.removeSource'); if (remove) { event.stopPropagation(); const source = sourceById(remove.dataset.source); const managed = source?.kind === 'organized-category'; if (await confirmAsk({ title: managed ? '移除整理目录' : '移除文件源', desc: managed ? '只从浏览列表移除这个人物整理目录，不会删除实际文件；人物记录仍保留与真实目录的改名联动。' : '只移除这个文件源的索引和分类结果，不会删除原文件。', confirmText: '移除' }) === false) return; const removedId = remove.dataset.source; try {
       // 后端只回确认字段；界面先本地摘掉并立刻重绘，不等整库重算和落盘。
