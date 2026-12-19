@@ -17,6 +17,7 @@ import {
   compareVersion, id, typeOf, isWithin, cosine,
   faceQualityWeight, personCentroidFromFaces, suggestionScore,
   validateWindowsFileName, emptyFilterStats, mergeFilterStats, collectFolderClosure,
+  joinScore, pickRepresentatives,
 } from './lib/pure.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
@@ -311,7 +312,8 @@ let indexCache = { rev: -1, json: null, gzip: null };
 // 前端只用展示字段，所以接口统一输出投影，避免每次把 12MB 索引推给页面。
 function slimPersonRecord(person) {
   if (!person || typeof person !== 'object') return person;
-  const { hits, centroid, ...rest } = person;
+  // reps 是后端跨轮比对用的代表脸向量，不下发前端。
+  const { hits, centroid, reps, ...rest } = person;
   return rest;
 }
 // 分辨率单独存一份旁挂表：索引随时会被扫描、整理、换分类重写，宽高写进 index.json 很容易被旧进程覆盖掉。
@@ -756,6 +758,7 @@ function updatePersonAssetReferences(db, oldAssetId, newAsset, oldPath) {
       ...person,
       assetIds,
       hits,
+      reps: (person.reps || []).map((rep) => rep.assetId === oldAssetId ? { ...rep, assetId: newAsset.id, path: newAsset.path } : rep),
       sourceIds: [...new Set([...(person.sourceIds || []), newAsset.sourceId])],
       representativeAssetId: representativeChanged ? newAsset.id : person.representativeAssetId,
       representativePath: representativeChanged ? newAsset.path : person.representativePath,
@@ -773,6 +776,7 @@ function updateAssetPathReferences(db, oldAsset, updatedAsset) {
     if (!referenced) continue;
     person.hits = (person.hits || []).map((hit) => hit.assetId === oldAsset.id ? { ...hit, assetId: updatedAsset.id, path: updatedAsset.path, sourceId: updatedAsset.sourceId, folder: updatedAsset.folder } : hit);
     person.assetIds = [...new Set((person.assetIds || []).map((assetId) => assetId === oldAsset.id ? updatedAsset.id : assetId))];
+    person.reps = (person.reps || []).map((rep) => rep.assetId === oldAsset.id ? { ...rep, assetId: updatedAsset.id, path: updatedAsset.path } : rep);
     if (person.representativeAssetId === oldAsset.id || person.representativePath === oldAsset.path) {
       person.representativeAssetId = updatedAsset.id;
       person.representativePath = updatedAsset.path;
@@ -971,6 +975,7 @@ function removePersonAssetReferences(db, removedAssetId) {
       faceCount: hits.length,
       assetIds,
       folders,
+      reps: (person.reps || []).filter((rep) => String(rep.assetId) !== String(removedAssetId)),
       representativeAssetId: person.representativeAssetId === removedAssetId ? first?.assetId : person.representativeAssetId,
       representativePath: person.representativeAssetId === removedAssetId ? first?.path : person.representativePath,
       representativeBox: person.representativeAssetId === removedAssetId ? first?.box : person.representativeBox,
@@ -1078,6 +1083,10 @@ function reindexDirectoryRename(db, source, oldAbs, newAbs) {
       const next = changed.get(hit.assetId);
       return next ? { ...hit, path: next.path, folder: next.folder } : hit;
     });
+    person.reps = (person.reps || []).map((rep) => {
+      const next = changed.get(rep.assetId);
+      return next ? { ...rep, path: next.path } : rep;
+    });
     const representative = changed.get(person.representativeAssetId);
     if (representative) person.representativePath = representative.path;
     else if (person.representativePath && isWithin(person.representativePath, oldAbs)) {
@@ -1103,6 +1112,7 @@ function removePersonAssetReferencesBulk(db, removedIds) {
       faceCount: hits.length,
       assetIds,
       folders: [...new Set(hits.map((hit) => hit.folder).filter(Boolean))],
+      reps: (person.reps || []).filter((rep) => !removed.has(String(rep.assetId))),
       representativeAssetId: lostRepresentative ? first?.assetId : person.representativeAssetId,
       representativePath: lostRepresentative ? first?.path : person.representativePath,
       representativeBox: lostRepresentative ? first?.box : person.representativeBox,
@@ -2092,6 +2102,7 @@ function excludePersonAssets(db, person, targetIds) {
   person.assetIds = assetIds;
   person.faceCount = hits.length;
   person.folders = [...new Set(hits.map((hit) => hit.folder).filter(Boolean))];
+  person.reps = (person.reps || []).filter((rep) => !target.has(String(rep.assetId)));
   if (lostRepresentative) {
     person.representativeAssetId = first?.assetId;
     person.representativePath = first?.path;
@@ -2254,6 +2265,7 @@ function absorbPerson(target, other) {
     const b = Math.max(1, Number(other.faceCount || other.hits?.length || 1));
     target.centroid = target.centroid.map((value, i) => (value * a + other.centroid[i] * b) / (a + b));
   }
+  target.reps = pickRepresentatives([...(target.reps || []), ...(other.reps || [])], 8);
   return target;
 }
 function autoNamePeople(people, db, sourceId) {
@@ -2445,6 +2457,10 @@ function clusterOptionsFor(faces) {
       mergeQuorum: Number(process.env.FACE_CLUSTER_MERGE_QUORUM || 0.3),
       // 混在照片源里的视频单元同样需要厚组多单元认可，避免跨视频路人串成大组；图片单元不受此限。
       videoSupport: Number(process.env.FACE_CLUSTER_VIDEO_SUPPORT || 2),
+      highCentroidGate: Number(process.env.FACE_CLUSTER_HIGH_CENTROID || 0.95),
+      // 共享素材互斥默认关闭：同人目录写真拼图（一图多脸）被拆成两组时不再被一刀切；
+      // 合并仍受 pairScore/quorum/质心多重把关。设 FACE_CLUSTER_BLOCK_SAME_ASSET=1 可回退到互斥。
+      blockSameAsset: process.env.FACE_CLUSTER_BLOCK_SAME_ASSET === '1',
     };
   }
   // 短视频源实测：原口径 61% 的分组里混着相似度 <0.35 的陌生人。收紧到 0.55/0.60，
@@ -2459,6 +2475,7 @@ function clusterOptionsFor(faces) {
     mergeMinFaces: 1,
     videoSupport: 2,
     mergeQuorum: 0.5,
+    blockSameAsset: process.env.FACE_CLUSTER_BLOCK_SAME_ASSET === '1',
   };
 }
 
@@ -2487,6 +2504,7 @@ function dedupeVideoOwners(people, assets) {
       entry.person.assetIds = (entry.person.assetIds || []).filter((id) => id !== assetId);
       entry.person.hits = (entry.person.hits || []).filter((hit) => hit.assetId !== assetId);
       entry.person.faceCount = entry.person.hits.length;
+      entry.person.reps = (entry.person.reps || []).filter((rep) => String(rep.assetId) !== String(assetId));
       if (entry.person.representativeAssetId === assetId) {
         const next = entry.person.hits[0];
         entry.person.representativeAssetId = next?.assetId;
@@ -2704,7 +2722,8 @@ async function runRecognitionJob(job, candidates, includeFolders, options = {}) 
   job.finishedAt = new Date().toISOString();
   db.recognitionRuns = { ...(db.recognitionRuns || {}), [job.sourceId]: recognitionSummary(job, db) };
   await ledgerWriter.flush();
-  ledgerWriter.prune(new Set(candidates.map((asset) => asset.id))).catch(() => {});
+  // 台账只清掉已从库中删除的素材；本轮没跑到的历史素材向量必须保留，否则下次增量/重聚拿不到参照。
+  ledgerWriter.prune(alive).catch(() => {});
   await saveDb(db);
   // 落库结果已成权威，实时快照立刻退场，避免前端还拿旧的分组继续显示。
   liveRecognition.delete(job.sourceId);
@@ -2833,6 +2852,7 @@ async function runReclusterJob(job, personIdsInput) {
     target.assetIds = [...new Set([...(target.assetIds || []), ...toAssetIds(group)])];
     target.folders = [...new Set([...(target.folders || []), ...toFolders(group)])];
     target.centroid = mergeCentroidVectors(target.centroid, before, group.centroid, group.faces.length);
+    target.reps = pickRepresentatives([...(target.reps || []), ...group.faces], 8);
     target.faceCount = target.hits.length;
     const rep = group.faces[0];
     target.representativeAssetId = rep?.assetId;
@@ -2846,7 +2866,7 @@ async function runReclusterJob(job, personIdsInput) {
     let best = null; let bestScore = -1;
     for (const p of picked) {
       if (!Array.isArray(p.centroid)) continue;
-      const score = cosine(p.centroid, group.centroid);
+      const score = joinScore({ centroid: p.centroid, reps: p.reps }, { centroid: group.centroid, reps: group.reps });
       if (score > bestScore) { bestScore = score; best = p; }
     }
     if (best && bestScore >= mergeSim) {
@@ -2859,7 +2879,7 @@ async function runReclusterJob(job, personIdsInput) {
     best = null; bestScore = -1;
     for (const ex of others) {
       if (!Array.isArray(ex.centroid)) continue;
-      const score = cosine(ex.centroid, group.centroid);
+      const score = joinScore({ centroid: ex.centroid, reps: ex.reps }, { centroid: group.centroid, reps: group.reps });
       if (score > bestScore) { bestScore = score; best = ex; }
     }
     if (best && bestScore >= mergeSim) {
@@ -2877,6 +2897,7 @@ async function runReclusterJob(job, personIdsInput) {
         folders: toFolders(group),
         hits,
         centroid: group.centroid,
+        reps: group.reps || [],
         representativeAssetId: group.faces[0]?.assetId,
         representativePath: group.faces[0]?.path,
         representativeBox: group.faces[0]?.box,
@@ -4116,6 +4137,7 @@ const server = http.createServer(async (req, res) => {
         hits,
         faceCount,
         centroid,
+        reps: pickRepresentatives(all.flatMap((p) => p.reps || []), 8),
         mergedIds: [...new Set([...toMerge.map((p) => p.id), ...(target.mergedIds || [])])],
       };
       // 合并时可指定分组名：多个人物重命名不一致时由用户统一输入。

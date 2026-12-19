@@ -64,6 +64,70 @@ export function facePairScore(va, vb) {
   return top.reduce((sum, value) => sum + value, 0) / top.length;
 }
 
+// 从一组人脸里挑代表脸：先算本组平均脸（质心），优先选"高质量且贴近质心"的典型脸，
+// 剩余名额再按角度多样化补覆盖；离群（离质心过远）的脸不占代表名额；核心脸不足时再兜底补齐。
+// 返回携带 embedding 的精简结构，供落库与跨轮比对复用。
+export function pickRepresentatives(faces, limit = 8, diversity = 0.6, options = {}) {
+  const list = (faces || []).filter((face) => Array.isArray(face?.embedding) && face.embedding.length);
+  const centroid = personCentroidFromFaces(list, null);
+  const centroidFloor = Number(options.centroidFloor ?? 0.25);
+  const rank = list.map((face) => {
+    const c = centroid ? cosine(face.embedding, centroid) : 1;
+    const q = faceQualityWeight(face);
+    return { face, c, q, core: c >= centroidFloor };
+  });
+  // 综合排序：质量为主，贴近质心的典型脸加权；离群脸降权。
+  rank.sort((x, y) => (y.q * (0.4 + 0.6 * Math.max(0, y.c))) - (x.q * (0.4 + 0.6 * Math.max(0, x.c))));
+
+  const picked = [];
+  const used = new Set();
+  const push = (entry) => { picked.push(entry.face); used.add(entry.face); };
+
+  // 第一步：典型核心脸，按质量 + 角度多样化挑选。
+  for (const entry of rank) {
+    if (picked.length >= limit) break;
+    if (!entry.core) continue;
+    if (!picked.length) { push(entry); continue; }
+    const maxSim = Math.max(...picked.map((p) => cosine(entry.face.embedding, p.embedding)));
+    if (maxSim < diversity) push(entry);
+  }
+  // 第二步：核心脸里未被角度重复排除的，补满名额。
+  for (const entry of rank) {
+    if (picked.length >= limit) break;
+    if (!entry.core || used.has(entry.face)) continue;
+    push(entry);
+  }
+  // 第三步：核心脸不足（整组偏离群）时，再用非核心脸兜底，避免 reps 为空。
+  for (const entry of rank) {
+    if (picked.length >= limit) break;
+    if (used.has(entry.face)) continue;
+    push(entry);
+  }
+
+  const quantize = (vector) => vector.map((value) => Math.round(Number(value) * 1e5) / 1e5);
+  return picked.map((face) => ({
+    embedding: quantize(face.embedding),
+    assetId: face.assetId,
+    path: face.path,
+    box: face.box ?? null,
+    score: face.score,
+    quality: face.quality,
+    frameIndex: face.frameIndex ?? null,
+  }));
+}
+
+// 跨轮并入旧组打分：两侧都有代表脸时，走代表脸交叉 top-K 均值，并与质心分取较小值防链式串联；
+// 任一侧缺代表脸（老库未持久化）回退纯质心比对。
+export function joinScore(a, b) {
+  const centroid = cosine(a.centroid || [], b.centroid || []);
+  const repsA = (a.reps || []).filter((f) => Array.isArray(f?.embedding)).map((f) => f.embedding);
+  const repsB = (b.reps || []).filter((f) => Array.isArray(f?.embedding)).map((f) => f.embedding);
+  if (!repsA.length || !repsB.length) return centroid;
+  const repScore = facePairScore(repsA, repsB);
+  if (repScore == null) return centroid;
+  return Math.min(centroid, repScore);
+}
+
 // 由人脸向量求归一化质心；无脸时回退 fallback。
 export function personCentroidFromFaces(faces, fallback) {
   if (!faces.length) return Array.isArray(fallback) ? fallback : null;
@@ -74,6 +138,58 @@ export function personCentroidFromFaces(faces, fallback) {
   for (const value of sum) norm += value * value;
   norm = Math.sqrt(norm) || 1;
   return sum.map((value) => value / norm);
+}
+
+// 归档/大杂烩桶段：不算角色目录，目录冲突比对时先剥离。
+const CLUSTER_BUCKETS = new Set(['0归档', '0未分类', '0乱交', '0女同', '0未归档', '0眼镜', '.', '', '根目录']);
+
+// 从目录路径提取角色目录段（剥离桶段后剩余的层级）。
+export function roleSegments(folder) {
+  return String(folder || '')
+    .split(/[\\/]+/)
+    .map((s) => s.trim())
+    .filter((s) => s && !CLUSTER_BUCKETS.has(s));
+}
+
+// 取目录对应的角色名（剥离桶段后的第一段）；纯桶段/根目录返回 null。
+export function roleOf(folder) {
+  return roleSegments(folder)[0] || null;
+}
+
+// 两组目录是否双向专属冲突：A 有不在 B 的角色目录，且 B 有不在 A 的角色目录。
+// 任一方无明确角色目录（纯桶段/根目录）时不判冲突，避免误拦同人跨目录分组。
+export function folderConflict(foldersA, foldersB) {
+  const setA = new Set();
+  const setB = new Set();
+  for (const f of foldersA || []) { const r = roleOf(f); if (r) setA.add(r); }
+  for (const f of foldersB || []) { const r = roleOf(f); if (r) setB.add(r); }
+  if (!setA.size || !setB.size) return false;
+  const aOnly = [...setA].some((r) => !setB.has(r));
+  const bOnly = [...setB].some((r) => !setA.has(r));
+  return aOnly && bOnly;
+}
+
+// 典型质心：先求初始平均，一轮剔除离群（与当前质心余弦低于 floor）的脸，
+// 再对保留脸按清晰度质量加权平均；整组都离群时回退全部脸。返回归一化向量，无脸返回 null。
+export function typicalCentroid(faces, options = {}) {
+  const list = (faces || []).filter((face) => Array.isArray(face?.embedding) && face.embedding.length);
+  if (!list.length) return null;
+  const floor = Number(options.floor ?? 0.25);
+  const dim = list[0].embedding.length;
+  const initial = personCentroidFromFaces(list, null);
+  let kept = list.filter((face) => cosine(face.embedding, initial) >= floor);
+  if (!kept.length) kept = list;
+  let weightSum = 0;
+  const weighted = new Array(dim).fill(0);
+  for (const face of kept) {
+    const w = Math.max(0.001, faceQualityWeight(face));
+    weightSum += w;
+    for (let i = 0; i < dim; i += 1) weighted[i] += face.embedding[i] * w;
+  }
+  let norm = 0;
+  for (const value of weighted) norm += value * value;
+  norm = Math.sqrt(norm) || 1;
+  return weighted.map((value) => value / norm);
 }
 
 // 「疑似同一人」打分：质心分与代表脸 top3 均值取大，并返回贡献最高分的那一对脸。

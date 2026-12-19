@@ -6,10 +6,11 @@ import assert from 'node:assert/strict';
 import { composePeopleFromGroups } from '../lib/compose-people.mjs';
 
 // 构造一个聚类簇：centroid 为单位向量，faces 带素材归属。
-function grp(centroid, assetIds, folder = 'f') {
+function grp(centroid, assetIds, folder = 'f', reps = []) {
   return {
     centroid,
-    faces: assetIds.map((id) => ({ assetId: id, folder, box: [0, 0, 1, 1], frameIndex: 0 })),
+    faces: assetIds.map((id, i) => ({ assetId: id, folder, box: [0, 0, 1, 1], frameIndex: 0, embedding: reps[i]?.embedding || centroid })),
+    reps,
   };
 }
 
@@ -146,4 +147,22 @@ test('增量：撤销命名待重建组没被新簇接上，旧壳直接丢弃',
   const { people } = composePeopleFromGroups(groups, { mode: 'incremental', previous: [old], sourceId: 's1' });
   assert.ok(!people.some((p) => p.id === 'p2'), '未接上的待重建旧壳应丢弃');
   assert.ok(people.some((p) => p.assetIds.includes('z1')), '新簇仍新建');
+});
+
+test('增量：并入旧组后重选代表脸并持久化，新建组落库代表脸', () => {
+  const old = person('p1', '张三', [1, 0, 0], ['a1']);
+  old.reps = [{ embedding: [1, 0, 0], assetId: 'a1', path: '/a1', box: [0, 0, 1, 1], score: 0.9, quality: { minSide: 120, sharpness: 40 }, frameIndex: 0 }];
+  const groups = [grp([0.99, 0.01, 0], ['a2'], 'f', [{ embedding: [0.99, 0.01, 0], assetId: 'a2', path: '/a2', box: [0, 0, 1, 1], score: 0.9, quality: { minSide: 120, sharpness: 40 }, frameIndex: 0 }])];
+  const { people } = composePeopleFromGroups(groups, { mode: 'incremental', previous: [old], sourceId: 's1' });
+  const merged = people.find((p) => p.id === 'p1');
+  assert.ok(merged, '相似新簇应并入旧组');
+  assert.ok(Array.isArray(merged.reps) && merged.reps.length > 0, '并入后代表脸应持久化');
+  assert.ok(merged.reps.every((r) => Array.isArray(r.embedding) && r.assetId));
+
+  const fresh = composePeopleFromGroups(
+    [grp([0, 1, 0], ['n1'], 'f', [{ embedding: [0, 1, 0], assetId: 'n1', path: '/n1', box: [0, 0, 1, 1], score: 0.9, quality: { minSide: 120, sharpness: 40 }, frameIndex: 0 }])],
+    { mode: 'incremental', previous: [], sourceId: 's1' },
+  );
+  const created = fresh.people[0];
+  assert.ok(Array.isArray(created.reps) && created.reps.length === 1, '新建组落库代表脸');
 });

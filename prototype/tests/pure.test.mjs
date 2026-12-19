@@ -6,6 +6,7 @@ import {
   compareVersion, id, typeOf, isWithin, cosine,
   faceQualityWeight, facePairScore, personCentroidFromFaces, suggestionScore,
   validateWindowsFileName, emptyFilterStats, mergeFilterStats, collectFolderClosure,
+  pickRepresentatives, joinScore, typicalCentroid, folderConflict,
 } from '../lib/pure.mjs';
 
 test('compareVersion：大于 / 等于 / 小于，兼容 v 前缀与预发布段', () => {
@@ -71,6 +72,71 @@ test('suggestionScore：取质心分与代表脸 top3 均值的较大值，并�
   assert.ok(out.score > 0.9);
   assert.ok(out.centroid > 0.9);
   assert.ok(out.best.faceA && out.best.faceB);
+});
+
+test('pickRepresentatives：质量优先、按上限截断，输出携带可比对向量与元信息', () => {
+  const faces = [
+    { embedding: [1, 0], assetId: 'a', path: '/a', box: [1, 2, 3, 4], score: 0.8, quality: { minSide: 120, sharpness: 40 }, frameIndex: 0 },
+    { embedding: [0, 1], assetId: 'b', path: '/b', box: [2, 3, 4, 5], score: 0.9, quality: { minSide: 60, sharpness: 18 }, frameIndex: 1 },
+    { embedding: [1, 0.01], assetId: 'c', path: '/c', box: [3, 4, 5, 6], score: 0.85, quality: { minSide: 100, sharpness: 30 }, frameIndex: 0 },
+  ];
+  const reps = pickRepresentatives(faces, 2);
+  assert.equal(reps.length, 2);
+  assert.ok(Array.isArray(reps[0].embedding) && reps[0].embedding.length === 2);
+  assert.ok(reps.every((r) => r.assetId && r.path && Array.isArray(r.box)));
+  // 质量最高的一张必须入选。
+  assert.equal(reps[0].assetId, 'a');
+});
+
+test('pickRepresentatives：贴近质心的典型脸优先，离群脸不占代表名额', () => {
+  const q = (minSide, sharpness, score) => ({ minSide, sharpness, score });
+  const faces = [
+    { embedding: [1, 0, 0], assetId: 't1', path: '/t1', box: [1, 2, 3, 4], score: 0.8, quality: q(100, 30, 0.8) },
+    { embedding: [0.98, 0.02, 0], assetId: 't2', path: '/t2', box: [1, 2, 3, 4], score: 0.8, quality: q(100, 30, 0.8) },
+    { embedding: [0.97, 0.03, 0], assetId: 't3', path: '/t3', box: [1, 2, 3, 4], score: 0.8, quality: q(100, 30, 0.8) },
+    // 质量最高但正交离群：离质心过远，不应占用代表名额。
+    { embedding: [0, 1, 0], assetId: 'out', path: '/out', box: [1, 2, 3, 4], score: 0.99, quality: q(160, 60, 0.99) },
+  ];
+  const reps = pickRepresentatives(faces, 2, 0.6, { centroidFloor: 0.6 });
+  assert.equal(reps.length, 2);
+  assert.ok(!reps.some((r) => r.assetId === 'out'));
+});
+
+test('typicalCentroid：剔除正交离群脸后，质心贴近典型脸', () => {
+  const q = { minSide: 100, sharpness: 30, score: 0.8 };
+  const faces = [
+    { embedding: [1, 0, 0], quality: q },
+    { embedding: [0.98, 0.02, 0], quality: q },
+    { embedding: [0.97, 0.03, 0], quality: q },
+    { embedding: [0, 1, 0], quality: q },
+  ];
+  const c = typicalCentroid(faces, { floor: 0.5 });
+  assert.ok(cosine(c, [1, 0, 0]) > 0.98);
+  assert.equal(typicalCentroid([], null), null);
+});
+
+test('folderConflict：双向专属角色目录判冲突；同目录/纯桶段不冲突', () => {
+  // 双向专属：白咲舞 vs 立花瑠莉
+  assert.equal(folderConflict(['白咲舞\\x'], ['立花瑠莉\\y']), true);
+  // 同一角色目录：不冲突
+  assert.equal(folderConflict(['京香Julia\\a'], ['京香Julia\\b']), false);
+  // 一方纯归档桶段、无明确角色目录：不冲突
+  assert.equal(folderConflict(['0归档'], ['立花瑠莉\\y']), false);
+  // 一方角色被另一方包含：不冲突
+  assert.equal(folderConflict(['白咲舞\\x'], ['白咲舞\\y', '立花瑠莉\\z']), false);
+});
+
+test('joinScore：两侧有代表脸时取质心分与交叉分的较小值；一侧缺代表脸回退纯质心', () => {
+  const a = { reps: [{ embedding: [1, 0] }], centroid: [1, 0] };
+  const bLike = { reps: [{ embedding: [0.98, 0.02] }], centroid: [0.98, 0.02] };
+  const like = joinScore(a, bLike);
+  assert.ok(like > 0.9);
+  // 质心被拉偏（正交）但代表脸仍像：较小值否决，不靠单张代表脸硬拉进组。
+  const bCentroidOff = { reps: [{ embedding: [0.98, 0.02] }], centroid: [0, 1] };
+  assert.ok(joinScore(a, bCentroidOff) < 0.2);
+  // 老库无 reps：回退质心余弦。
+  const bNoReps = { reps: [], centroid: [0.98, 0.02] };
+  assert.ok(Math.abs(joinScore(a, bNoReps) - cosine([1, 0], [0.98, 0.02])) < 1e-6);
 });
 
 test('validateWindowsFileName：合法返回 null，非法返回对应原因', () => {

@@ -7,6 +7,8 @@
 // 4) 聚类结束后把质心/代表脸高度相似的组合并（二次合并），解决"同一人被拆成两组"。
 // 参数全部可通过环境变量覆盖，便于在不改代码的情况下对比效果。
 
+import { pickRepresentatives, typicalCentroid, folderConflict } from './lib/pure.mjs';
+
 const DEFAULTS = {
   threshold: 0.5,       // 单张脸并入已有组的最低相似度
   mergeThreshold: 0.52, // 两个组成组的最低相似度
@@ -33,6 +35,8 @@ const DEFAULTS = {
   // 代表脸角度多样化：新脸与现有代表脸的最高相似度低于此值，视为新角度，
   // 满员时替换掉内部最冗余（与其他代表脸最聚集）的一张，避免代表脸全挤在同一角度。
   repDiversity: 0.6,
+  // 典型质心达到此值且目录无双向冲突时，不再被 reps 交叉分硬否决（质心主导旁路）
+  highCentroidGate: 0.95,
 };
 
 export function cosine(a, b) {
@@ -87,6 +91,7 @@ function createGroup(face) {
     assetIds: new Set(face.assetId ? [face.assetId] : []),
     firstIndex: 0,
     centroid: null,
+    typical: null,
   };
 }
 
@@ -95,6 +100,14 @@ function createGroup(face) {
 function groupCentroid(group) {
   if (!group.centroid) group.centroid = normalize(group.sum);
   return group.centroid;
+}
+
+// 典型质心缓存：剔除离群脸后加权平均，用于二次合并对比与落库；组变化后失效重算。
+function groupTypical(group, options) {
+  if (!group.typical) {
+    group.typical = typicalCentroid(group.faces, { floor: options?.typicalFloor ?? 0.25 }) || groupCentroid(group);
+  }
+  return group.typical;
 }
 
 function groupScore(group, face, options) {
@@ -120,26 +133,22 @@ function groupScore(group, face, options) {
   return repScore;
 }
 
-// 往代表脸集合里补一张脸：未满员直接加入；满员时只在新脸带来新角度时，
-// 替换掉内部最冗余（与其他代表脸平均相似度最高）的那张，保证代表脸覆盖不同角度。
+// 往代表脸集合里补一张脸：未满员直接加入；满员时只在新脸带来新角度、
+// 且比当前最离群（离质心最远）的代表脸更贴近质心时，替换掉它，避免离群脸占住代表名额。
 function addRep(group, embedding, options) {
   if (group.reps.length < options.repLimit) { group.reps.push(embedding); return; }
-  const sims = group.reps.map((rep) => cosine(embedding, rep));
-  if (Math.max(...sims) >= options.repDiversity) return; // 现有代表脸已覆盖这个角度
-  let worstIdx = 0;
-  let worstScore = -1;
+  const maxSim = Math.max(...group.reps.map((rep) => cosine(embedding, rep)));
+  if (maxSim >= options.repDiversity) return; // 现有代表脸已覆盖这个角度
+  const centroid = groupCentroid(group);
+  const newFit = cosine(embedding, centroid);
+  let worstIdx = -1;
+  let worstFit = Infinity;
   for (let i = 0; i < group.reps.length; i += 1) {
-    let inner = 0;
-    let count = 0;
-    for (let j = 0; j < group.reps.length; j += 1) {
-      if (i === j) continue;
-      inner += cosine(group.reps[i], group.reps[j]);
-      count += 1;
-    }
-    const avg = count ? inner / count : 0;
-    if (avg > worstScore) { worstScore = avg; worstIdx = i; }
+    const fit = cosine(group.reps[i], centroid);
+    if (fit < worstFit) { worstFit = fit; worstIdx = i; }
   }
-  group.reps[worstIdx] = embedding;
+  // 只在新脸比当前最离群的代表脸更贴近质心时才替换，避免离群脸挤掉典型脸。
+  if (newFit > worstFit) group.reps[worstIdx] = embedding;
 }
 
 function absorb(target, incoming, repLimit) {
@@ -150,6 +159,7 @@ function absorb(target, incoming, repLimit) {
   for (const assetId of incoming.assetIds) target.assetIds.add(assetId);
   target.firstIndex = Math.min(target.firstIndex, incoming.firstIndex);
   target.centroid = null;
+  target.typical = null;
 }
 
 // 组里"真实人脸"的数量（视频单元一个单元可能装着十几帧）
@@ -157,9 +167,16 @@ function memberCount(group) {
   return group.faces.reduce((sum, face) => sum + (face.faceCount || 1), 0);
 }
 
-function pairScore(a, b, options) {  const centroidScore = cosine(groupCentroid(a), groupCentroid(b));
+function pairScore(a, b, options) {
+  const centroidScore = cosine(groupTypical(a, options), groupTypical(b, options));
   const cross = [];
   for (const repA of a.reps) for (const repB of b.reps) cross.push(cosine(repA, repB));
+  const repScore = topKMean(cross, options.topK);
+  // 质心主导旁路：典型质心足够高、且目录无双向专属冲突时，同人双组不再被 reps 低分硬否决；
+  // reps 仍取较大值做兜底参考，避免一对离群 reps 把分数拉到离谱。
+  if (centroidScore >= options.highCentroidGate && !folderConflict([...a.folders], [...b.folders])) {
+    return Math.max(centroidScore, repScore);
+  }
   // 两组合并还要求"多数代表脸都对得上"：只看 top-3 均值时，两个不同的人只要各有几张
   // 同角度的脸就能合并，合并出来的大组再继续吸人，最后滚成几百张脸的混合组。
   // 其中一侧只有单张壳（≤1）时，代表脸样本太少，放宽多数比例，避免偏差角度的单人挂不回厚组。
@@ -172,7 +189,7 @@ function pairScore(a, b, options) {  const centroidScore = cosine(groupCentroid(
   }
   // 两个组要合并，必须"整个组的质心"和"代表脸交叉分"同时达标：取较小值，
   // 防止两坨不同的人仅凭一对相似脸就被合并。
-  return Math.min(centroidScore, topKMean(cross, options.topK));
+  return Math.min(centroidScore, repScore);
 }
 
 // 视频：同一素材的多帧先就地聚成一个人，再拿"单元"参与跨视频聚类。
@@ -238,6 +255,7 @@ export function clusterFaces(faces, options = {}) {
       best.faces.push(face);
       for (let i = 0; i < best.sum.length; i += 1) best.sum[i] += face.embedding[i];
       best.centroid = null;
+      best.typical = null;
       addRep(best, face.embedding, opt);
       if (face.folder != null) best.folders.add(face.folder);
       if (face.assetId) best.assetIds.add(face.assetId);
@@ -256,8 +274,15 @@ export function clusterFaces(faces, options = {}) {
       for (let j = i + 1; j < groups.length; j += 1) {
         const a = groups[i];
         const b = groups[j];
-        // 同素材的两个组绝不合并：一个视频/一张合影里出现两个单元，只能是两个人。
-        if (opt.blockSameAsset && a.assetIds.size && [...b.assetIds].some((id) => a.assetIds.has(id))) continue;
+        // 同素材的两个组默认不合并：一个视频/一张合影里出现两个单元，只能是两个人。
+        // 例外：两组典型质心极高（同人强证据）、且目录无双向冲突时，豁免该限制——
+        // 写真拼图（一图多脸）里的同人被拆成两组时，不应被同素材互斥误拦。
+        const sharedAsset = opt.blockSameAsset && a.assetIds.size && [...b.assetIds].some((id) => a.assetIds.has(id));
+        if (sharedAsset) {
+          const bypassCentroid = cosine(groupTypical(a, opt), groupTypical(b, opt));
+          const exempt = bypassCentroid >= opt.highCentroidGate && !folderConflict([...a.folders], [...b.folders]);
+          if (!exempt) continue;
+        }
         if (Math.min(memberCount(a), memberCount(b)) < opt.mergeMinFaces) continue;
         if (pairScore(a, b, opt) < opt.mergeThreshold) continue;
         absorb(a, b, opt.repLimit);
@@ -271,12 +296,16 @@ export function clusterFaces(faces, options = {}) {
 
   return groups
     .sort((a, b) => a.firstIndex - b.firstIndex)
-    .map((group) => ({
+    .map((group) => {
       // 视频单元里装着多帧，输出时展开成真实人脸，下游的计数、裁剪、预览都按人脸算。
-      faces: group.faces.flatMap((face) => face.members || [face]),
-      centroid: groupCentroid(group),
-      faceCount: group.faces.reduce((sum, face) => sum + (face.faceCount || 1), 0),
-    }));
+      const faces = group.faces.flatMap((face) => face.members || [face]);
+      return {
+        faces,
+        centroid: groupTypical(group, opt),
+        faceCount: group.faces.reduce((sum, face) => sum + (face.faceCount || 1), 0),
+        reps: pickRepresentatives(faces, opt.repLimit, opt.repDiversity),
+      };
+    });
 }
 
 export { DEFAULTS as CLUSTER_DEFAULTS };

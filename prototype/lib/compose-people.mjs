@@ -1,4 +1,4 @@
-import { cosine } from './pure.mjs';
+import { joinScore, pickRepresentatives } from './pure.mjs';
 
 function unitVector(vector) {
   if (!Array.isArray(vector) || !vector.length) return null;
@@ -42,7 +42,7 @@ export function composePeopleFromGroups(groups, { mode, previous = [], sourceId,
     let best = null, bestScore = -1;
     for (const person of kept) {
       if (!person.centroid) continue;
-      const score = cosine(person.centroid, group.centroid);
+      const score = joinScore({ centroid: person.centroid, reps: person.reps }, { centroid: group.centroid, reps: group.reps });
       if (score > bestScore) { bestScore = score; best = person; }
     }
     if (best && bestScore >= joinThreshold) {
@@ -56,6 +56,7 @@ export function composePeopleFromGroups(groups, { mode, previous = [], sourceId,
         best.assetIds = [...new Set(group.faces.map((face) => face.assetId))];
         if (includeFolders) best.folders = [...new Set(group.faces.map((face) => face.folder))];
         best.centroid = group.centroid;
+        best.reps = group.reps || [];
         best.representativeAssetId = group.faces[0]?.assetId;
         best.representativePath = group.faces[0]?.path;
         best.representativeBox = group.faces[0]?.box;
@@ -67,6 +68,8 @@ export function composePeopleFromGroups(groups, { mode, previous = [], sourceId,
         best.assetIds = [...new Set([...(best.assetIds || []), ...group.faces.map((face) => face.assetId)])];
         if (includeFolders) best.folders = [...new Set([...(best.folders || []), ...group.faces.map((face) => face.folder)])];
         best.centroid = mergeCentroid(best.centroid, best.faceCount - gained.length, centroid, gained.length);
+        // 并入新簇后重选代表脸：旧代表脸 + 新簇人脸一起按质量与角度多样化重挑。
+        best.reps = pickRepresentatives([...(best.reps || []), ...group.faces], 8);
       }
       best.faceCount = best.hits.length;
       best._matched = true;
@@ -83,6 +86,7 @@ export function composePeopleFromGroups(groups, { mode, previous = [], sourceId,
         folders: includeFolders ? [...new Set(group.faces.map((face) => face.folder))] : [],
         hits: group.faces.map(({ embedding, ...face }) => face),
         centroid: group.centroid,
+        reps: group.reps || [],
         representativeAssetId: group.faces[0]?.assetId,
         representativePath: group.faces[0]?.path,
         representativeBox: group.faces[0]?.box,

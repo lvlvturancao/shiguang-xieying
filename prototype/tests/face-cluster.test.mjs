@@ -68,10 +68,10 @@ test('默认参数集完整暴露，便于按环境变量对比口径', () => {
   assert.ok(CLUSTER_DEFAULTS.mergeThreshold >= CLUSTER_DEFAULTS.threshold - 0.1);
 });
 
-test('同素材互斥：同一 assetId 的两张脸不互相并入', () => {
+test('同素材互斥：同一 assetId 的两张低相似脸不互相并入', () => {
   const groups = clusterFaces([
     face([1, 0, 0], 'x'),
-    face([0.99, 0.01, 0], 'x'),
+    face([0, 0, 1], 'x'),
     face([0, 1, 0], 'y'),
   ]);
   assert.equal(groups.length, 3);
@@ -79,10 +79,19 @@ test('同素材互斥：同一 assetId 的两张脸不互相并入', () => {
   assert.equal(xGroups.length, 2);
 });
 
-test('同素材互斥：两组虽相似但共享 assetId，二次合并也不得并入', () => {
+test('同素材互斥：共享 assetId 但质心低于豁免门槛，二次合并不并入', () => {
+  const groups = clusterFaces([
+    face([1, 0, 0], 'x'),
+    face([0, 0, 1], 'x'),
+  ]);
+  assert.equal(groups.length, 2);
+});
+
+test('高质心豁免：共享 assetId 但两组典型质心极高且无目录冲突，二次合并豁免并入', () => {
   const groups = clusterFaces([
     face([1, 0, 0], 'x'),
     face([0.99, 0.01, 0], 'x'),
   ]);
-  assert.equal(groups.length, 2);
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0].faceCount, 2);
 });
