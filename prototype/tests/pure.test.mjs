@@ -6,7 +6,7 @@ import {
   compareVersion, id, typeOf, isWithin, cosine,
   faceQualityWeight, facePairScore, personCentroidFromFaces, suggestionScore,
   validateWindowsFileName, emptyFilterStats, mergeFilterStats, collectFolderClosure,
-  pickRepresentatives, joinScore, typicalCentroid, folderConflict,
+  pickRepresentatives, joinScore, typicalCentroid, folderConflict, planFolderAnchors,
 } from '../lib/pure.mjs';
 
 test('compareVersion：大于 / 等于 / 小于，兼容 v 前缀与预发布段', () => {
@@ -226,4 +226,57 @@ test('collectFolderClosure：不同源同名目录不跨源混算占比', () => 
   assert.deepEqual(closure.dirs.map((d) => d.folder), ['DCIM']);
   assert.equal(closure.dirs[0].hit, 3);
   assert.equal(closure.dirs[0].faceTotal, 3);
+});
+
+const anchorItem = (id, name, total, mainRole, extra = {}) => ({
+  id, name, total, mainRole, purity: 1, anchor: false, vecs: [], ...extra,
+});
+
+test('planFolderAnchors：同角色高相似散组并入素材最多的锚点组', () => {
+  const items = [
+    anchorItem('anchor', '杉原杏璃', 8, '杉原杏璃'),
+    anchorItem('stray', '待确认人物 1', 2, '杉原杏璃'),
+  ];
+  const plan = planFolderAnchors(items, { minSize: 5, nnMin: 0.55, purityMin: 0.6, score: () => 0.7 });
+  assert.deepEqual(plan.absorbedIds, ['stray']);
+  assert.equal(plan.merged[0].anchorId, 'anchor');
+});
+
+test('planFolderAnchors：人脸相似度低于阈值则拦截，不并入', () => {
+  const items = [
+    anchorItem('anchor', '杉原杏璃', 8, '杉原杏璃'),
+    anchorItem('stray', '待确认人物 1', 2, '杉原杏璃'),
+  ];
+  const plan = planFolderAnchors(items, { minSize: 5, nnMin: 0.55, purityMin: 0.6, score: () => 0.4 });
+  assert.equal(plan.absorbedIds.length, 0);
+});
+
+test('planFolderAnchors：锚点素材数不足下限则本角色不锚定', () => {
+  const items = [
+    anchorItem('small', '待确认人物 1', 3, '杉原杏璃'),
+    anchorItem('stray', '待确认人物 2', 2, '杉原杏璃'),
+  ];
+  const plan = planFolderAnchors(items, { minSize: 5, nnMin: 0.55, purityMin: 0.6, score: () => 0.7 });
+  assert.equal(plan.absorbedIds.length, 0);
+});
+
+test('planFolderAnchors：人工命名/已合并组只作锚点，不被并入别人', () => {
+  const items = [
+    anchorItem('manual', '京香Julia', 4, '京香Julia', { anchor: true }),
+    anchorItem('big', '待确认人物 1', 9, '京香Julia'),
+  ];
+  const plan = planFolderAnchors(items, { minSize: 5, nnMin: 0.55, purityMin: 0.6, score: () => 0.7 });
+  // 人工组优先当锚点；big 素材更多但不是人工组，仍以 manual 为锚，big 不被并入。
+  assert.equal(plan.absorbedIds.length, 0);
+});
+
+test('planFolderAnchors：目录纯度不足的散组不参与锚定；跨角色不互并', () => {
+  const items = [
+    anchorItem('a1', '待确认人物 1', 8, '杉原杏璃'),
+    anchorItem('a2', '待确认人物 2', 2, '杉原杏璃', { purity: 0.4 }),
+    anchorItem('b1', '待确认人物 3', 8, '波多野结衣'),
+    anchorItem('b2', '待确认人物 4', 2, '波多野结衣'),
+  ];
+  const plan = planFolderAnchors(items, { minSize: 5, nnMin: 0.55, purityMin: 0.6, score: () => 0.7 });
+  assert.deepEqual(plan.absorbedIds, ['b2']);
 });

@@ -1,6 +1,6 @@
 # 拾光撷影
 
-![version](https://img.shields.io/badge/version-0.1.3-orange)
+![version](https://img.shields.io/badge/version-0.1.4-orange)
 ![license](https://img.shields.io/badge/license-MIT-blue)
 ![platform](https://img.shields.io/badge/platform-Windows%2010%2F11-lightgrey)
 
@@ -41,7 +41,7 @@ YuNet 检测 + SFace 特征聚类，自动按人分组。
 
 ## 快速开始
 
-1. 下载 `shiguang-xieying-0.1.3-win64.zip`，解压到可写目录（别放只读位置）。
+1. 下载 `shiguang-xieying-0.1.4-win64.zip`，解压到可写目录（别放只读位置）。
 2. 双击 `拾光撷影.exe`。不需要装 Python，运行时在 `resources\app\runtime\python`，首次启动也不用联网。
 3. 点「添加文件源」选文件夹，扫描完即可浏览、识别、分类。左侧的文件源卡片可以直接拖动排序，顺序会存进索引，下次打开保持不变。
 
@@ -106,6 +106,16 @@ powershell -ExecutionPolicy Bypass -File build-portable.ps1 -Zip   # 便携版 +
 | `desktop/` | Electron 外壳与打包脚本 |
 | `docs/` | 需求、技术方案、流程策略、原型与验收 |
 | `prototype/data/` | 开发态运行时数据，不入库；打包后运行在 `data\` |
+
+</details>
+
+<details>
+<summary>更新日志 0.1.4（2026-12-20）</summary>
+
+- **目录锚点归并收紧护栏**：只有手工改名或经过合并的分组才算受保护锚点；锚点拉回散落同人时，要求与锚点代表脸的最近邻均值相似度 ≥0.35，避免把目录里的路人一起收进锚点组。
+- **自动命名纯度门槛提至 0.7**：原来 0.5 容易把「0 归档／未分类」这类桶段目录错当成角色名；提高门槛后桶段错名被拦住，正常角色组（如菜菜绪爱、一之濑露卡）的命名得以保留。
+- **回归测试**：补 5 个锚定护栏单测，纯函数回归 56 pass / 0 fail。
+- **已知遗留**：历史被整组忽略的碎脸若仍以质心兜底匹配，可能把同一角色的新脸误判为「已忽略」而藏起；该问题将在后续版本修复，本版尚未处理。
 
 </details>
 

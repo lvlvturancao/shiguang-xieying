@@ -17,7 +17,7 @@ import {
   compareVersion, id, typeOf, isWithin, cosine,
   faceQualityWeight, personCentroidFromFaces, suggestionScore,
   validateWindowsFileName, emptyFilterStats, mergeFilterStats, collectFolderClosure,
-  joinScore, pickRepresentatives,
+  joinScore, pickRepresentatives, roleOf, planFolderAnchors,
 } from './lib/pure.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
@@ -2121,8 +2121,105 @@ function excludePersonAssets(db, person, targetIds) {
 const AUTO_NAME_MIN_SHARE = Number(process.env.SGY_AUTO_NAME_SHARE || 0.7);
 // 目录纯度按「该目录里有脸的素材」算，不按全部素材算：博主目录里大量视频是空镜、
 // 背面、多人远景，人根本没入镜，用全部素材当分母会把正常的人名目录压到 0.5 以下。
-const AUTO_NAME_MIN_PURITY = Number(process.env.SGY_AUTO_NAME_PURITY || 0.5);
+const AUTO_NAME_MIN_PURITY = Number(process.env.SGY_AUTO_NAME_PURITY || 0.7);
 const AUTO_NAME_MIN_FACES = Number(process.env.SGY_AUTO_NAME_FACES || 8);
+
+// ---- 目录锚点归并（紧护栏）----
+// 聚类完成后，把落在同一角色目录、但被拆成小壳的散组锚定并入该角色主组。
+// 只做兜底归并，不替代人脸聚类；人工已命名/手动合并过的组只当锚点，不被并入别人。
+// 护栏：锚点主组素材数下限、散组全脸与锚点全脸最近邻均值下限、散组自身目录纯度下限。
+const FOLDER_ANCHOR_ENABLED = process.env.SGY_FOLDER_ANCHOR !== '0';
+const ANCHOR_MIN_SIZE = Number(process.env.SGY_ANCHOR_MIN_SIZE || 5);
+const ANCHOR_NN_MIN = Number(process.env.SGY_ANCHOR_NN_MIN || 0.35);
+const ANCHOR_PURITY = Number(process.env.SGY_ANCHOR_PURITY || 0.6);
+const DEFAULT_NAME_RE = /^待确认人物\s*\d*$/;
+
+// 受保护锚点：仅人工改名（manual）或已人工合并（mergedIds 非空）。
+// 按文件夹自动命名（nameSource=folder）的组不保护，允许同角色大组互并。
+function isNamedAnchorPerson(person) {
+  if (!person) return false;
+  const manual = person.nameSource === 'manual';
+  const merged = Array.isArray(person.mergedIds) && person.mergedIds.length > 0;
+  return Boolean(manual || merged);
+}
+
+// 散组代表脸到锚点代表脸的最近邻余弦均值；两侧缺代表脸时回退质心余弦。
+function anchorRepsMean(stray, anchor) {
+  const strayReps = (stray.reps || []).filter((f) => Array.isArray(f?.embedding)).map((f) => f.embedding);
+  const anchorReps = (anchor.reps || []).filter((f) => Array.isArray(f?.embedding)).map((f) => f.embedding);
+  if (strayReps.length && anchorReps.length) {
+    const vals = strayReps.map((v) => Math.max(...anchorReps.map((w) => cosine(v, w))));
+    return vals.reduce((sum, v) => sum + v, 0) / vals.length;
+  }
+  return cosine(stray.centroid || [], anchor.centroid || []);
+}
+
+// 从 hits 按位置键取回全脸向量；键未命中时回退该素材下全部脸向量。
+function collectGroupVectors(person, vectorIndex) {
+  const vecs = [];
+  if (!vectorIndex) return vecs;
+  const { byKey, byAsset } = vectorIndex;
+  for (const hit of person.hits || []) {
+    if (!hit.assetId) continue;
+    const key = faceKey(hit);
+    if (byKey?.has(key)) { vecs.push(byKey.get(key)); continue; }
+    const assetVecs = byAsset?.get(hit.assetId);
+    if (assetVecs) vecs.push(...assetVecs);
+  }
+  return vecs;
+}
+
+// 全脸最近邻均值：散组每张脸到锚点全脸池的 top1 余弦取均值；缺全脸时回退 reps/质心口径。
+function anchorNeighborMean(stray, anchor, strayVecs, anchorVecs) {
+  if (strayVecs.length && anchorVecs.length) {
+    const vals = strayVecs.map((v) => Math.max(...anchorVecs.map((w) => cosine(v, w))));
+    return vals.reduce((sum, v) => sum + v, 0) / vals.length;
+  }
+  return anchorRepsMean(stray, anchor);
+}
+
+// 按文件夹角色名把达标散组锚定并入主组。原地修改 people（并入 + 移除散组），返回并入记录。
+// vectorIndex: { byKey: Map<faceKey, embedding>, byAsset: Map<assetId, embedding[]> }，本轮人脸向量索引。
+function anchorStrayPeople(people, assets, sourceId, vectorIndex) {
+  if (!FOLDER_ANCHOR_ENABLED || !Array.isArray(people) || !people.length) return { merged: [], absorbedIds: [] };
+  const assetMap = new Map((assets || []).filter((a) => a.sourceId === sourceId).map((a) => [a.id, a]));
+
+  const decorated = people.map((person) => {
+    const roleCount = new Map();
+    const seen = new Set();
+    let total = 0;
+    for (const hit of person.hits || []) {
+      const assetId = hit.assetId;
+      if (!assetId || seen.has(assetId)) continue;
+      seen.add(assetId);
+      const folder = hit.folder || assetMap.get(assetId)?.folder || '';
+      const role = roleOf(folder);
+      total += 1;
+      if (role) roleCount.set(role, (roleCount.get(role) || 0) + 1);
+    }
+    let mainRole = null, mainRoleN = 0;
+    for (const [role, n] of roleCount) if (n > mainRoleN) { mainRole = role; mainRoleN = n; }
+    const purity = total ? mainRoleN / total : 0;
+    return { person, id: person.id, name: person.name, total, mainRole, purity, anchor: isNamedAnchorPerson(person), vecs: collectGroupVectors(person, vectorIndex) };
+  });
+
+  const plan = planFolderAnchors(decorated, {
+    minSize: ANCHOR_MIN_SIZE,
+    nnMin: ANCHOR_NN_MIN,
+    purityMin: ANCHOR_PURITY,
+    score: (stray, anchor) => anchorNeighborMean(stray.person, anchor.person, stray.vecs, anchor.vecs),
+  });
+
+  const anchorByStray = new Map(plan.merged.map((item) => [item.strayId, item.anchorId]));
+  const anchorPersonById = new Map(decorated.map((d) => [d.person.id, d.person]));
+  for (const item of plan.merged) {
+    const target = anchorPersonById.get(item.anchorId);
+    const stray = anchorPersonById.get(item.strayId);
+    if (target && stray) absorbPerson(target, stray);
+  }
+
+  return { merged: plan.merged, absorbedIds: plan.absorbedIds };
+}
 
 function folderSegments(folder) {
   return String(folder || '')
@@ -2693,15 +2790,35 @@ async function runRecognitionJob(job, candidates, includeFolders, options = {}) 
   const previous = db.people.filter((person) => personBelongsToSource(person, job.sourceId, db.assets));
   const composed = composePeopleFromGroups(clustered, { mode: composeMode, previous, sourceId: job.sourceId, includeFolders });
   // 一个视频只留一个归属：同一个人被拆成两簇分别并进不同人物时，这里会收敛回命中最多的一组。
-  const people = dedupeVideoOwners(composed.people, db.assets);
+  let people = dedupeVideoOwners(composed.people, db.assets);
   if (composeMode === 'full') {
     retainPersonNames(people, previous);
+  }
+  // 目录锚点归并：同一角色目录下被拆碎的小壳，达标后并入主组（紧护栏）。
+  // 先按本轮人脸建全脸向量索引（位置键 + 素材级兜底），供锚定做人脸最近邻复核。
+  const faceVectorIndex = (() => {
+    const byKey = new Map();
+    const byAsset = new Map();
+    for (const f of facesForGrouping) {
+      if (!Array.isArray(f.embedding)) continue;
+      byKey.set(faceKey(f), f.embedding);
+      if (!byAsset.has(f.assetId)) byAsset.set(f.assetId, []);
+      byAsset.get(f.assetId).push(f.embedding);
+    }
+    return { byKey, byAsset };
+  })();
+  const anchored = anchorStrayPeople(people, db.assets, job.sourceId, faceVectorIndex);
+  if (anchored.absorbedIds.length) {
+    people = people.filter((person) => !anchored.absorbedIds.includes(person.id));
+    db.organizationFolders = (db.organizationFolders || []).filter((binding) => !anchored.absorbedIds.includes(binding.personId));
+  }
+  if (composeMode === 'full') {
     const autoNamed = autoNamePeople(people, db, job.sourceId);
-    if (autoNamed.length) job.summary = { ...(job.summary || {}), autoNamed: autoNamed.length, autoNamedList: autoNamed.slice(0, 20).map((item) => item.name) };
+    if (autoNamed.length || anchored.merged.length) job.summary = { ...(job.summary || {}), autoNamed: autoNamed.length, autoNamedList: autoNamed.slice(0, 20).map((item) => item.name), anchored: anchored.merged.length };
   } else {
     // 已命名分组、已排除的误识别、用户整理过的顺序都不会被重排。
     const autoNamedNew = autoNamePeople(people, db, job.sourceId);
-    job.summary = { ...(job.summary || {}), mode: options.mode, joined: composed.joined, created: composed.created, candidates: candidates.length, autoNamed: autoNamedNew.length, autoNamedList: autoNamedNew.slice(0, 20).map((item) => item.name) };
+    job.summary = { ...(job.summary || {}), mode: options.mode, joined: composed.joined, created: composed.created, candidates: candidates.length, autoNamed: autoNamedNew.length, autoNamedList: autoNamedNew.slice(0, 20).map((item) => item.name), anchored: anchored.merged.length };
   }
   db.people = [...db.people.filter((person) => !personBelongsToSource(person, job.sourceId, db.assets)), ...people];
 

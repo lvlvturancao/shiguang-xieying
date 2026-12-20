@@ -304,3 +304,34 @@ export function collectFolderClosure(assets, faceIds, hitAssetIds, options = {})
   }));
   return { dirs };
 }
+
+// 目录锚点归并的纯决策：按角色目录把达标散组归入锚点主组，不含并组副作用。
+// items: [{ id, name, total, mainRole, purity, anchor, vecs }]
+// score(stray, anchor) => 相似度数值（全脸/reps 最近邻均值，由调用方提供）。
+// 护栏：锚点素材数下限、相似度下限、散组目录纯度下限；人工锚点组只作锚点不被并入。
+export function planFolderAnchors(items, { minSize, nnMin, purityMin, score }) {
+  const byRole = new Map();
+  for (const it of items) {
+    if (!it.mainRole || it.purity < purityMin) continue;
+    if (!byRole.has(it.mainRole)) byRole.set(it.mainRole, []);
+    byRole.get(it.mainRole).push(it);
+  }
+  const absorbed = new Set();
+  const merged = [];
+  for (const list of byRole.values()) {
+    list.sort((a, b) => Number(b.anchor) - Number(a.anchor) || b.total - a.total);
+    const anchor = list[0];
+    if (!anchor || anchor.total < minSize) continue;
+    for (const it of list.slice(1)) {
+      if (it.anchor || absorbed.has(it.id)) continue;
+      const nn = score(it, anchor);
+      if (nn < nnMin) continue;
+      absorbed.add(it.id);
+      merged.push({
+        anchorId: anchor.id, anchorName: anchor.name, strayId: it.id,
+        assets: it.total, nn: Math.round(nn * 1000) / 1000,
+      });
+    }
+  }
+  return { merged, absorbedIds: [...absorbed] };
+}
